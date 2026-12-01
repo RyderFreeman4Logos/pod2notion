@@ -1,0 +1,6 @@
+model = "scribe_v3"
+# language = "en"
+# keyterms = ["mechanistic interpretability"]
+# parent = "page:YOUR_PRIVATE_PARENT_UUID"
+# data_dir = "/absolute/path/to/pod2notion-data"
+# retain_audio = false   # Remove source audio after successful export/publication

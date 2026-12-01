@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Local CLI doubles. State is isolated in the test's temporary directory."""
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+tool = Path(sys.argv[0]).name
+root = Path(os.environ["MOCK_ROOT"])
+page_id = "0" * 32
+with (root / "calls").open("a") as f:
+    print(json.dumps([tool, *args]), file=f)
+
+def reply(obj):
+    print(json.dumps(obj))
+    sys.exit(0)
+
+def fail_once(name):
+    marker = root / name
+    if marker.exists():
+        marker.unlink()
+        sys.exit(1)
+
+if tool == "yt-dlp":
+    data = dict(extractor_key="Example", id="id/1", title="<Talk>", webpage_url="https://example.org/p")
+    if args[-1].endswith("/other"):
+        data.update(id="2",webpage_url=args[-1])
+    if "--dump-single-json" not in args:
+        Path("source.m4a").write_bytes(b"sample")
+        data["filepath"] = str(Path("source.m4a").absolute())
+    reply(data)
+if tool == "ffprobe":
+    reply({"streams": [{"index": 0,"sample_rate":"8000","channels":1}], "format": {"duration": "54001" if (root/"long").exists() else "1400"}})
+if tool == "ffmpeg":
+    Path(args[-1]).write_bytes(b"mock flac chunk")
+    sys.exit(0)
+if tool == "elevenlabs":
+    if "--dry-run" in args:
+        sys.exit(0)
+    if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
+        fail_once("lose-second")
+    fail_once("lose-asr")
+    words = []
+    for i in range(130):
+        words.extend([dict(text=f"word<&{i}", start=i*10, end=i*10+1, speaker_id=f"speaker_{i%2}"),
+                      dict(text=" ")])
+    reply(dict(words=words, text="".join(w["text"] for w in words), future_field={"retained": True}))
+if tool == "ntn":
+    if args == ["api", "--help"]:
+        sys.exit(0)
+    path = args[1]
+    body = json.load(sys.stdin) if "@-" in args else {}
+    if path == "v1/users/me":
+        reply({"object": "user"})
+    pages_file=root/"pages"
+    pages=json.loads(pages_file.read_text()) if pages_file.exists() else {}
+    def save_pages():
+        pages_file.write_text(json.dumps(pages))
+    def runs(payload):
+        for run in payload:
+            run["plain_text"]=run["text"]["content"]
+    if path == "v1/pages":
+        page_id=f"{len(pages):032x}"
+        page=dict(body,id=page_id,url="https://notion.so/"+page_id)
+        runs(page["properties"]["title"]["title"])
+        pages[page_id]=page
+        save_pages()
+        fail_once("lose-create")
+        reply(page)
+    if path == "v1/search":
+        reply({"results": list(pages.values()), "has_more": False})
+    resource=path.split("/")[2]
+    if path.startswith("v1/pages/"):
+        page=pages[resource]
+        if "PATCH" in args:
+            page["properties"]["title"]["title"]=body["properties"]["title"]["title"]
+            runs(page["properties"]["title"]["title"])
+            save_pages()
+        reply(page)
+    if path.endswith("/children"):
+        db = root / ("blocks" if resource=="0"*32 else "blocks-"+resource)
+        blocks = json.loads(db.read_text()) if db.exists() else []
+        if "PATCH" in args:
+            import uuid
+            for block in body["children"]:
+                block["id"]=uuid.uuid4().hex
+                runs(block[block["type"]]["rich_text"])
+            blocks.extend(body["children"])
+            db.write_text(json.dumps(blocks))
+            fail_once("lose-append")
+            reply({"results": body["children"]})
+        offset = next((int(s.split("==")[1], 16) for s in args if s.startswith("start_cursor==")), 0)
+        reply({"results": blocks[offset:offset+40], "has_more": offset+40 < len(blocks),
+               "next_cursor": f"{offset+40:032x}"})
+    if path.startswith("v1/blocks/"):
+        for db in root.glob("blocks*"):
+            blocks=json.loads(db.read_text())
+            for i,row in enumerate(blocks):
+                if row["id"]!=resource:
+                    continue
+                if "DELETE" in args:
+                    blocks.pop(i)
+                else:
+                    row.update(body)
+                    runs(row[row["type"]]["rich_text"])
+                db.write_text(json.dumps(blocks))
+                fail_once("lose-update")
+                reply(row)
+raise RuntimeError((tool, args))

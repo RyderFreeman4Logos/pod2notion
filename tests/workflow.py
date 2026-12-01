@@ -1,0 +1,117 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+APP = Path(sys.argv.pop(1)).resolve()
+URL = "https://example.org/p"
+
+class Workflow(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        (self.bin / "python3").symlink_to(sys.executable)
+        for name in ["ntn", "elevenlabs", "yt-dlp", "ffprobe","ffmpeg"]:
+            (self.bin / name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        self.env = {"HOME":tmp.name, "PATH":str(self.bin), "MOCK_ROOT":tmp.name}
+    def call(self, *args, success=True):
+        p = subprocess.run([APP, *args], cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode==0, success, p.stderr)
+        return p
+    def count_asr(self):
+        calls=map(json.loads, (self.root / "calls").read_text().splitlines())
+        return sum(row[:3]==["elevenlabs","speech-to-text","convert"] and "--dry-run" not in row for row in calls)
+    @property
+    def episode(self):
+        return next((self.root / ".local/share/pod2notion/episodes").iterdir())
+    def test_uncertain_writes_and_offline_replay(self):
+        for name in ["lose-create","lose-append"]:
+            (self.root / name).touch()
+        self.call(URL, success=False)
+        ep=self.episode
+        first=(ep/"r1/part-0000/asr.raw.json").read_bytes()
+        self.call("resume",ep.name,success=False)
+        result=self.call("resume",ep.name)
+        self.assertEqual(result.stdout, "https://notion.so/"+"0"*32+"\n")
+        self.assertEqual(self.call(URL).stdout,result.stdout)
+        blocks=json.loads((self.root/"blocks").read_text())
+        self.assertEqual(len(blocks),132)
+        self.assertEqual(self.count_asr(),1)
+        self.assertIn(b"future_field",first)
+        self.env["PATH"]=""
+        (ep/"download/source.m4a").unlink()
+        (ep/"r1/segments.json").unlink()
+        for fmt in ["md","srt","vtt"]:
+            p=self.call("render",ep.name,"--stdout","--format",fmt,"-o","exports")
+            self.assertEqual(p.stdout,(self.root/"exports"/f"{ep.name}.{fmt}").read_text())
+            if fmt!="md":
+                self.assertIn("speaker_1: word&lt;&amp;129",p.stdout)
+        raw=ep/"r1/part-0000/asr.raw.json"
+        self.assertEqual(raw.read_bytes(),first)
+        raw.write_bytes(first+b" ")
+        self.assertIn("checksum",self.call("render",ep.name,success=False).stderr)
+    def test_overwrite_page_in_place(self):
+        url=self.call(URL).stdout
+        first=self.episode
+        other=self.call("https://example.org/other").stdout
+        self.assertNotEqual(url,other)
+        other_blocks=next(self.root.glob("blocks-*"))
+        untouched=other_blocks.read_bytes()
+        db=self.root/"blocks"
+        original=json.loads(db.read_text())
+        changed=json.loads(db.read_text())
+        changed[2]["paragraph"]["rich_text"][0]["plain_text"]="edited"
+        changed.append(dict(id="f"*32,type="quote"))
+        db.write_text(json.dumps(changed))
+        (self.root/"lose-update").touch()
+        self.call(URL,success=False)
+        self.assertEqual(self.call("resume",first.name).stdout,url)
+        self.assertEqual(json.loads(db.read_text()),original)
+        self.assertEqual(self.count_asr(),2)
+        self.assertEqual(self.call(URL,"--retranscribe","--republish").stdout,url)
+        self.assertEqual(len(json.loads((self.root/"pages").read_text())),2)
+        self.assertEqual(other_blocks.read_bytes(),untouched)
+        self.assertIn("ASR revision: r2",db.read_text())
+        self.assertEqual(self.count_asr(),3)
+
+    def test_continue_second_part(self):
+        (self.root/"long").touch()
+        (self.root/"lose-second").touch()
+        self.call(URL,"--no-notion",success=False)
+        ep=self.episode
+        status=json.loads(self.call("status",ep.name).stdout)
+        self.assertEqual((status["saved_parts"], status["pending_parts"]), (1,[1]))
+        first=(ep/"r1/part-0000/asr.raw.json").stat().st_mtime_ns
+        self.call("resume",ep.name,"--retry-unknown","--no-notion")
+        self.assertEqual(self.count_asr(),3)
+        self.assertEqual((ep/"r1/part-0000/asr.raw.json").stat().st_mtime_ns,first)
+        segs=json.loads((ep/"r1/segments.json").read_text())
+        self.assertEqual(segs[130]["start"], 54001/2)
+        self.assertEqual(segs[130]["speaker"], "part2-speaker_0")
+
+    def test_ambiguous_charge_and_revisions(self):
+        (self.root/"lose-asr").touch()
+        self.call(URL,"--no-notion",success=False)
+        ep=self.episode
+        self.assertIn("unknown ASR outcome",self.call("resume",ep.name,"--no-notion",success=False).stderr)
+        self.assertEqual(self.count_asr(),1)
+        self.call("resume",ep.name,"--retry-unknown","--no-notion")
+        raw=ep/"r1/part-0000/asr.raw.json"
+        first=raw.read_bytes()
+        self.assertEqual(self.count_asr(),2)
+        self.call(URL,"--language","de","--no-notion",success=False)
+        self.assertEqual(self.count_asr(),2)
+        self.call(URL,"--language","de","--retranscribe","--no-notion")
+        self.assertEqual(self.count_asr(),3)
+        self.assertEqual(raw.read_bytes(),first)
+        status=json.loads(self.call("status",ep.name).stdout)
+        self.assertEqual(status["revision"],2)
+
+if __name__ == "__main__":
+    unittest.main()

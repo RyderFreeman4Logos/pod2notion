@@ -1,0 +1,480 @@
+mod asr;
+mod media;
+mod notion;
+mod render;
+mod store;
+use anyhow::{Context, Result, bail, ensure};
+use asr::{Plan, Settings};
+use clap::{Args, Parser, Subcommand};
+use render::Format;
+use serde::Deserialize;
+use serde_json::json;
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    process::Command,
+};
+use store::*;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Archive an episode with resumable ElevenLabs speaker diarization",
+    after_help = "Shortcut: pod2notion URL [OPTIONS]"
+)]
+struct Cli {
+    #[arg(long, global = true, env = "POD2NOTION_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Action,
+}
+#[derive(Subcommand)]
+enum Action {
+    /// Download, transcribe, export and optionally publish an episode
+    Ingest {
+        url: Option<String>,
+        #[arg(long, conflicts_with = "url", required_unless_present = "url")]
+        batch: Option<PathBuf>,
+        #[command(flatten)]
+        run: Run,
+    },
+    /// Continue from the last durable checkpoint
+    Resume {
+        episode: String,
+        #[command(flatten)]
+        run: Run,
+    },
+    /// Export directly from saved provider JSON without external tools
+    Render {
+        episode: String,
+        #[command(flatten)]
+        export: Export,
+        #[arg(long)]
+        revision: Option<u32>,
+    },
+    Status {
+        episode: String,
+    },
+    /// Inspect tools, authentication and destination without paid requests
+    Doctor,
+}
+#[derive(Args, Default)]
+struct Run {
+    #[command(flatten)]
+    export: Export,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    language: Option<String>,
+    #[arg(long="keyterms",value_name="TERM",action=clap::ArgAction::Append)]
+    keyterms: Vec<String>,
+    #[arg(long)]
+    no_notion: bool,
+    /// Remove only sustained near-digital silence, retaining 1.5 s margins
+    #[arg(long)]
+    vad: bool,
+    #[arg(long, env = "POD2NOTION_PARENT")]
+    parent: Option<String>,
+    /// Start a new billable ASR revision, retaining the original
+    #[arg(long,conflicts_with_all=["retry_unknown","recover_id"])]
+    retranscribe: bool,
+    /// Explicitly retry an uncertain request; this may incur another charge
+    #[arg(long, conflicts_with = "recover_id")]
+    retry_unknown: bool,
+    /// Recover the first uncertain part from its known ElevenLabs transcription ID
+    #[arg(long)]
+    recover_id: Option<String>,
+    /// Require publication and synchronize the existing episode page
+    #[arg(long, conflicts_with = "no_notion")]
+    republish: bool,
+}
+#[derive(Args, Default)]
+struct Export {
+    #[arg(short = 'o', long, default_value = ".")]
+    output_dir: PathBuf,
+    #[arg(long, value_enum, default_value = "md")]
+    format: Option<Format>,
+    /// Print only the requested document on stdout
+    #[arg(long)]
+    stdout: bool,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    model: Option<String>,
+    language: Option<String>,
+    retain_audio: Option<bool>,
+    keyterms: Option<Vec<String>>,
+    parent: Option<String>,
+    data_dir: Option<PathBuf>,
+}
+fn revision(ep: &Path) -> Result<u32> {
+    read(&ep.join("revision.json"))
+}
+fn episode(root: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)),
+        "invalid episode ID"
+    );
+    let ep = root.join("episodes").join(id);
+    ensure!(ep.join("metadata.json").exists(), "unknown episode {id}");
+    Ok(ep)
+}
+fn locate(root: &Path, url: &str) -> Result<String> {
+    let alias = root.join("urls").join(hash(url.as_bytes()));
+    if alias.exists() {
+        return read(&alias);
+    }
+    let m = media::discover(url)?;
+    let id = m.key();
+    let ep = root.join("episodes").join(&id);
+    let _lock = lock(&ep)?;
+    if !ep.join("metadata.json").exists() {
+        save(&ep.join("metadata.json"), &m)?;
+    }
+    save(&alias, &id)?;
+    Ok(id)
+}
+fn write_stdout(data: &[u8]) -> Result<()> {
+    match io::stdout().lock().write_all(data) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => Ok(other?),
+    }
+}
+struct Transcript {
+    meta: media::Metadata,
+    header: String,
+    segs: Vec<render::Segment>,
+    path: PathBuf,
+    output: String,
+}
+fn export(ep: &Path, rev: &Path, id: &str, options: &Export) -> Result<Transcript> {
+    let plan: Plan = read(&rev.join("plan.json"))?;
+    let segs = render::segments(asr::replay(rev, &plan)?)?;
+    let meta: media::Metadata = read(&ep.join("metadata.json"))?;
+    let mut header = render::header(&meta, &plan.settings.model, plan.duration, segs.len());
+    header.push_str(&format!(
+        "\nASR revision: {}",
+        rev.file_name()
+            .context("missing revision")?
+            .to_string_lossy()
+    ));
+    if plan.parts.len() > 1 {
+        header.push_str("\nSpeaker IDs are local to each numbered part.");
+    }
+    let md = render::render(Format::Md, &meta, &header, &segs);
+    save(&rev.join("segments.json"), &segs)?;
+    atomic(&rev.join("transcript.original.md"), md.as_bytes())?;
+    atomic(&options.output_dir.join(format!("{id}.md")), md.as_bytes())?;
+    let fmt = options.format.unwrap_or(Format::Md);
+    let path = options.output_dir.join(format!("{id}.{}", fmt.ext()));
+    let output = if fmt == Format::Md {
+        md
+    } else {
+        let s = render::render(fmt, &meta, &header, &segs);
+        atomic(&path, s.as_bytes())?;
+        s
+    };
+    Ok(Transcript {
+        meta,
+        header,
+        segs,
+        path,
+        output,
+    })
+}
+fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
+    let ep = episode(root, id)?;
+    let _lock = lock(&ep)?;
+    eprintln!("Episode {id}");
+    let meta = read(&ep.join("metadata.json"))?;
+    let dest = ep.join("destination.json");
+    let mut parent = if dest.exists() {
+        Some(read::<String>(&dest)?)
+    } else {
+        None
+    };
+    if !r.no_notion
+        && let Some(s) = r
+            .parent
+            .as_ref()
+            .or(parent.as_ref())
+            .or(cfg.parent.as_ref())
+    {
+        let normalized = notion::canonical_parent(s)?;
+        if ep.join("notion/create.json").exists() || ep.join("notion/page.json").exists() {
+            ensure!(
+                parent.as_ref().is_none_or(|old| old == &normalized),
+                "episode already has a Notion destination; resume without --parent to update its page"
+            );
+        }
+        save(&dest, &normalized)?;
+        parent = Some(normalized);
+    }
+    let current = ep.join("revision.json");
+    let old = if current.exists() { revision(&ep)? } else { 0 };
+    let number = if old == 0 || r.retranscribe {
+        old + 1
+    } else {
+        old
+    };
+    let dir = ep.join(format!("r{number}"));
+    fs::create_dir_all(&dir)?;
+    let plan_path = dir.join("plan.json");
+    ensure!(
+        old != number || plan_path.exists(),
+        "active revision has lost its ASR plan"
+    );
+    let plan: Plan = if plan_path.exists() {
+        let p: Plan = read(&plan_path)?;
+        ensure!(
+            r.model.as_ref().is_none_or(|s| s == &p.settings.model)
+                && r.language
+                    .as_ref()
+                    .is_none_or(|s| Some(s) == p.settings.language.as_ref())
+                && (!r.vad || p.settings.vad)
+                && (r.keyterms.is_empty() || r.keyterms == p.settings.keyterms),
+            "cached request settings differ; --retranscribe starts a separate billable revision"
+        );
+        p
+    } else {
+        let audio = media::download(&ep, &meta)?;
+        let settings = Settings {
+            vad: r.vad,
+            model: r
+                .model
+                .clone()
+                .or(cfg.model.clone())
+                .unwrap_or_else(|| "scribe_v3".into()),
+            language: r.language.clone().or(cfg.language.clone()),
+            keyterms: if r.keyterms.is_empty() {
+                cfg.keyterms.clone().unwrap_or_default()
+            } else {
+                r.keyterms.clone()
+            },
+        };
+        let p = Plan {
+            parts: media::parts(&audio, &ep.join(&audio.file), r.vad)?,
+            duration: audio.duration,
+            audio_hash: audio.hash,
+            settings,
+        };
+        save(&plan_path, &p)?;
+        p
+    };
+    save(&current, &number)?;
+    let complete = plan
+        .parts
+        .iter()
+        .enumerate()
+        .all(|(i, _)| dir.join(format!("part-{i:04}/asr.raw.json")).exists());
+    if !complete {
+        ensure!(
+            !dir.join("transcript.original.md").exists(),
+            "rendered revision has lost raw ASR data; restore its backup"
+        );
+        let audio = media::download(&ep, &meta)?;
+        ensure!(
+            audio.hash == plan.audio_hash,
+            "audio differs from planned ASR input"
+        );
+        asr::transcribe(
+            &dir,
+            &ep,
+            &audio,
+            &plan,
+            r.retry_unknown,
+            r.recover_id.as_deref(),
+        )?;
+    } else {
+        ensure!(r.recover_id.is_none(), "no outstanding ASR request");
+    }
+    let t = export(&ep, &dir, id, &r.export)?;
+    let mut result = t.path.display().to_string();
+    if !r.no_notion {
+        match notion::Notion::connect() {
+            Ok(n) => {
+                let target = parent.as_deref().unwrap_or("workspace");
+                save(&dest, &target)?;
+                result = notion::publish(&n, &dir, target, id, &t)?;
+            }
+            Err(e) if e.is::<notion::Unavailable>() && parent.is_none() && !r.republish => {
+                eprintln!("{e}; exported locally")
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if cfg.retain_audio == Some(false) {
+        let audio: media::Audio = read(&ep.join("audio.json"))?;
+        let path = ep.join(audio.file);
+        if path.is_file() {
+            fs::remove_file(path)?;
+        }
+    }
+    if r.export.stdout {
+        write_stdout(t.output.as_bytes())
+    } else {
+        writeln!(io::stdout().lock(), "{result}")?;
+        Ok(())
+    }
+}
+fn run() -> Result<()> {
+    let mut args: Vec<_> = env::args_os().collect();
+    if args.get(1).is_some_and(|s| {
+        s.to_string_lossy().starts_with("https://") || s.to_string_lossy().starts_with("http://")
+    }) {
+        args.insert(1, "ingest".into());
+    }
+    let cli = Cli::parse_from(args);
+    let explicit_config = cli.config.is_some();
+    let file = cli
+        .config
+        .unwrap_or(xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml"));
+    let cfg: Config = match fs::read_to_string(&file) {
+        Ok(s) => toml::from_str(&s)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !explicit_config => Config::default(),
+        Err(e) => return Err(e.into()),
+    };
+    let root = cli
+        .data_dir
+        .or(cfg.data_dir.clone())
+        .unwrap_or(xdg("XDG_DATA_HOME", ".local/share")?);
+    match cli.command {
+        Action::Ingest { url, batch, run } => {
+            if let Some(url) = url {
+                process(&root, &locate(&root, &url)?, &run, &cfg)
+            } else {
+                let text = fs::read_to_string(batch.context("expected --batch or URL")?)?;
+                for url in text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                {
+                    process(&root, &locate(&root, url)?, &run, &cfg)?;
+                }
+                Ok(())
+            }
+        }
+        Action::Resume { episode: id, run } => process(&root, &id, &run, &cfg),
+        Action::Render {
+            episode: id,
+            export: opts,
+            revision: version,
+        } => {
+            let ep = episode(&root, &id)?;
+            let _lock = lock(&ep)?;
+            let num = match version {
+                Some(n) => n,
+                None => revision(&ep)?,
+            };
+            let t = export(&ep, &ep.join(format!("r{num}")), &id, &opts)?;
+            if opts.stdout {
+                write_stdout(t.output.as_bytes())
+            } else {
+                println!("{}", t.path.display());
+                Ok(())
+            }
+        }
+        Action::Status { episode: id } => {
+            let ep = episode(&root, &id)?;
+            let num = if ep.join("revision.json").exists() {
+                revision(&ep)?
+            } else {
+                0
+            };
+            let dir = ep.join(format!("r{num}"));
+            let mut state = json!({"episode":id,"dir":ep,"revision":num,"downloaded":ep.join("audio.json").is_file()});
+            if dir.join("plan.json").exists() {
+                let plan: Plan = read(&dir.join("plan.json"))?;
+                state["parts"] = json!(plan.parts.len());
+                state["saved_parts"] = json!(
+                    (0..plan.parts.len())
+                        .filter(|i| dir.join(format!("part-{i:04}/asr.raw.json")).is_file())
+                        .count()
+                );
+                state["model"] = json!(plan.settings.model);
+                state["rendered"] = json!(dir.join("transcript.original.md").is_file());
+                state["pending_parts"] = json!(
+                    (0..plan.parts.len())
+                        .filter(|i| {
+                            let p = dir.join(format!("part-{i:04}"));
+                            p.join("request.json").exists() && !p.join("asr.raw.json").exists()
+                        })
+                        .collect::<Vec<_>>()
+                );
+                let receipt = ep.join("notion/verified.json");
+                if receipt.exists() {
+                    state["verified_publication"] = read(&receipt)?;
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&state)?);
+            Ok(())
+        }
+        Action::Doctor => {
+            let mut ok = true;
+            for (name, flag) in [
+                ("yt-dlp", "--version"),
+                ("ffmpeg", "-version"),
+                ("ffprobe", "-version"),
+                ("elevenlabs", "--version"),
+            ] {
+                let good = checked(Command::new(name).arg(flag)).is_ok();
+                println!("{name} {}", if good { "available" } else { "missing" });
+                ok &= good;
+            }
+            let auth = env::var_os("ELEVENLABS_API_KEY").is_some()
+                || checked(Command::new("elevenlabs").args(["auth", "status", "--format", "json"]))
+                    .ok()
+                    .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                    .is_some_and(|v| {
+                        v["schemes"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|s| s["logged_in"] == true))
+                    });
+            println!(
+                "ElevenLabs credentials {}",
+                if auth { "present" } else { "missing" }
+            );
+            ok &= auth;
+            let schema =
+                checked(Command::new("elevenlabs").args(["speech-to-text", "convert", "--help"]))
+                    .ok()
+                    .is_some_and(|v| String::from_utf8_lossy(&v.stdout).contains("--diarize"));
+            println!("batch diarization CLI {schema}");
+            ok &= schema;
+            let parent = env::var("POD2NOTION_PARENT").ok().or(cfg.parent);
+            match notion::Notion::connect() {
+                Ok(n) => {
+                    n.destination(parent.as_deref().unwrap_or("workspace"))?;
+                    println!(
+                        "Notion authenticated, destination {}",
+                        parent.as_deref().unwrap_or("private workspace root")
+                    );
+                }
+                Err(e) => {
+                    println!("Notion unavailable ({e})");
+                    ok &= e.is::<notion::Unavailable>() && parent.is_none();
+                }
+            }
+            if !ok {
+                bail!("required checks failed");
+            }
+            Ok(())
+        }
+    }
+}
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("pod2notion: {e:#}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
