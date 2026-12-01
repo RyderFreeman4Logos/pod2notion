@@ -1,6 +1,6 @@
 # pod2notion
 
-把一集节目的 HTTP(S) 链接交给 yt-dlp，使用 ElevenLabs Scribe 做原语言转录与说话人分离，保存原始 JSON、带时间戳的 Markdown，并可发布到 Notion。可选用本机的 hymt 中英互译，再用 md2audio 朗读译文。
+把一集节目的 HTTP(S) 链接交给 yt-dlp，使用 ElevenLabs Scribe 做原语言转录与说话人分离，保存原始 JSON、带时间戳的 Markdown，并可发布到 Notion。可选用本机的 hymt 中英互译，再用 md2audio 朗读译文。pod2notion 从 PATH 启动这些独立的 CLI 进程，Notion 同步也通过 `nln api` 或 `ntn api` 完成。
 
 ## 安装
 
@@ -47,7 +47,9 @@ pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 
 `--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。译文保存为 `ID.zh.md` 或 `ID.en.md`，用原片时间和段号范围标记每次说话。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
 
-中文按说话人首次出现的顺序循环分配 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文默认 `en-US-JennyNeural`。一位说话人在同一集内使用同一音色。重复 `--voice` 可更换音色或排列顺序，例如单独使用台湾音色：
+中文优先给前两位说话人分配 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余音色按节目 ID 稳定打乱，按说话人首次出现的顺序分配。每种候选音色都用过一次后再循环，同一人在全篇使用同一音色。默认候选随程序打包。2026-12-01 从 Edge CLI 的列表筛选后，使用 md2audio 逐个合成短句并用 ffprobe 确认有音频，得到 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。
+
+每个翻译版本首次配音时把默认顺序记在 `default-voices.json` 中。已有旧版音频的节目继续复用已有分配。要让旧节目改用当前默认表，在 `--audio` 后加 `--resynthesize`。显式重复 `--voice` 时按你给出的顺序分配，例如单独使用台湾音色。
 
 ```sh
 pod2notion "$url" --translate zh --audio --voice zh-TW-HsiaoChenNeural --no-notion
@@ -101,4 +103,4 @@ cargo test --locked
 
 测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR 和 Notion，包括有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏以及无外部命令时的离线重放。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
-MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长 24 分 04 秒。清空 PATH 后重跑同一 URL，译文和音频均命中缓存。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
+MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。15 个说话人用 8 种普通话音色配音，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。清空 PATH 后重跑同一 URL，译文和音频均命中缓存。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)

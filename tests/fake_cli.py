@@ -68,7 +68,7 @@ if tool == "elevenlabs":
         words.extend([dict(text=f"word<&{i}", start=i*10, end=i*10+1, speaker_id=f"speaker_{i%2}"),
                       dict(text=" ")])
     reply(dict(words=words, text="".join(w["text"] for w in words), future_field={"retained": True}))
-if tool == "ntn":
+if tool in {"nln", "ntn"}:
     if args == ["api", "--help"]:
         sys.exit(0)
     path = args[1]

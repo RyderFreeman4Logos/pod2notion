@@ -1,0 +1,8 @@
+zh-CN-YunyangNeural
+zh-TW-HsiaoChenNeural
+zh-CN-XiaoxiaoNeural
+zh-CN-XiaoyiNeural
+zh-CN-YunjianNeural
+zh-CN-YunxiNeural
+zh-CN-YunxiaNeural
+zh-TW-HsiaoYuNeural

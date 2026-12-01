@@ -57,7 +57,11 @@ class Workflow(unittest.TestCase):
         raw.write_bytes(first+b" ")
         self.assertIn("checksum",self.call("render",ep.name,success=False).stderr)
     def test_overwrite_page_in_place(self):
+        (self.bin/"nln").symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
         url=self.call(URL).stdout
+        tools = {json.loads(line)[0] for line in (self.root/"calls").read_text().splitlines()}
+        self.assertIn("nln",tools)
+        self.assertNotIn("ntn",tools)
         first=self.episode
         other=self.call("https://example.org/other").stdout
         self.assertNotEqual(url,other)
