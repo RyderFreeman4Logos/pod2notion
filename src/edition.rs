@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -36,9 +36,15 @@ pub struct Edition {
     /// Synthesize the translation with md2audio
     #[arg(long, requires = "translate")]
     audio: bool,
-    /// Edge voice, repeat to rotate voices by speaker
+    /// Use this Edge voice instead of the defaults; repeat for distinct speakers in order
     #[arg(long,requires="audio",value_parser=voice_name)]
     voice: Vec<String>,
+    /// Allow extra speakers to share randomly assigned voices, fixed for this episode
+    #[arg(long, requires = "audio", conflicts_with = "single_voice")]
+    random_reuse: bool,
+    /// Use one voice for every speaker (the preferred voice or one supplied with --voice)
+    #[arg(long, requires = "audio")]
+    single_voice: bool,
     /// Start a fresh translation and bypass hymt cache for its unfinished turns
     #[arg(long, requires = "translate")]
     retranslate: bool,
@@ -129,60 +135,68 @@ struct Voice<'a> {
     voice: &'a str,
 }
 
-fn speaker_config(pool: &[String], count: usize) -> Result<String> {
-    ensure!(!pool.is_empty(), "empty speaker voice pool");
-    let speakers: BTreeMap<_, _> = (0..count)
-        .map(|i| {
-            (
-                format!("Voice{}", i + 1),
-                Voice {
-                    voice: &pool[i % pool.len()],
-                },
-            )
-        })
-        .collect();
-    Ok(toml::to_string(&BTreeMap::from([("speakers", speakers)]))?)
-}
-
 fn audio_root(dir: &Path, dialogue: &str, config: &str) -> Result<PathBuf> {
     let fingerprint = hash(&serde_json::to_vec(&(dialogue, config))?);
     Ok(dir.join(format!("audio-{fingerprint}")))
 }
 
 impl Edition {
-    fn cast(
-        &self,
-        dir: &Path,
-        episode: &str,
-        lang: Language,
-        dialogue: &str,
-        count: usize,
-    ) -> Result<String> {
+    fn default_pool(&self, dir: &Path, episode: &str, lang: Language) -> Result<Vec<String>> {
         let pin = dir.join("default-voices.json");
-        let refresh = self.resynthesize && self.voice.is_empty();
-        if refresh || !pin.exists() {
-            let (catalog, preferred) = lang.voice_catalog();
-            let mut pool: Vec<String> = catalog.lines().map(String::from).collect();
-            let prior = speaker_config(&pool[..preferred], count)?;
-            if !refresh && audio_root(dir, dialogue, &prior)?.is_dir() {
-                // Pre-catalog editions may already have a complete MP3 or resumable turns.
-                pool.truncate(preferred);
-            } else {
-                pool[preferred..]
-                    .sort_by_cached_key(|voice| hash(format!("{episode}\0{voice}").as_bytes()));
-            }
-            save(&pin, &pool)?;
+        let (catalog, preferred) = lang.voice_catalog();
+        let mut pool: Vec<String> = catalog.lines().map(String::from).collect();
+        pool[preferred..]
+            .sort_by_cached_key(|voice| hash(format!("{episode}\0{voice}").as_bytes()));
+        if pin.exists() && !self.resynthesize {
+            let mut pinned: Vec<String> = read(&pin)?;
+            let prefix = format!("{}-", lang.code());
+            ensure!(
+                pinned.iter().all(|v| v.starts_with(&prefix)),
+                "pinned voice language mismatch"
+            );
+            // Extend older, shorter pools while preserving existing assignments.
+            pool.retain(|voice| !pinned.contains(voice));
+            pinned.extend(pool);
+            pool = pinned;
         }
-        if !self.voice.is_empty() {
-            return speaker_config(&self.voice, count);
-        }
-        let pool: Vec<String> = read(&pin)?;
-        let prefix = format!("{}-", lang.code());
+        save(&pin, &pool)?;
+        Ok(pool)
+    }
+
+    fn cast(&self, dir: &Path, episode: &str, lang: Language, count: usize) -> Result<String> {
+        let mut pool = if self.voice.is_empty() {
+            self.default_pool(dir, episode, lang)?
+        } else {
+            self.voice.clone()
+        };
+        let mut seen = BTreeSet::new();
+        pool.retain(|voice| seen.insert(voice.to_ascii_lowercase()));
+        ensure!(!pool.is_empty(), "empty speaker voice pool");
         ensure!(
-            pool.iter().all(|v| v.starts_with(&prefix)),
-            "pinned voice language mismatch"
+            !self.single_voice || self.voice.is_empty() || pool.len() == 1,
+            "--single-voice accepts at most one distinct --voice"
         );
-        speaker_config(&pool, count)
+        ensure!(
+            self.single_voice || self.random_reuse || count <= pool.len(),
+            "TTS stopped: {count} speakers, {} distinct {} available for {}. Supply more --voice values, add --random-reuse to allow sharing, or add --single-voice to use one voice for everyone.",
+            pool.len(),
+            if pool.len() == 1 { "voice" } else { "voices" },
+            lang.code()
+        );
+        let mut speakers = BTreeMap::new();
+        for i in 0..count {
+            let voice = if self.single_voice {
+                &pool[0]
+            } else if let Some(voice) = pool.get(i) {
+                voice
+            } else {
+                pool.iter()
+                    .max_by_key(|v| hash(format!("{episode}\0{i}\0{v}").as_bytes()))
+                    .unwrap()
+            };
+            speakers.insert(format!("Voice{}", i + 1), Voice { voice });
+        }
+        Ok(toml::to_string(&BTreeMap::from([("speakers", speakers)]))?)
     }
 }
 
@@ -302,7 +316,7 @@ pub fn generate(
         if opt.audio {
             // Internal labels keep arbitrary provider IDs and translated markup out of the dialogue grammar.
             let next = speaker_map.len() + 1;
-            let label = speaker_map.entry(speaker).or_insert(next);
+            let label = speaker_map.entry(&first.speaker).or_insert(next);
             dialogue.push_str(&format!(
                 "**Voice{label}:** {}\n\n",
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -317,7 +331,7 @@ pub fn generate(
     if opt.audio {
         ensure!(!dialogue.is_empty(), "no spoken text to synthesize");
         let mp3 = dest.join(format!("{filename}.mp3"));
-        let config = opt.cast(&dir, id, lang, &dialogue, speaker_map.len())?;
+        let config = opt.cast(&dir, id, lang, speaker_map.len())?;
         audio(&dir, &dialogue, &config, opt.resynthesize, &mp3)?;
         eprintln!("Translated audio: {}", mp3.display());
         return Ok((mp3, markdown));
@@ -328,20 +342,18 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
-    fn default_cast_uses_every_voice_before_repeating() -> Result<()> {
+    fn check_cast_at_and_above_capacity() -> Result<()> {
         for lang in [Language::Zh, Language::En] {
             let (catalog, preferred) = lang.voice_catalog();
             let names: Vec<_> = catalog.lines().collect();
             let count = names.len();
-            let cast = |episode: &str| -> Result<Vec<String>> {
+            let cast = |episode: &str, speakers, opts: Edition| -> Result<Vec<String>> {
                 let dir = tempfile::tempdir()?;
-                let config =
-                    Edition::default().cast(dir.path(), episode, lang, "test", count + 1)?;
+                let config = opts.cast(dir.path(), episode, lang, speakers)?;
                 let parsed: toml::Table = toml::from_str(&config)?;
-                Ok((1..=count + 1)
+                Ok((1..=speakers)
                     .map(|i| {
                         parsed["speakers"][format!("Voice{i}")]["voice"]
                             .as_str()
@@ -350,51 +362,53 @@ mod tests {
                     })
                     .collect())
             };
-            let first = cast("episode-one")?;
-            assert_eq!(first[..preferred], names[..preferred]);
-            assert_eq!(first[..count].iter().collect::<BTreeSet<_>>().len(), count);
-            assert!(
-                first
-                    .iter()
-                    .all(|v| v.starts_with(lang.code()) && names.contains(&v.as_str()))
-            );
-            assert_eq!(first[count], first[0]);
-            assert_eq!(first, cast("episode-one")?);
-            assert_ne!(first, cast("episode-two")?);
+            let distinct = cast("one", count, Edition::default())?;
+            assert_eq!(distinct[..preferred], names[..preferred]);
+            assert_eq!(distinct.iter().collect::<BTreeSet<_>>().len(), count);
+            assert!(distinct.iter().all(|v| names.contains(&v.as_str())));
+            assert_ne!(distinct, cast("two", count, Edition::default())?);
+            let overflow = count + 8;
+            let error = cast("one", overflow, Edition::default())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("{overflow} speakers, {count} distinct voices")));
+            let random = || Edition {
+                random_reuse: true,
+                ..Default::default()
+            };
+            let shared = cast("one", overflow, random())?;
+            assert_eq!(shared[..count], distinct);
+            assert!(shared[count..].iter().all(|v| distinct.contains(v)));
+            assert_eq!(shared, cast("one", overflow, random())?);
+            let single = Edition {
+                single_voice: true,
+                ..Default::default()
+            };
+            assert_eq!(cast("one", overflow, single)?, vec![names[0]; overflow]);
         }
         Ok(())
     }
 
     #[test]
-    fn old_default_is_reused_until_explicit_refresh() -> Result<()> {
+    fn shorter_pinned_pool_keeps_its_order_and_gains_distinct_voices() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let lang = Language::Zh;
-        let (catalog, preferred) = lang.voice_catalog();
-        let old_pool = catalog
-            .lines()
-            .take(preferred)
-            .map(String::from)
-            .collect::<Vec<_>>();
-        let old = speaker_config(&old_pool, 15)?;
-        fs::create_dir(audio_root(dir.path(), "dialogue", &old)?)?;
-        let cast = |opts: Edition| opts.cast(dir.path(), "episode", lang, "dialogue", 15);
-        assert_eq!(cast(Edition::default())?, old);
-        let refresh = cast(Edition {
-            resynthesize: true,
-            ..Default::default()
-        })?;
-        assert_ne!(refresh, old);
-        let custom = vec!["zh-TW-HsiaoChenNeural".to_owned()];
-        let only = speaker_config(&custom, 15)?;
+        let pin = dir.path().join("default-voices.json");
+        let names = ["zh-TW-HsiaoChenNeural", "zh-CN-YunyangNeural"];
+        save(&pin, &names)?;
+        let opts = Edition::default();
+        let config = opts.cast(dir.path(), "episode", Language::Zh, 8)?;
+        let parsed: toml::Table = toml::from_str(&config)?;
         assert_eq!(
-            cast(Edition {
-                voice: custom,
-                resynthesize: true,
-                ..Default::default()
-            })?,
-            only
+            parsed["speakers"]["Voice1"]["voice"].as_str(),
+            Some(names[0])
         );
-        assert_eq!(cast(Edition::default())?, refresh);
+        assert_eq!(
+            parsed["speakers"]["Voice2"]["voice"].as_str(),
+            Some(names[1])
+        );
+        let pool: Vec<String> = read(&pin)?;
+        assert_eq!(pool.iter().collect::<BTreeSet<_>>().len(), 8);
+        assert_eq!(config, opts.cast(dir.path(), "episode", Language::Zh, 8)?);
         Ok(())
     }
 }

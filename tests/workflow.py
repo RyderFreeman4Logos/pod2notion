@@ -110,7 +110,20 @@ class Workflow(unittest.TestCase):
         config=Path(audio[-1][audio[-1].index("--speaker-config")+1]).read_text()
         self.assertIn("zh-CN-YunyangNeural",config)
         self.assertIn("zh-TW-HsiaoChenNeural",config)
-        self.call(*zh,"--audio","--voice","TW_zh-TW-HsiaoChenNeural")
+        limited=[*zh,"--audio","--voice","TW_zh-TW-HsiaoChenNeural","--voice","zh-TW-HsiaoChenNeural"]
+        def check_shortage():
+            failure=self.call(*limited,success=False)
+            for hint in ["2 speakers, 1 distinct voice", "--random-reuse", "--single-voice"]:
+                self.assertIn(hint,failure.stderr)
+        check_shortage()
+        self.assertEqual(len(calls("md2audio")),2)
+        self.call(*limited,"--single-voice")
+        shared=calls("md2audio")[-1]
+        shared_config=Path(shared[shared.index("--speaker-config")+1]).read_text()
+        self.assertEqual(shared_config.count('voice = "zh-TW-HsiaoChenNeural"'),2)
+        self.call(*limited,"--random-reuse")
+        check_shortage()
+        self.call(*limited,"--single-voice","--random-reuse",success=False)
         self.assertEqual(len(calls("hymt")),4)
         self.assertEqual(len(calls("md2audio")),3)
         (self.root/"lose-audio").touch()
@@ -125,7 +138,7 @@ class Workflow(unittest.TestCase):
         self.call(*zh,"--retranslate")
         self.assertEqual(len(calls("hymt")),7)
         self.assertTrue(all("--no-cache" in row for row in calls("hymt")[-3:]))
-        en=[URL,"--translate","en","--audio","--voice","EN_en-US-JennyNeural.mp3","--no-notion"]
+        en=[URL,"--translate","en","--audio","--single-voice","--voice","EN_en-US-JennyNeural.mp3","--no-notion"]
         self.call(*en)
         audio=calls("md2audio")[-1]
         self.assertIn("en-US-JennyNeural",Path(audio[audio.index("--speaker-config")+1]).read_text())
