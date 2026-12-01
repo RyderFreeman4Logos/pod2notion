@@ -1,11 +1,12 @@
 mod asr;
+mod edition;
 mod media;
 mod notion;
 mod render;
 mod store;
 use anyhow::{Context, Result, bail, ensure};
 use asr::{Plan, Settings};
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use render::Format;
 use serde::Deserialize;
 use serde_json::json;
@@ -42,6 +43,7 @@ enum Action {
         run: Run,
     },
     /// Continue from the last durable checkpoint
+    #[command(hide = true)]
     Resume {
         episode: String,
         #[command(flatten)]
@@ -63,6 +65,8 @@ enum Action {
 }
 #[derive(Args, Default)]
 struct Run {
+    #[command(flatten)]
+    edition: edition::Edition,
     #[command(flatten)]
     export: Export,
     #[arg(long)]
@@ -296,7 +300,14 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
         ensure!(r.recover_id.is_none(), "no outstanding ASR request");
     }
     let t = export(&ep, &dir, id, &r.export)?;
-    let mut result = t.path.display().to_string();
+    let translated;
+    let (local_output, document) = if let Some(lang) = r.edition.translate {
+        translated = edition::generate(&t, &dir, &r.export.output_dir, id, lang, &r.edition)?;
+        (&translated.0, &translated.1)
+    } else {
+        (&t.path, &t.output)
+    };
+    let mut result = local_output.display().to_string();
     if !r.no_notion {
         match notion::Notion::connect() {
             Ok(n) => {
@@ -318,7 +329,7 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
         }
     }
     if r.export.stdout {
-        write_stdout(t.output.as_bytes())
+        write_stdout(document.as_bytes())
     } else {
         writeln!(io::stdout().lock(), "{result}")?;
         Ok(())
@@ -326,12 +337,31 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
 }
 fn run() -> Result<()> {
     let mut args: Vec<_> = env::args_os().collect();
-    if args.get(1).is_some_and(|s| {
-        s.to_string_lossy().starts_with("https://") || s.to_string_lossy().starts_with("http://")
-    }) {
-        args.insert(1, "ingest".into());
-    }
-    let cli = Cli::parse_from(args);
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
+            ) && args.iter().skip(1).any(|s| {
+                let value = s.to_string_lossy();
+                value.starts_with("https://") || value.starts_with("http://")
+            }) =>
+        {
+            args.insert(1, "ingest".into());
+            match Cli::try_parse_from(args) {
+                Ok(cli) => cli,
+                Err(implicit)
+                    if err.kind() == ErrorKind::UnknownArgument
+                        && implicit.kind() == ErrorKind::UnknownArgument =>
+                {
+                    err.exit()
+                }
+                Err(implicit) => implicit.exit(),
+            }
+        }
+        Err(err) => err.exit(),
+    };
     let explicit_config = cli.config.is_some();
     let file = cli
         .config

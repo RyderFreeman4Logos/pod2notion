@@ -111,7 +111,7 @@ pub fn time(t: f64, decimal: char) -> String {
         ms % 1000
     )
 }
-fn public_source(m: &Metadata) -> String {
+pub(crate) fn public_source(m: &Metadata) -> String {
     let clean = m.webpage_url.split('#').next().unwrap_or("");
     let (base, query) = clean.split_once('?').unwrap_or((clean, ""));
     let authority = base
@@ -138,7 +138,7 @@ pub fn header(m: &Metadata, model: &str, d: f64, count: usize) -> String {
         time(d, '.')
     )
 }
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
         if "\\`*_{}[]<>#!|~".contains(c) {

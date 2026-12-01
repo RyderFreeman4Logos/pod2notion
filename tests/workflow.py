@@ -80,6 +80,58 @@ class Workflow(unittest.TestCase):
         self.assertIn("ASR revision: r2",db.read_text())
         self.assertEqual(self.count_asr(),3)
 
+    def test_translation_and_audio_resume_by_url(self):
+        (self.root/"short").touch()
+        for tool in ["hymt","md2audio"]:
+            (self.bin/tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        def calls(tool):
+            return [row for row in map(json.loads,(self.root/"calls").read_text().splitlines()) if row[0]==tool]
+
+        zh=[URL,"--translate","zh","--no-notion"]
+        (self.root/"lose-translation").touch()
+        self.assertIn("incomplete translation", self.call(*zh, success=False).stderr)
+        self.assertEqual(len(calls("hymt")),2)
+        md=Path(self.call(*zh).stdout.strip())
+        self.assertEqual(len(calls("hymt")),4)
+        self.assertEqual(calls("md2audio"),[])
+        self.assertEqual(self.call("--translate","zh",URL,"--no-notion","--stdout").stdout,(self.root/md).read_text())
+        (self.root/"lose-audio").touch()
+        self.call(*zh,"--audio",success=False)
+        mp3=self.root/self.call(*zh,"--audio").stdout.strip()
+        self.assertEqual(mp3.read_bytes(),b"fake mp3")
+        audio=calls("md2audio")
+        self.assertEqual(len(audio),2)
+        script=Path(audio[-1][-1]).read_text()
+        self.assertEqual(script,"**Voice1:** zh first line\n\n**Voice2:** zh second line\n\n**Voice1:** zh third line\n\n")
+        config=Path(audio[-1][audio[-1].index("--speaker-config")+1]).read_text()
+        self.assertIn("zh-CN-YunyangNeural",config)
+        self.assertIn("zh-TW-HsiaoChenNeural",config)
+        self.call(*zh,"--audio","--voice","TW_zh-TW-HsiaoChenNeural")
+        self.assertEqual(len(calls("hymt")),4)
+        self.assertEqual(len(calls("md2audio")),3)
+        (self.root/"lose-audio").touch()
+        self.call(*zh,"--audio","--resynthesize",success=False)
+        self.assertEqual(mp3.read_bytes(),b"fake mp3")
+        self.call(*zh,"--audio")
+        forced=calls("md2audio")[-2:]
+        configs=[Path(row[row.index("--speaker-config")+1]) for row in forced]
+        self.assertEqual(configs[0],configs[1])
+        self.assertEqual(configs[0].parent.name,"a2")
+        self.assertEqual((self.root/"audio-cache").read_text(),str(configs[0].parent/"cache"))
+        self.call(*zh,"--retranslate")
+        self.assertEqual(len(calls("hymt")),7)
+        self.assertTrue(all("--no-cache" in row for row in calls("hymt")[-3:]))
+        en=[URL,"--translate","en","--audio","--voice","EN_en-US-JennyNeural.mp3","--no-notion"]
+        self.call(*en)
+        audio=calls("md2audio")[-1]
+        self.assertIn("en-US-JennyNeural",Path(audio[audio.index("--speaker-config")+1]).read_text())
+        self.assertEqual(self.count_asr(),1)
+        self.assertEqual(len(calls("yt-dlp")),2)
+        self.env["PATH"]=""
+        (self.root/f"{self.episode.name}.en.mp3").unlink()
+        target=self.root/self.call(*en,"-o","again").stdout.strip()
+        self.assertEqual(target.read_bytes(),b"fake mp3")
+
     def test_continue_second_part(self):
         (self.root/"long").touch()
         (self.root/"lose-second").touch()
@@ -88,7 +140,7 @@ class Workflow(unittest.TestCase):
         status=json.loads(self.call("status",ep.name).stdout)
         self.assertEqual((status["saved_parts"], status["pending_parts"]), (1,[1]))
         first=(ep/"r1/part-0000/asr.raw.json").stat().st_mtime_ns
-        self.call("resume",ep.name,"--retry-unknown","--no-notion")
+        self.call(URL,"--retry-unknown","--no-notion")
         self.assertEqual(self.count_asr(),3)
         self.assertEqual((ep/"r1/part-0000/asr.raw.json").stat().st_mtime_ns,first)
         segs=json.loads((ep/"r1/segments.json").read_text())
@@ -101,7 +153,7 @@ class Workflow(unittest.TestCase):
         ep=self.episode
         self.assertIn("unknown ASR outcome",self.call("resume",ep.name,"--no-notion",success=False).stderr)
         self.assertEqual(self.count_asr(),1)
-        self.call("resume",ep.name,"--retry-unknown","--no-notion")
+        self.call(URL,"--retry-unknown","--no-notion")
         raw=ep/"r1/part-0000/asr.raw.json"
         first=raw.read_bytes()
         self.assertEqual(self.count_asr(),2)

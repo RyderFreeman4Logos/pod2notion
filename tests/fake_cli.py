@@ -22,6 +22,23 @@ def fail_once(name):
         marker.unlink()
         sys.exit(1)
 
+if tool == "hymt":
+    source = sys.stdin.read()
+    if "second line" in source and (root/"lose-translation").exists():
+        (root/"lose-translation").unlink()
+        notice = "Translation incomplete. Untranslated original paragraphs were retained unchanged. Body line numbers below exclude this notice."
+        Path(args[args.index("-o")+1]).write_text(notice+"\n\n"+source)
+        sys.exit(0)
+    lang = args[args.index("-l") + 1]
+    Path(args[args.index("-o") + 1]).write_text(f"{lang} {source}")
+    sys.exit(0)
+if tool == "md2audio":
+    (root/"audio-cache").write_text(os.environ.get("XDG_CACHE_HOME",""))
+    target = Path(args[args.index("-o") + 1])
+    target.write_bytes(b"fake mp3")
+    fail_once("lose-audio")
+    sys.exit(0)
+
 if tool == "yt-dlp":
     data = dict(extractor_key="Example", id="id/1", title="<Talk>", webpage_url="https://example.org/p")
     if args[-1].endswith("/other"):
@@ -41,6 +58,11 @@ if tool == "elevenlabs":
     if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
         fail_once("lose-second")
     fail_once("lose-asr")
+    if (root / "short").exists():
+        lines = ["first line", "second line", "third line"]
+        words = [dict(text=line, start=i*4,end=i*4+3,speaker_id=f"speaker_{i%2}")
+                 for i,line in enumerate(lines)]
+        reply(dict(text="".join(lines),words=words))
     words = []
     for i in range(130):
         words.extend([dict(text=f"word<&{i}", start=i*10, end=i*10+1, speaker_id=f"speaker_{i%2}"),

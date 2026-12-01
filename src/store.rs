@@ -8,6 +8,11 @@ use std::{
 };
 
 pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        && fs::read(path).is_ok_and(|existing| existing == data)
+    {
+        return Ok(());
+    }
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

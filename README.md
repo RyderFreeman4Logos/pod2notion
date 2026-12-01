@@ -1,6 +1,6 @@
 # pod2notion
 
-把一集节目的 HTTP(S) 链接交给 yt-dlp，使用 ElevenLabs Scribe 做原语言转录与说话人分离，保存原始 JSON、带时间戳的 Markdown，并可发布到 Notion。纠错、翻译与朗读由后续工具按需执行。
+把一集节目的 HTTP(S) 链接交给 yt-dlp，使用 ElevenLabs Scribe 做原语言转录与说话人分离，保存原始 JSON、带时间戳的 Markdown，并可发布到 Notion。可选用本机的 hymt 中英互译，再用 md2audio 朗读译文。
 
 ## 安装
 
@@ -23,18 +23,45 @@ pod2notion ingest 'https://example.org/episode' --no-notion
 pod2notion ingest --batch urls.txt -o ./output
 ```
 
-Markdown 始终写入 `-o/--output-dir`，默认当前目录。进度和 episode ID 在 stderr。成功时 stdout 返回经过全文读回的 Notion URL，本地模式返回文件路径。批处理每行一个 URL，顺序执行，遇错停止；重新运行会命中已完成的检查点。
+Markdown 始终写入 `-o/--output-dir`，默认当前目录。进度和 episode ID 在 stderr。成功时 stdout 返回经过全文读回的 Notion URL，本地模式返回文件路径。同一个 URL 再次执行会从已保存的步骤继续。已验证的 ASR 直接复用，Notion 读回核对同一页。批处理每行一个 URL，顺序执行，遇错停止。旧脚本也可继续使用 `resume EPISODE_ID`。
 
 ```sh
 episode=Twitter-2122788000832585728-5078b92febdb
 pod2notion status "$episode"
-pod2notion resume "$episode" -o ./output
+pod2notion 'https://x.com/miriberkeley/status/2122788506519134377' -o ./output
 pod2notion render "$episode" --stdout | hymt -l zh
 pod2notion render "$episode" --format srt -o ./output
 pod2notion render "$episode" --format vtt --stdout -o ./output
 ```
 
 `render` 只读取本地元数据、请求计划及原始 ASR 响应，校验 BLAKE3，然后重新生成文件。移除派生的 Markdown、字幕或 segments.json 后也可重放。它无需账号、网络、源音频或任何外部程序。`--stdout` 输出所选格式的纯正文。生成目录中同名导出会被替换，人工修改请另存。
+
+## 中英互译与译文音频
+
+```sh
+url='https://x.com/miriberkeley/status/2122788506519134377'
+pod2notion "$url" --translate zh --no-notion -o ./output
+pod2notion "$url" --translate zh --audio --no-notion -o ./output
+pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
+```
+
+`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。译文保存为 `ID.zh.md` 或 `ID.en.md`，用原片时间和段号范围标记每次说话。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
+
+中文按说话人首次出现的顺序循环分配 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文默认 `en-US-JennyNeural`。一位说话人在同一集内使用同一音色。重复 `--voice` 可更换音色或排列顺序，例如单独使用台湾音色：
+
+```sh
+pod2notion "$url" --translate zh --audio --voice zh-TW-HsiaoChenNeural --no-notion
+```
+
+译文按 ASR 版本、目标语言及原文分块保存。每块覆盖同一说话人的至多 12 个相邻字幕段。首次运行时逐块落盘，失败后原样重跑即可接续。已完成的 MP3 与译文及音色映射绑定；导出文件被删除或换了输出目录，也能从缓存恢复。翻译模式下 `--stdout` 输出译文 Markdown；`--format srt|vtt` 仍可额外导出原片字幕。
+
+| 想重做的部分 | 参数 |
+| --- | --- |
+| ASR | `--retranscribe` 新建收费转录版本 |
+| 译文 | `--translate zh --retranslate` 新建目标语言的翻译版本，跳过 hymt 缓存 |
+| 译文 MP3 | `--translate zh --audio --resynthesize` 复用译文，跳过音频缓存 |
+
+强制重做后如需接续，去掉强制参数再运行。旧版本保存在节目数据目录；同名导出文件在对应的新产物完成后替换。更换音色后直接重跑 `--audio` 即可复用译文。若切换了 hymt 的模型并希望采用新模型的译文，请显式加 `--retranslate`。
 
 ## 数据和费用
 
@@ -43,7 +70,7 @@ pod2notion render "$episode" --format vtt --stdout -o ./output
 - 每个节目按 extractor 和稳定媒体 ID 归档到 `episodes/ID/`。原始 URL 单独建立本地索引。备份整个数据目录可保留重放和恢复能力。
 - `metadata.json` 保存来源信息，`audio.json` 记录下载音频的大小、时长和校验和。默认保留音频。配置 `retain_audio = false` 会在成功后删除节目缓存中的音频，重放仍可使用原始 ASR。
 - `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json` 和 `transcript.original.md` 是可重建产物。每个节目使用独占文件锁。
-- 普通 `resume` 跳过已完成的分片。未知收费状态会停止。若在 ElevenLabs 侧找到了对应转录 ID，使用 `resume ID --recover-id TRANSCRIPTION_ID` 取回第一个待确认分片。核对该 ID 确实属于此段音频。如果必须再次提交，`--retry-unknown` 明确允许该请求再次收费。明确的 4xx 拒绝会保留记录，修正原因后可以恢复。
+- 重跑原 URL 会跳过已完成的分片。未知收费状态会停止。若在 ElevenLabs 侧找到了对应转录 ID，使用 `pod2notion URL --recover-id TRANSCRIPTION_ID` 取回第一个待确认分片。核对该 ID 确实属于此段音频。如果必须再次提交，`--retry-unknown` 明确允许该请求再次收费。明确的 4xx 拒绝会保留记录，修正原因后可以恢复。
 - `--retranscribe` 发起新的收费转录并保留旧版本。使用 `render ID --revision 1` 可重放旧版本。编辑之前导出的文件请先另存。单个请求能容纳时尽量整集提交，过长或过大时按原时间切分并独立检查点。跨分片的说话人标有分片号，边界处的同一人需要人工确认。
 - 默认保留所有停顿。`--vad` 启用保守的静音检测，仅裁剪所有声道连续至少 8 秒、低于 −120 dB 的区间，两端各保留 1.5 秒。保留区间写入请求计划，导出的字幕映射回原片时间轴。有底噪的节目可能几乎没有节省。
 
@@ -53,7 +80,7 @@ pod2notion render "$episode" --format vtt --stdout -o ./output
 
 ```sh
 pod2notion ingest URL --parent page:UUID
-pod2notion resume EPISODE_ID --parent data-source:UUID
+pod2notion URL --parent data-source:UUID
 ```
 
 `POD2NOTION_PARENT` 和 TOML 的 `parent` 也可指定目的地。恢复时复用已记录的目的地。每个节目绑定一页。重跑会以本地稿覆盖该页标题和全部正文，包括修复改写的段落、移除多出的块和补齐缺少的段落。请将要保留的手工笔记放在另一页。相同内容直接校验。发布前保存意图，发布后分页读回，逐块比较类型、顺序和完整文本。若创建应答丢失，会按标题与父级查找页面；追加应答丢失时检查已存在的内容。当远端状态仍不确定时会停下，可稍后再次恢复。`--republish` 要求在同一页完成同步，`--retranscribe` 会创建新的本地 ASR 版本并覆盖同一 Notion 页。
@@ -74,4 +101,4 @@ cargo test --locked
 
 测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR 和 Notion，包括有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏以及无外部命令时的离线重放。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
-MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。朗读接口另以短中文样本验证，尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
+MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长 24 分 04 秒。清空 PATH 后重跑同一 URL，译文和音频均命中缓存。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
