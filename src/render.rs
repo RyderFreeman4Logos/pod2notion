@@ -1,5 +1,5 @@
-use crate::media::Metadata;
-use anyhow::{Context, Result, ensure};
+use crate::media::{Chapter, Metadata};
+use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -308,6 +308,64 @@ pub fn label(s: &Segment) -> String {
         single_line(s.speaker.as_deref().unwrap_or("Unattributed"))
     )
 }
+#[derive(Clone, Debug, PartialEq)]
+struct ChapterEntry {
+    start_time: f64,
+    title: String,
+    range: Option<(usize, usize)>,
+}
+fn chapter_entries(chapters: Option<&[Chapter]>, segs: &[Segment]) -> Vec<ChapterEntry> {
+    let Some(raw) = chapters else {
+        return Vec::new();
+    };
+    let mut valid: Vec<(f64, Option<f64>, String)> = raw
+        .iter()
+        .filter_map(|c| {
+            if !c.start_time.is_finite() || c.start_time < 0.0 {
+                return None;
+            }
+            let title = single_line(c.title.as_deref()?).trim().to_owned();
+            if title.is_empty() {
+                return None;
+            }
+            let start_time = if c.start_time == 0.0 {
+                0.0
+            } else {
+                c.start_time
+            };
+            Some((start_time, c.end_time, title))
+        })
+        .collect();
+    valid.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let last_idx = valid.len().saturating_sub(1);
+    valid
+        .iter()
+        .enumerate()
+        .map(|(i, (lo, end_time, title))| {
+            let is_last = i == last_idx;
+            let hi = match end_time {
+                Some(end) if end.is_finite() && *end > *lo => *end,
+                _ => valid.get(i + 1).map_or(f64::INFINITY, |next| next.0),
+            };
+            let mut range: Option<(usize, usize)> = None;
+            for s in segs {
+                let in_chapter =
+                    s.start >= *lo && if is_last { s.start <= hi } else { s.start < hi };
+                if in_chapter {
+                    range = Some(match range {
+                        Some((first, last)) => (first.min(s.id), last.max(s.id)),
+                        None => (s.id, s.id),
+                    });
+                }
+            }
+            ChapterEntry {
+                start_time: *lo,
+                title: title.clone(),
+                range,
+            }
+        })
+        .collect()
+}
 pub fn document(
     meta: &Metadata,
     info: &Provenance<'_>,
@@ -334,15 +392,54 @@ pub fn document(
         "END OF TRANSCRIPT | Episode: {episode} | Revision: {revision} | Schema: {} | Segments: {summary} | Source fingerprint: {fp}",
         view.schema(),
     );
-    let mut blocks = vec![
-        ("paragraph", header.clone()),
-        ("heading_2", "Full transcript".into()),
-    ];
+    let chapters = chapter_entries(meta.chapters.as_deref(), segs);
+    let mut blocks = vec![("paragraph", header.clone())];
     let mut markdown = format!(
-        "# {}\n\n{}\n\n## Full transcript\n\n",
+        "# {}\n\n{}\n\n",
         escape(&single_line(&meta.title)),
         header.lines().map(escape).collect::<Vec<_>>().join("  \n")
     );
+    if !chapters.is_empty() {
+        blocks.push(("heading_2", "Chapters".into()));
+        markdown.push_str("## Chapters\n\n");
+        let mut current = String::new();
+        let mut current_chars = 0usize;
+        for ch in &chapters {
+            let ts = short_time(ch.start_time);
+            let (plain_line, md_line) = match ch.range {
+                Some((first, last)) => {
+                    let range = id_range(first, last);
+                    (
+                        format!("- {ts} {} ({range})", ch.title),
+                        format!("- {ts} {} ({range})", escape(&ch.title)),
+                    )
+                }
+                None => (
+                    format!("- {ts} {}", ch.title),
+                    format!("- {ts} {}", escape(&ch.title)),
+                ),
+            };
+            markdown.push_str(&md_line);
+            markdown.push('\n');
+            let line_chars = plain_line.chars().count();
+            if !current.is_empty() && current_chars + 1 + line_chars > HARD_SPLIT_CHARS {
+                blocks.push(("paragraph", std::mem::take(&mut current)));
+                current_chars = 0;
+            }
+            if !current.is_empty() {
+                current.push('\n');
+                current_chars += 1;
+            }
+            current.push_str(&plain_line);
+            current_chars += line_chars;
+        }
+        if !current.is_empty() {
+            blocks.push(("paragraph", current));
+        }
+        markdown.push('\n');
+    }
+    blocks.push(("heading_2", "Full transcript".into()));
+    markdown.push_str("## Full transcript\n\n");
     match view {
         View::Compact => {
             for p in paragraphs(segs) {
@@ -385,12 +482,12 @@ pub fn document(
         blocks,
     })
 }
-fn is_valid_short_time(s: &str) -> bool {
+fn parse_short_time_secs(s: &str) -> Option<u64> {
     let mut parts = s.split(':');
     let (Some(h), Some(m), Some(sec), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return false;
+        return None;
     };
     if h.len() < 2
         || !h.bytes().all(|b| b.is_ascii_digit())
@@ -399,16 +496,18 @@ fn is_valid_short_time(s: &str) -> bool {
         || sec.len() != 2
         || !sec.bytes().all(|b| b.is_ascii_digit())
     {
-        return false;
+        return None;
     }
-    let (Ok(h), Ok(m), Ok(sec)) = (h.parse::<u64>(), m.parse::<u64>(), sec.parse::<u64>()) else {
-        return false;
-    };
-    m < 60
-        && sec < 60
-        && h.checked_mul(3600)
-            .and_then(|v| v.checked_add(m * 60 + sec))
-            .is_some()
+    let h: u64 = h.parse().ok()?;
+    let m: u64 = m.parse().ok()?;
+    let sec: u64 = sec.parse().ok()?;
+    if m >= 60 || sec >= 60 {
+        return None;
+    }
+    h.checked_mul(3600)?.checked_add(m * 60 + sec)
+}
+fn is_valid_short_time(s: &str) -> bool {
+    parse_short_time_secs(s).is_some()
 }
 fn is_valid_full_time(s: &str) -> bool {
     let Some((hms, ms)) = s.split_once('.') else {
@@ -470,6 +569,68 @@ fn parse_segments_summary(s: &str) -> Result<usize> {
         );
     }
     Ok(count)
+}
+fn looks_like_segment_ref(s: &str) -> bool {
+    let is_s_digits = |t: &str, min_len: usize| {
+        t.strip_prefix('S')
+            .is_some_and(|d| d.len() >= min_len && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if let Some((a, b)) = s.split_once('–') {
+        is_s_digits(a, 5) || is_s_digits(b, 5) || (is_s_digits(a, 1) && is_s_digits(b, 1))
+    } else if let Some((a, b)) = s.split_once('-') {
+        is_s_digits(a, 5) || is_s_digits(b, 5)
+    } else {
+        is_s_digits(s, 5)
+    }
+}
+fn verify_chapter_line(line: &str, expected_count: usize, prev_ts: &mut Option<u64>) -> Result<()> {
+    ensure!(!line.contains('\r'), "malformed chapter line: {line}");
+    let body = line
+        .strip_prefix("- ")
+        .with_context(|| format!("malformed chapter line: {line}"))?;
+    let (ts_str, rest) = body
+        .split_once(' ')
+        .with_context(|| format!("malformed chapter line: {line}"))?;
+    let secs = parse_short_time_secs(ts_str)
+        .with_context(|| format!("invalid chapter timestamp in line: {line}"))?;
+    if let Some(prev) = *prev_ts {
+        ensure!(
+            secs >= prev,
+            "chapter timestamps are not non-decreasing: {line}"
+        );
+    }
+    *prev_ts = Some(secs);
+    ensure!(
+        !rest.is_empty() && rest.trim() == rest,
+        "malformed chapter title in line: {line}"
+    );
+    let title = if let Some(inner) = rest.strip_suffix(')') {
+        if let Some((before, ref_str)) = inner.rsplit_once(" (") {
+            if looks_like_segment_ref(ref_str) {
+                let (_, last) = parse_id_range(ref_str)?;
+                ensure!(
+                    last <= expected_count,
+                    "chapter segment S{last:05} exceeds declared count {expected_count}"
+                );
+                before
+            } else {
+                rest
+            }
+        } else if let Some(ref_str) = inner.strip_prefix('(')
+            && looks_like_segment_ref(ref_str)
+        {
+            bail!("chapter line missing title: {line}");
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    ensure!(
+        !title.trim().is_empty(),
+        "chapter line has empty title: {line}"
+    );
+    Ok(())
 }
 pub fn verify_blocks(
     blocks: &[(&str, &str)],
@@ -539,8 +700,28 @@ pub fn verify_blocks(
         "provenance header fingerprint mismatch"
     );
     ensure!(fields.len() == 10, "unexpected provenance header fields");
+
+    let mut pos = 1usize;
+    if blocks.get(pos) == Some(&("heading_2", "Chapters")) {
+        pos += 1;
+        let chapter_start = pos;
+        let mut prev_ts = None;
+        while pos < blocks.len() - 1 && blocks[pos] != ("heading_2", "Full transcript") {
+            let (kind, text) = blocks[pos];
+            ensure!(
+                kind == "paragraph",
+                "chapter block {} must be a paragraph block",
+                pos - chapter_start + 1
+            );
+            for line in text.split('\n') {
+                verify_chapter_line(line, expected_count, &mut prev_ts)?;
+            }
+            pos += 1;
+        }
+        ensure!(pos > chapter_start, "Chapters section has no chapter lines");
+    }
     ensure!(
-        blocks[1] == ("heading_2", "Full transcript"),
+        blocks.get(pos) == Some(&("heading_2", "Full transcript")),
         "missing Full transcript heading block"
     );
 
@@ -587,7 +768,7 @@ pub fn verify_blocks(
         "terminal marker fingerprint mismatch"
     );
 
-    let entries = &blocks[2..blocks.len() - 1];
+    let entries = &blocks[pos + 1..blocks.len() - 1];
     if expected_count == 0 {
         ensure!(
             entries.is_empty(),
@@ -712,6 +893,7 @@ mod tests {
             uploader: Some("Host".into()),
             upload_date: Some("20261201".into()),
             description: None,
+            chapters: None,
         }
     }
 
@@ -1097,6 +1279,200 @@ mod tests {
         mixed_loc[2].1 = granular.blocks[2].1.clone();
         let refs: Vec<(&str, &str)> = mixed_loc.iter().map(|(k, v)| (*k, v.as_str())).collect();
         assert!(verify_blocks(&refs, ep, "r1", &compact.fingerprint).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn chapters_mapping_rendering_packing_and_verification() -> Result<()> {
+        let segs = vec![
+            seg(1, 0.0, 4.0, Some("s0"), "Welcome."),
+            seg(2, 5.0, 9.0, Some("s0"), "Overview."),
+            seg(3, 10.0, 14.0, Some("s1"), "Deep dive."),
+            seg(4, 30.0, 35.0, Some("s0"), "Closing note."),
+        ];
+        let ep = "Example-ep1-1234567890ab";
+
+        // None, empty, and all-invalid chapters produce identical output with no Chapters section.
+        let baseline = document(&meta(), &prov(false), View::Compact, &segs)?;
+        for bad in [
+            Some(vec![]),
+            Some(vec![
+                Chapter {
+                    start_time: f64::NAN,
+                    end_time: Some(10.0),
+                    title: Some("NaN".into()),
+                },
+                Chapter {
+                    start_time: f64::INFINITY,
+                    end_time: None,
+                    title: Some("Inf".into()),
+                },
+                Chapter {
+                    start_time: -1.0,
+                    end_time: Some(5.0),
+                    title: Some("Negative".into()),
+                },
+                Chapter {
+                    start_time: 0.0,
+                    end_time: Some(5.0),
+                    title: None,
+                },
+                Chapter {
+                    start_time: 5.0,
+                    end_time: Some(10.0),
+                    title: Some("  \r\n\t ".into()),
+                },
+            ]),
+        ] {
+            let mut m = meta();
+            m.chapters = bad;
+            let doc = document(&m, &prov(false), View::Compact, &segs)?;
+            assert_eq!(doc.markdown, baseline.markdown);
+            assert_eq!(doc.blocks, baseline.blocks);
+        }
+
+        // Unsorted chapters + invalid entries + missing end_time + empty-segment chapter + special chars.
+        let mut m = meta();
+        m.chapters = Some(vec![
+            Chapter {
+                start_time: 20.0,
+                end_time: Some(25.0),
+                title: Some("Interlude (Part 1)".into()),
+            },
+            Chapter {
+                start_time: 30.0,
+                end_time: Some(30.0), // invalid end_time == start_time falls back to infinity
+                title: Some("Outro\nSummary".into()),
+            },
+            Chapter {
+                start_time: 10.0,
+                end_time: None, // falls back to next chapter's start_time (20.0)
+                title: Some("Deep <Dive> [1]".into()),
+            },
+            Chapter {
+                start_time: 0.0,
+                end_time: Some(10.0),
+                title: Some("  Intro  ".into()),
+            },
+            Chapter {
+                start_time: -5.0,
+                end_time: Some(1.0),
+                title: Some("Ignored".into()),
+            },
+        ]);
+        for view in [View::Compact, View::Granular] {
+            let doc = document(&m, &prov(false), view, &segs)?;
+            assert_eq!(doc.blocks[1], ("heading_2", "Chapters".into()));
+            assert_eq!(
+                doc.blocks[2],
+                (
+                    "paragraph",
+                    [
+                        "- 00:00:00 Intro (S00001–S00002)",
+                        "- 00:00:10 Deep <Dive> [1] (S00003)",
+                        "- 00:00:20 Interlude (Part 1)",
+                        "- 00:00:30 Outro Summary (S00004)",
+                    ]
+                    .join("\n")
+                )
+            );
+            assert_eq!(doc.blocks[3], ("heading_2", "Full transcript".into()));
+            assert!(doc.markdown.contains(
+                "## Chapters\n\n\
+                 - 00:00:00 Intro (S00001–S00002)\n\
+                 - 00:00:10 Deep \\<Dive\\> \\[1\\] (S00003)\n\
+                 - 00:00:20 Interlude (Part 1)\n\
+                 - 00:00:30 Outro Summary (S00004)\n\n\
+                 ## Full transcript\n\n"
+            ));
+            let refs: Vec<(&str, &str)> =
+                doc.blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            assert_eq!(verify_blocks(&refs, ep, "r1", &doc.fingerprint)?, 4);
+        }
+
+        // Long chapter list packs into compact >1 paragraph blocks (each <= 1500 chars).
+        let mut long_meta = meta();
+        long_meta.chapters = Some(
+            (0..40)
+                .map(|i| Chapter {
+                    start_time: (i * 60) as f64,
+                    end_time: Some(((i + 1) * 60) as f64),
+                    title: Some(format!("Chapter {:02}: {}", i + 1, "x".repeat(40))),
+                })
+                .collect(),
+        );
+        let long_doc = document(&long_meta, &prov(false), View::Compact, &segs)?;
+        let full_idx = long_doc
+            .blocks
+            .iter()
+            .position(|b| *b == ("heading_2", "Full transcript".into()))
+            .unwrap();
+        let chapter_blocks = &long_doc.blocks[2..full_idx];
+        assert!(chapter_blocks.len() >= 2 && chapter_blocks.len() <= 3);
+        for (kind, text) in chapter_blocks {
+            assert_eq!(*kind, "paragraph");
+            assert!(text.chars().count() <= HARD_SPLIT_CHARS);
+        }
+        let refs: Vec<(&str, &str)> = long_doc
+            .blocks
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        assert_eq!(verify_blocks(&refs, ep, "r1", &long_doc.fingerprint)?, 4);
+
+        // verify_blocks rejections for chapters.
+        let doc = document(&m, &prov(false), View::Compact, &segs)?;
+        let fp = doc.fingerprint.as_str();
+        let check = |blks: &[(&str, String)]| {
+            let refs: Vec<(&str, &str)> = blks.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            verify_blocks(&refs, ep, "r1", fp)
+        };
+
+        // Out-of-range single and range chapter segment IDs
+        for bad_line in [
+            "- 00:00:00 Intro (S00005)",
+            "- 00:00:00 Intro (S00001–S00005)",
+            "- 00:00:00 Intro (S00003–S00001)",
+            "- 00:00:00 Intro (S00001–S00001)",
+            "- 00:00:00 Intro (S00000)",
+            "- 00:00:00 Intro (S1–S2)",
+            "- 00:00:00 (S00001)",
+            "- 00:00:00   ",
+            "00:00:00 Missing bullet",
+            "- 00:99:00 Invalid timestamp",
+            "- 00:00:10 Later\n- 00:00:05 Earlier",
+            "- 00:00:00 Trailing newline\n",
+        ] {
+            let mut mutated = doc.blocks.clone();
+            mutated[2].1 = bad_line.into();
+            assert!(
+                check(&mutated).is_err(),
+                "expected verify_blocks to reject chapter block: {bad_line:?}"
+            );
+        }
+
+        // Empty Chapters section (heading with 0 chapter paragraph blocks)
+        let mut empty_chapters = doc.blocks.clone();
+        empty_chapters.remove(2);
+        assert!(check(&empty_chapters).is_err());
+
+        // Non-paragraph block inside Chapters section
+        let mut wrong_kind = doc.blocks.clone();
+        wrong_kind[2].0 = "heading_3";
+        assert!(check(&wrong_kind).is_err());
+
+        // Misplaced Chapters heading after Full transcript
+        let mut misplaced = baseline.blocks.clone();
+        misplaced.insert(2, ("heading_2", "Chapters".into()));
+        misplaced.insert(3, ("paragraph", "- 00:00:00 Intro (S00001)".into()));
+        let refs: Vec<(&str, &str)> = misplaced.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        assert!(verify_blocks(&refs, ep, "r1", &baseline.fingerprint).is_err());
+
+        // Non-decreasing timestamps enforced across split chapter blocks
+        let mut cross_block = doc.blocks.clone();
+        cross_block[2].1 = "- 00:01:00 First".into();
+        cross_block.insert(3, ("paragraph", "- 00:00:30 Second".into()));
+        assert!(check(&cross_block).is_err());
         Ok(())
     }
 }

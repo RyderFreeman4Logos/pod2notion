@@ -261,5 +261,93 @@ class Workflow(unittest.TestCase):
         self.assertIn("END OF TRANSCRIPT | Episode:", compact_md)
         self.assertIn("END OF TRANSCRIPT | Episode:", granular_md)
 
+    def test_native_chapters_index(self):
+        (self.root / "short").touch()
+        (self.root / "chapters").touch()
+        def plain(block):
+            return "".join(r["plain_text"] for r in block[block["type"]]["rich_text"])
+
+        url = self.call(URL).stdout
+        self.assertEqual(url, "https://notion.so/" + "0" * 32 + "\n")
+        ep = self.episode
+        meta = json.loads((ep / "metadata.json").read_text())
+        self.assertEqual(len(meta["chapters"]), 3)
+
+        expected_md = (
+            "## Chapters\n\n"
+            "- 00:00:00 Intro \\<1\\> (S00001–S00002)\n"
+            "- 00:00:05 Main Discussion (S00003)\n"
+            "- 00:00:20 Silent Outro\n\n"
+            "## Full transcript\n\n"
+        )
+        self.assertIn(expected_md, (self.root / f"{ep.name}.md").read_text())
+        self.assertIn(expected_md, (ep / "r1/transcript.original.md").read_text())
+
+        blocks = json.loads((self.root / "blocks").read_text())
+        readback = json.loads((ep / "notion/blocks.json").read_text())
+        self.assertEqual(blocks, readback)
+        self.assertEqual(len(blocks), 8)
+        self.assertEqual((blocks[1]["type"], plain(blocks[1])), ("heading_2", "Chapters"))
+        self.assertEqual(
+            (blocks[2]["type"], plain(blocks[2])),
+            (
+                "paragraph",
+                "- 00:00:00 Intro <1> (S00001–S00002)\n"
+                "- 00:00:05 Main Discussion (S00003)\n"
+                "- 00:00:20 Silent Outro",
+            ),
+        )
+        self.assertEqual((blocks[3]["type"], plain(blocks[3])), ("heading_2", "Full transcript"))
+
+        self.env["PATH"] = ""
+        for extra in ([], ["--granular"]):
+            rendered = self.call("render", ep.name, *extra, "--stdout", "-o", "replay").stdout
+            self.assertIn(expected_md, rendered)
+
+    def test_audio_event_only_speaker_excluded_from_tts(self):
+        (self.root / "audio-events").touch()
+        for tool in ["hymt", "md2audio"]:
+            (self.bin / tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        def calls(tool):
+            return [row for row in map(json.loads, (self.root / "calls").read_text().splitlines()) if row[0] == tool]
+
+        tight = [
+            URL,
+            "--translate", "zh",
+            "--audio",
+            "--voice", "zh-CN-YunyangNeural",
+            "--voice", "zh-TW-HsiaoChenNeural",
+            "--no-notion",
+        ]
+        mp3 = self.root / self.call(*tight).stdout.strip()
+        self.assertEqual(mp3.read_bytes(), b"fake mp3")
+        ep = self.episode
+
+        zh_md = (self.root / f"{ep.name}.zh.md").read_text()
+        for marker in ["S00001", "S00002", "S00003", "S00004", r"speaker\_2", "indistinct background chatter"]:
+            self.assertIn(marker, zh_md)
+
+        synth = calls("md2audio")[-1]
+        dialogue = Path(synth[-1]).read_text()
+        self.assertEqual(
+            dialogue,
+            "**Voice1:** zh first line\n\n"
+            "**Voice2:** zh second line\n\n"
+            "**Voice1:** zh [laughing] third line\n\n",
+        )
+        self.assertNotIn("indistinct background chatter", dialogue)
+        self.assertNotIn("Voice3", dialogue)
+
+        voices = Path(synth[synth.index("--speaker-config") + 1]).read_text()
+        self.assertIn("Voice1", voices)
+        self.assertIn("Voice2", voices)
+        self.assertNotIn("Voice3", voices)
+
+        one_voice = self.call(
+            URL, "--translate", "zh", "--audio", "--voice", "zh-CN-YunyangNeural", "--no-notion",
+            success=False,
+        )
+        self.assertIn("2 speakers, 1 distinct voice", one_voice.stderr)
+
 if __name__ == "__main__":
     unittest.main()
