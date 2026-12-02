@@ -4,6 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Chapter {
+    pub start_time: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Metadata {
     pub extractor_key: String,
@@ -13,6 +22,8 @@ pub struct Metadata {
     pub uploader: Option<String>,
     pub upload_date: Option<String>,
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<Vec<Chapter>>,
 }
 impl Metadata {
     pub fn key(&self) -> String {
@@ -395,6 +406,52 @@ mod tests {
         let out = dir.path().join("input.flac");
         chunk(&source, &out, p)?;
         assert!((probe(&out)? - 5.).abs() < 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_chapters_deserialize_legacy_null_and_valid() -> Result<()> {
+        let base = serde_json::json!({
+            "extractor_key": "Youtube",
+            "id": "abc123",
+            "title": "Sample",
+            "webpage_url": "https://www.youtube.com/watch?v=abc123",
+            "uploader": "Host",
+            "upload_date": "20261201",
+            "description": "00:00 Ignored description timestamp"
+        });
+        let legacy: Metadata = serde_json::from_value(base.clone())?;
+        assert_eq!(legacy.chapters, None);
+        assert!(serde_json::to_value(&legacy)?.get("chapters").is_none());
+
+        let mut with_null = base.clone();
+        with_null["chapters"] = Value::Null;
+        let null_chapters: Metadata = serde_json::from_value(with_null)?;
+        assert_eq!(null_chapters.chapters, None);
+
+        let mut with_chapters = base;
+        with_chapters["chapters"] = serde_json::json!([
+            {"start_time": 0, "end_time": 42.5, "title": "Intro"},
+            {"start_time": 42.5, "title": null}
+        ]);
+        let parsed: Metadata = serde_json::from_value(with_chapters)?;
+        assert_eq!(
+            parsed.chapters,
+            Some(vec![
+                Chapter {
+                    start_time: 0.0,
+                    end_time: Some(42.5),
+                    title: Some("Intro".into()),
+                },
+                Chapter {
+                    start_time: 42.5,
+                    end_time: None,
+                    title: None,
+                },
+            ])
+        );
+        let roundtrip: Metadata = serde_json::from_value(serde_json::to_value(&parsed)?)?;
+        assert_eq!(roundtrip.chapters, parsed.chapters);
         Ok(())
     }
 }

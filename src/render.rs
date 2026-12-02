@@ -712,6 +712,7 @@ mod tests {
             uploader: Some("Host".into()),
             upload_date: Some("20261201".into()),
             description: None,
+            chapters: None,
         }
     }
 
