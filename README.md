@@ -54,9 +54,12 @@ episode=Twitter-2122788000832585728-5078b92febdb
 pod2notion status "$episode"
 pod2notion 'https://x.com/miriberkeley/status/2122788506519134377' -o ./output
 pod2notion render "$episode" --stdout | hymt -l zh
+pod2notion render "$episode" --granular -o ./output
 pod2notion render "$episode" --format srt -o ./output
 pod2notion render "$episode" --format vtt --stdout -o ./output
 ```
+
+Markdown 与 Notion 默认采用紧凑段落视图（`compact-v1`）：在不改动原始 `segments.json` 与字幕段号的前提下，按确定性规则无损合并相邻的同说话人段落（遇到说话人变化、分片说话人前缀变化、非连续段号、时间回退或 ≥ 2.5 秒停顿时切分；句末标点后达到 700 字符软切分，达到 1500 字符硬切分，超长单段仍完整保留）。跨段拼接采用 CJK 感知空白规范化：相邻 CJK 汉字、假名或全角标点之间不插入空格，其余边界使用单个 ASCII 空格。每段保留 `HH:MM:SS | 说话人 | S00001–S00012`（单段为 `S00001`）定位头。传入 `--granular` 可在 `ingest`、`resume` 或 `render` 时输出旧版逐段视图（`granular-v1`）；无论是否传入 `--granular`，节目目录下的 `rN/transcript.original.md` 始终保存规范的紧凑视图，`-o/--output-dir`、`--stdout` 与本次 Notion 发布则按请求的视图生成。
 
 `render` 只读取本地元数据、请求计划及原始 ASR 响应，校验 BLAKE3，然后重新生成文件。移除派生的 Markdown、字幕或 segments.json 后也可重放。它无需账号、网络、源音频或任何外部程序。`--stdout` 输出所选格式的纯正文。生成目录中同名导出会被替换，人工修改请另存。
 
@@ -102,7 +105,7 @@ pod2notion "$url" --translate zh --audio --single-voice --voice zh-TW-HsiaoChenN
 
 - 每个节目按 extractor 和稳定媒体 ID 归档到 `episodes/ID/`。原始 URL 单独建立本地索引。备份整个数据目录可保留重放和恢复能力。
 - `metadata.json` 保存来源信息，`audio.json` 记录下载音频的大小、时长和校验和。默认保留音频。配置 `retain_audio = false` 会在成功后删除节目缓存中的音频，重放仍可使用原始 ASR。
-- `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json` 和 `transcript.original.md` 是可重建产物。每个节目使用独占文件锁。
+- `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json`、`transcript.original.md` 以及 SRT/VTT 字幕均为可重建产物，且 `segments.json` 与字幕保留原始细粒度段号和词级时间轴。Markdown 与 Notion 的文首来源信息和文末结束标记都会写入基于规范 `segments.json` 计算的 `Source fingerprint: blake3:...`。每个节目使用独占文件锁。
 - 重跑原 URL 会跳过已完成的分片。未知收费状态会停止。若在 ElevenLabs 侧找到了对应转录 ID，使用 `pod2notion URL --recover-id TRANSCRIPTION_ID` 取回第一个待确认分片。核对该 ID 确实属于此段音频。如果必须再次提交，`--retry-unknown` 明确允许该请求再次收费。明确的 4xx 拒绝会保留记录，修正原因后可以恢复。
 - `--retranscribe` 发起新的收费转录并保留旧版本。使用 `render ID --revision 1` 可重放旧版本。编辑之前导出的文件请先另存。单个请求能容纳时尽量整集提交，过长或过大时按原时间切分并独立检查点。跨分片的说话人标有分片号，边界处的同一人需要人工确认。
 - 默认保留所有停顿。`--vad` 启用保守的静音检测，仅裁剪所有声道连续至少 8 秒、低于 −120 dB 的区间，两端各保留 1.5 秒。保留区间写入请求计划，导出的字幕映射回原片时间轴。有底噪的节目可能几乎没有节省。
@@ -116,9 +119,9 @@ pod2notion ingest URL --parent page:UUID
 pod2notion URL --parent data-source:UUID
 ```
 
-`POD2NOTION_PARENT` 和 TOML 的 `parent` 也可指定目的地。恢复时复用已记录的目的地。每个节目绑定一页。重跑会以本地稿覆盖该页标题和全部正文，包括修复改写的段落、移除多出的块和补齐缺少的段落。请将要保留的手工笔记放在另一页。相同内容直接校验。发布前保存意图，发布后分页读回，逐块比较类型、顺序和完整文本。若创建应答丢失，会按标题与父级查找页面；追加应答丢失时检查已存在的内容。当远端状态仍不确定时会停下，可稍后再次恢复。`--republish` 要求在同一页完成同步，`--retranscribe` 会创建新的本地 ASR 版本并覆盖同一 Notion 页。
+`POD2NOTION_PARENT` 和 TOML 的 `parent` 也可指定目的地。恢复时复用已记录的目的地。每个节目绑定一页，默认发布紧凑段落视图（`compact-v1`），加 `--granular` 可发布旧版逐段视图（`granular-v1`）。页首为结构化来源信息块（含 `Episode`、`ASR revision`、`Schema`、`Segments` 与 `Source fingerprint`），页尾为单行完整性标记块 `END OF TRANSCRIPT | Episode: ... | Revision: ... | Schema: ... | Segments: ... | Source fingerprint: blake3:...`。重跑会以本地稿覆盖该页标题和全部正文，包括修复改写的段落、移除多出的块和补齐缺少的段落。把此前已发布的旧版逐段 Notion 页面迁移为默认紧凑视图时，直接重跑原 URL（或 `resume` / `--republish`）即可复用本地缓存的 ASR（不产生新的转录费用），原地改写保留块并删除多余旧块，页面 URL 保持不变。请将要保留的手工笔记放在另一页。相同内容直接校验。发布前保存意图，发布后分页读回，逐块比较类型、顺序和完整文本，并校验起止块及段号连续覆盖。若创建应答丢失，会按标题与父级查找页面；追加应答丢失时检查已存在的内容。当远端状态仍不确定时会停下，可稍后再次恢复。`--republish` 要求在同一页完成同步，`--retranscribe` 会创建新的本地 ASR 版本并覆盖同一 Notion 页。
 
-阅读代理可以直接读取页面。若 Markdown 视图截断，通过 `ntn api v1/blocks/PAGE_ID/children` 的 `next_cursor` 分页，后续请求加 `start_cursor==CURSOR`。比对页首总数与连续的 S00001… 段号。站点地址和访问凭据由相应 CLI 管理。音频和 ASR 参数发送给 ElevenLabs，Notion 接收来源信息和原始语言转录稿。访问控制遵从所选父级。处理私有节目可加 `--no-notion`。
+阅读代理可以直接读取页面，但不能仅凭页首与页尾判断全文完整。完整核对步骤如下：先检查页首来源块的 `Episode`、`ASR revision`、`Schema`、`Segments` 与 `Source fingerprint`；若 Markdown 视图截断或缺少正文块，通过 `ntn api v1/blocks/PAGE_ID/children` 的 `next_cursor` 分页（后续请求加 `start_cursor==CURSOR`）拉取全部子块；逐块解析定位范围（`compact-v1` 为 `S00001–S00012` 或 `S00001`，`granular-v1` 为 `S00001`），确认从 `S00001` 到总段数顺序连续覆盖，无缺段、重复、重叠或乱序；最后确认末块为 `END OF TRANSCRIPT | ...` 且其中的 `Episode`、`Revision`、`Schema`、`Segments`、`Source fingerprint` 与页首完全一致。站点地址和访问凭据由相应 CLI 管理。音频和 ASR 参数发送给 ElevenLabs，Notion 接收来源信息和原始语言转录稿。访问控制遵从所选父级。处理私有节目可加 `--no-notion`。
 
 ## 自己的 agent 与 md2audio
 
