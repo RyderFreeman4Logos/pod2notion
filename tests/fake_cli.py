@@ -63,6 +63,21 @@ if tool == "elevenlabs":
         words = [dict(text=line, start=i*4,end=i*4+3,speaker_id=f"speaker_{i%2}")
                  for i,line in enumerate(lines)]
         reply(dict(text="".join(lines),words=words))
+    if (root / "monologue").exists():
+        words = []
+        t = 0.0
+        for i in range(121):
+            if i == 60:
+                speaker = "speaker_1"
+                text = "Agreed."
+                dur = 1.0
+            else:
+                speaker = "speaker_0"
+                text = f"Sentence {i + 1:03d} explains deterministic lossless transcript paragraph grouping cleanly."
+                dur = 4.0
+            words.extend([dict(text=text, start=t, end=t + dur, speaker_id=speaker), dict(text=" ")])
+            t += dur + (3.0 if i == 90 else 0.2)
+        reply(dict(words=words, text="".join(w["text"] for w in words)))
     words = []
     for i in range(130):
         words.extend([dict(text=f"word<&{i}", start=i*10, end=i*10+1, speaker_id=f"speaker_{i%2}"),

@@ -1,4 +1,4 @@
-use crate::{render::label, store::*};
+use crate::{render::verify_blocks, store::*};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{
@@ -352,16 +352,14 @@ pub fn publish(
         .as_str()
         .context("missing page URL")?
         .to_string();
-    let mut expected = vec![
-        ("paragraph", transcript.header.to_owned()),
-        ("heading_2", "Full transcript".into()),
-    ];
-    expected.extend(
-        transcript
-            .segs
-            .iter()
-            .map(|s| ("paragraph", format!("{}\n{}", label(s), s.text.trim()))),
-    );
+    let expected = &transcript.doc.blocks;
+    let expected_refs: Vec<(&str, &str)> = expected.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    verify_blocks(
+        &expected_refs,
+        episode,
+        &revision,
+        &transcript.doc.fingerprint,
+    )?;
     let remote = n.blocks(id)?;
     let marker = state.join("append.json");
     if marker.exists() {
@@ -441,22 +439,42 @@ pub fn publish(
         verified.len() == expected.len(),
         "Notion block count differs after publishing"
     );
-    for (i, (row, (kind, text))) in verified.iter().zip(&expected).enumerate() {
+    let mut readback = Vec::with_capacity(verified.len());
+    for (i, (row, (kind, text))) in verified.iter().zip(expected).enumerate() {
         ensure!(
-            row["type"] == *kind
-                && row["has_children"] != true
-                && plain(&row[*kind]["rich_text"])? == *text,
+            row["type"] == *kind && row["has_children"] != true,
             "Notion block {} differs after publishing",
             i + 1
         );
+        let got = plain(&row[*kind]["rich_text"])?;
+        ensure!(
+            got == *text,
+            "Notion block {} differs after publishing",
+            i + 1
+        );
+        readback.push((*kind, got));
     }
+    let readback_refs: Vec<(&str, &str)> = readback.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    verify_blocks(
+        &readback_refs,
+        episode,
+        &revision,
+        &transcript.doc.fingerprint,
+    )?;
     if marker.exists() {
         std::fs::remove_file(&marker)?;
     }
     save(&state.join("blocks.json"), &verified)?;
     save(
         &state.join("verified.json"),
-        &json!({"blocks":count,"url":url,"revision":revision}),
+        &json!({
+            "blocks": count,
+            "url": url,
+            "revision": revision,
+            "schema": transcript.doc.view.schema(),
+            "segments": transcript.segs.len(),
+            "source_fingerprint": transcript.doc.fingerprint,
+        }),
     )?;
     Ok(url)
 }
