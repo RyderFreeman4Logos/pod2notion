@@ -4,11 +4,8 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[cfg_attr(not(test), allow(dead_code))]
 const PAUSE_SPLIT_SECS: f64 = 2.5;
-#[cfg_attr(not(test), allow(dead_code))]
 const SOFT_SPLIT_CHARS: usize = 700;
-#[cfg_attr(not(test), allow(dead_code))]
 const HARD_SPLIT_CHARS: usize = 1500;
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
@@ -26,14 +23,12 @@ impl Format {
         }
     }
 }
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum View {
     #[default]
     Compact,
     Granular,
 }
-#[cfg_attr(not(test), allow(dead_code))]
 impl View {
     pub fn schema(self) -> &'static str {
         match self {
@@ -69,7 +64,6 @@ pub struct Segment {
     pub speaker: Option<String>,
     pub text: String,
 }
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paragraph {
     pub first_id: usize,
@@ -79,7 +73,6 @@ pub struct Paragraph {
     pub speaker: Option<String>,
     pub text: String,
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct Provenance<'a> {
     pub episode: &'a str,
     pub revision: &'a str,
@@ -87,7 +80,6 @@ pub struct Provenance<'a> {
     pub duration: f64,
     pub multipart: bool,
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct Document {
     pub view: View,
     pub fingerprint: String,
@@ -157,7 +149,6 @@ pub fn segments(parts: Vec<(Response, crate::media::Part)>) -> Result<Vec<Segmen
     }
     Ok(result)
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn is_cjk_join_char(c: char) -> bool {
     matches!(
         c as u32,
@@ -180,21 +171,18 @@ fn is_cjk_join_char(c: char) -> bool {
             | 0x30000..=0x323AF
     )
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn needs_space(prev: &str, next: &str) -> bool {
     match (prev.chars().next_back(), next.chars().next()) {
         (Some(a), Some(b)) => !(is_cjk_join_char(a) && is_cjk_join_char(b)),
         _ => false,
     }
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn ends_with_sentence_punctuation(s: &str) -> bool {
     s.trim_end_matches(['"', '\'', '”', '’', ')', '）', '】', '」', '』'])
         .chars()
         .next_back()
         .is_some_and(|c| matches!(c, '.' | '?' | '!' | '。' | '？' | '！' | '…'))
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn paragraphs(segs: &[Segment]) -> Vec<Paragraph> {
     let mut out = Vec::new();
     let mut current: Option<(Paragraph, usize, &Segment)> = None;
@@ -247,7 +235,6 @@ pub fn paragraphs(segs: &[Segment]) -> Vec<Paragraph> {
     }
     out
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn fingerprint(segs: &[Segment]) -> Result<String> {
     Ok(format!(
         "blake3:{}",
@@ -264,7 +251,6 @@ pub fn time(t: f64, decimal: char) -> String {
         ms % 1000
     )
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn short_time(t: f64) -> String {
     let secs = (t * 1000.).round() as u64 / 1000;
     format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
@@ -272,7 +258,6 @@ pub fn short_time(t: f64) -> String {
 fn single_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn id_range(first: usize, last: usize) -> String {
     if first == last {
         format!("S{first:05}")
@@ -280,7 +265,6 @@ fn id_range(first: usize, last: usize) -> String {
         format!("S{first:05}–S{last:05}")
     }
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn segments_summary(count: usize) -> String {
     if count == 0 {
         "0 (none)".into()
@@ -306,15 +290,6 @@ pub(crate) fn public_source(m: &Metadata) -> String {
     }
     base.to_owned()
 }
-pub fn header(m: &Metadata, model: &str, d: f64, count: usize) -> String {
-    format!(
-        "Source: {}\nPublisher: {}\nPublished: {}\nDuration: {}\nASR: ElevenLabs / {model}\nRaw machine transcription · {count} segments",
-        public_source(m),
-        m.uploader.as_deref().unwrap_or("unknown"),
-        m.upload_date.as_deref().unwrap_or("unknown"),
-        time(d, '.')
-    )
-}
 pub(crate) fn escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
@@ -333,7 +308,6 @@ pub fn label(s: &Segment) -> String {
         single_line(s.speaker.as_deref().unwrap_or("Unattributed"))
     )
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn document(
     meta: &Metadata,
     info: &Provenance<'_>,
@@ -411,7 +385,6 @@ pub fn document(
         blocks,
     })
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn is_valid_short_time(s: &str) -> bool {
     let mut parts = s.split(':');
     let (Some(h), Some(m), Some(sec), None) =
@@ -437,21 +410,18 @@ fn is_valid_short_time(s: &str) -> bool {
             .and_then(|v| v.checked_add(m * 60 + sec))
             .is_some()
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn is_valid_full_time(s: &str) -> bool {
     let Some((hms, ms)) = s.split_once('.') else {
         return false;
     };
     is_valid_short_time(hms) && ms.len() == 3 && ms.bytes().all(|b| b.is_ascii_digit())
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn is_valid_fingerprint(s: &str) -> bool {
     let Some(hex) = s.strip_prefix("blake3:") else {
         return false;
     };
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn parse_segment_id(s: &str) -> Result<usize> {
     let digits = s
         .strip_prefix('S')
@@ -469,7 +439,6 @@ fn parse_segment_id(s: &str) -> Result<usize> {
     );
     Ok(id)
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn parse_id_range(s: &str) -> Result<(usize, usize)> {
     if let Some((a, b)) = s.split_once('–') {
         let first = parse_segment_id(a)?;
@@ -481,7 +450,6 @@ fn parse_id_range(s: &str) -> Result<(usize, usize)> {
         Ok((id, id))
     }
 }
-#[cfg_attr(not(test), allow(dead_code))]
 fn parse_segments_summary(s: &str) -> Result<usize> {
     let (count_str, rest) = s
         .split_once(" (")
@@ -503,7 +471,6 @@ fn parse_segments_summary(s: &str) -> Result<usize> {
     }
     Ok(count)
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn verify_blocks(
     blocks: &[(&str, &str)],
     expected_episode: &str,
@@ -692,7 +659,6 @@ pub fn verify_blocks(
     );
     Ok(covered)
 }
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn export_format(fmt: Format, doc: &Document, segs: &[Segment]) -> String {
     if fmt == Format::Md {
         return doc.markdown.clone();
@@ -719,44 +685,6 @@ pub fn export_format(fmt: Format, doc: &Document, segs: &[Segment]) -> String {
             time(s.end.max(s.start + 0.001), sep),
             text
         ));
-    }
-    out
-}
-pub fn render(fmt: Format, m: &Metadata, head: &str, segs: &[Segment]) -> String {
-    let mut out = match fmt {
-        Format::Md => format!(
-            "# {}\n\n{}\n\n## Full transcript\n\n",
-            escape(&m.title.replace(['\r', '\n'], " ")),
-            head.lines().map(escape).collect::<Vec<_>>().join("  \n")
-        ),
-        Format::Vtt => "WEBVTT\n\n".into(),
-        Format::Srt => String::new(),
-    };
-    for s in segs {
-        if fmt == Format::Md {
-            out.push_str(&format!(
-                "**{}**\n\n{}\n\n",
-                escape(&label(s)),
-                escape(s.text.trim())
-            ));
-        } else {
-            let sep = if fmt == Format::Srt { ',' } else { '.' };
-            let mut text = s.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            if let Some(who) = &s.speaker {
-                text = format!("{who}: {text}");
-            }
-            text = text
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
-            out.push_str(&format!(
-                "{}\n{} --> {}\n{}\n\n",
-                s.id,
-                time(s.start, sep),
-                time(s.end.max(s.start + 0.001), sep),
-                text
-            ));
-        }
     }
     out
 }

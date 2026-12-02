@@ -104,6 +104,9 @@ struct Export {
     /// Print only the requested document on stdout
     #[arg(long)]
     stdout: bool,
+    /// Use legacy per-segment Markdown and Notion blocks instead of compact paragraphs
+    #[arg(long)]
+    granular: bool,
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,8 +156,8 @@ fn write_stdout(data: &[u8]) -> Result<()> {
 }
 struct Transcript {
     meta: media::Metadata,
-    header: String,
     segs: Vec<render::Segment>,
+    doc: render::Document,
     path: PathBuf,
     output: String,
 }
@@ -162,33 +165,50 @@ fn export(ep: &Path, rev: &Path, id: &str, options: &Export) -> Result<Transcrip
     let plan: Plan = read(&rev.join("plan.json"))?;
     let segs = render::segments(asr::replay(rev, &plan)?)?;
     let meta: media::Metadata = read(&ep.join("metadata.json"))?;
-    let mut header = render::header(&meta, &plan.settings.model, plan.duration, segs.len());
-    header.push_str(&format!(
-        "\nASR revision: {}",
-        rev.file_name()
-            .context("missing revision")?
-            .to_string_lossy()
-    ));
-    if plan.parts.len() > 1 {
-        header.push_str("\nSpeaker IDs are local to each numbered part.");
-    }
-    let md = render::render(Format::Md, &meta, &header, &segs);
+    let rev_name = rev
+        .file_name()
+        .context("missing revision")?
+        .to_string_lossy()
+        .into_owned();
+    let info = render::Provenance {
+        episode: id,
+        revision: &rev_name,
+        model: &plan.settings.model,
+        duration: plan.duration,
+        multipart: plan.parts.len() > 1,
+    };
+    let (canonical_md, doc) = if options.granular {
+        let compact = render::document(&meta, &info, render::View::Compact, &segs)?;
+        let granular = render::document(&meta, &info, render::View::Granular, &segs)?;
+        (Some(compact.markdown), granular)
+    } else {
+        (
+            None,
+            render::document(&meta, &info, render::View::Compact, &segs)?,
+        )
+    };
     save(&rev.join("segments.json"), &segs)?;
-    atomic(&rev.join("transcript.original.md"), md.as_bytes())?;
-    atomic(&options.output_dir.join(format!("{id}.md")), md.as_bytes())?;
+    atomic(
+        &rev.join("transcript.original.md"),
+        canonical_md.as_deref().unwrap_or(&doc.markdown).as_bytes(),
+    )?;
+    atomic(
+        &options.output_dir.join(format!("{id}.md")),
+        doc.markdown.as_bytes(),
+    )?;
     let fmt = options.format.unwrap_or(Format::Md);
     let path = options.output_dir.join(format!("{id}.{}", fmt.ext()));
     let output = if fmt == Format::Md {
-        md
+        doc.markdown.clone()
     } else {
-        let s = render::render(fmt, &meta, &header, &segs);
+        let s = render::export_format(fmt, &doc, &segs);
         atomic(&path, s.as_bytes())?;
         s
     };
     Ok(Transcript {
         meta,
-        header,
         segs,
+        doc,
         path,
         output,
     })

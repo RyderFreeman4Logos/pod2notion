@@ -41,7 +41,17 @@ class Workflow(unittest.TestCase):
         self.assertEqual(result.stdout, "https://notion.so/"+"0"*32+"\n")
         self.assertEqual(self.call(URL).stdout,result.stdout)
         blocks=json.loads((self.root/"blocks").read_text())
-        self.assertEqual(len(blocks),132)
+        self.assertEqual(len(blocks),133)
+        header_text="".join(r["plain_text"] for r in blocks[0]["paragraph"]["rich_text"])
+        tail_text="".join(r["plain_text"] for r in blocks[-1]["paragraph"]["rich_text"])
+        self.assertIn("Schema: compact-v1",header_text)
+        self.assertIn("Segments: 130 (S00001–S00130)",header_text)
+        self.assertIn("Source fingerprint: blake3:",header_text)
+        self.assertTrue(tail_text.startswith(f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | Schema: compact-v1 | Segments: 130 (S00001–S00130) | Source fingerprint: blake3:"))
+        receipt=json.loads((ep/"notion/verified.json").read_text())
+        self.assertEqual(receipt["schema"],"compact-v1")
+        self.assertEqual(receipt["segments"],130)
+        self.assertTrue(receipt["source_fingerprint"].startswith("blake3:"))
         self.assertEqual(self.count_asr(),1)
         self.assertIn(b"future_field",first)
         self.env["PATH"]=""
@@ -52,6 +62,10 @@ class Workflow(unittest.TestCase):
             self.assertEqual(p.stdout,(self.root/"exports"/f"{ep.name}.{fmt}").read_text())
             if fmt!="md":
                 self.assertIn("speaker_1: word&lt;&amp;129",p.stdout)
+        granular=self.call("render",ep.name,"--granular","--stdout","-o","granular-exports").stdout
+        self.assertIn("Schema: granular-v1",granular)
+        self.assertIn("S00001 \\[00:00:00.000\\]",granular)
+        self.assertIn("Schema: compact-v1",(ep/"r1/transcript.original.md").read_text())
         raw=ep/"r1/part-0000/asr.raw.json"
         self.assertEqual(raw.read_bytes(),first)
         raw.write_bytes(first+b" ")
