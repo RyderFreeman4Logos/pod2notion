@@ -335,7 +335,15 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
     let t = export(&ep, &dir, id, &r.export, speaker_map.as_ref())?;
     let translated;
     let (local_output, document) = if let Some(lang) = r.edition.translate {
-        translated = edition::generate(&t, &dir, &r.export.output_dir, id, lang, &r.edition)?;
+        translated = edition::generate(
+            &t,
+            &dir,
+            &r.export.output_dir,
+            id,
+            lang,
+            &r.edition,
+            speaker_map.as_ref(),
+        )?;
         (&translated.0, &translated.1)
     } else {
         (&t.path, &t.output)
