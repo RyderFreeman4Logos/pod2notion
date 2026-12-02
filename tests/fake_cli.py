@@ -81,6 +81,21 @@ if tool == "elevenlabs":
             for text, start, end, speaker in items
         ]
         reply(dict(text="".join(w["text"] for w in words), words=words))
+    if (root / "split-speakers").exists():
+        items = [
+            ("host intro", 0.0, 2.0, "speaker_0"),
+            ("guest reply", 3.0, 5.0, "speaker_1"),
+            ("host followup", 6.0, 8.0, "speaker_2"),
+            ("mixed before", 9.0, 10.0, "speaker_6"),
+            ("question part one", 11.6, 12.6, "speaker_6"),
+            ("question part two", 14.2, 15.2, "speaker_6"),
+            ("mixed after", 16.8, 17.8, "speaker_6"),
+        ]
+        words = [
+            dict(text=text, start=start, end=end, speaker_id=speaker)
+            for text, start, end, speaker in items
+        ]
+        reply(dict(text="".join(w["text"] for w in words), words=words))
     if (root / "monologue").exists():
         words = []
         t = 0.0

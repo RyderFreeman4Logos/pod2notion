@@ -63,6 +63,31 @@ Markdown 与 Notion 默认采用紧凑段落视图（`compact-v1`）：在不改
 
 当 yt-dlp 提供结构化原生章节（`chapters`）时，章节会保存在 `metadata.json`，Markdown 与 Notion 会在来源信息与 `Full transcript` 之间自动插入 `Chapters` 索引（格式为 `- HH:MM:SS 标题 (S00001–S00005)`，Notion 侧按 1500 字符紧凑合块）；没有原生章节时不输出该节，也不会从简介文本猜测章节。
 
+### 说话人映射（可选）
+
+如果需要把模型给出的 `speaker_0`、`speaker_2` 等原始标签展示为已核实姓名/角色，或把同一人的多个分段 ID 合并为同一 TTS 音色，可在节目版本目录放置 `rN/speakers.toml`（自动加载），或在 `ingest`、`resume`、`render` 及 URL 快捷命令中传入 `--speakers PATH`（优先于自动加载）：
+
+```toml
+episode = "Youtube-5iSl7R6DtaE-be30ee9e0051"
+revision = "r1"
+
+[speakers.speaker_0]
+name = "John Greer"
+role = "host"                 # 可选
+voice = "zh-CN-YunxiNeural"   # 可选 Edge 音色短名
+evidence = "Introduces himself in S00006"  # 可选说明
+
+[[overrides]]
+speaker = "speaker_6"
+start_segment = 363
+end_segment = 364
+name = "Audience Q1"
+role = "audience"             # 可选
+voice = "zh-TW-HsiaoYuNeural" # 可选
+```
+
+映射严格绑定 `episode` 与 `revision`（例如 `--retranscribe` 生成 `r2` 后会拒绝旧的 `r1` 映射），且拒绝未知字段、空条目、名称/角色中的换行或 `|`、重叠的同说话人段号范围以及同一 `name` 的冲突 `voice`。启用映射后，`segments.json`、SRT/VTT 原始说话人 ID 和 `Source fingerprint` 保持不变；Markdown、Notion 与译文在标签中保留原始 ID（如 `John Greer (host; speaker_0)`，多片前缀 `part2-speaker_0` 原样保留且不跨分片猜测），页首来源信息增加 `Speaker mapping: blake3:...`。紧凑段落绝不跨原始说话人合并，但会在 `[[overrides]]` 边界自动切分；未提供映射时输出与此前逐字节一致。
+
 `render` 只读取本地元数据、请求计划及原始 ASR 响应，校验 BLAKE3，然后重新生成文件。移除派生的 Markdown、字幕或 segments.json 后也可重放。它无需账号、网络、源音频或任何外部程序。`--stdout` 输出所选格式的纯正文。生成目录中同名导出会被替换，人工修改请另存。
 
 ## 中英互译与译文音频
@@ -76,7 +101,7 @@ pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 
 `--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。译文保存为 `ID.zh.md` 或 `ID.en.md`，用原片时间和段号范围标记每次说话。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
 
-默认给每个说话人 ID 分配一个独占音色，同一 ID 的所有发言和断点续跑都沿用这个音色。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。原文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`）的纯事件轮次仍完整保留在译文 Markdown 中，但不会写入 TTS 对话稿，也不计入说话人音色名额。
+默认给每个说话人 ID 分配一个独占音色，同一 ID 的所有发言和断点续跑都沿用这个音色。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。原文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`）的纯事件轮次仍完整保留在译文 Markdown 中，但不会写入 TTS 对话稿，也不计入说话人音色名额。若提供了 `speakers.toml`，映射到同一 `name` 的多个原始说话人 ID（如 `speaker_0` 与 `speaker_2`）自动共享一个音色名额（仅写 `role` 而不写 `name` 不会合并）；显式指定的 `voice` 会直接生效（同 `name` 条目自动继承）且不占用默认/CLI 音色池，未指定 `voice` 的说话人优先从剩余可用音色池分配；仅有整说话人映射而无 `[[overrides]]` 时会完全复用已缓存的 `hymt` 译文。
 
 说话人多于候选音色时，程序保存译文，在启动 md2audio 前报错退出。即使已有旧版共享音色的 MP3，也会先检查本次分配。可以重复传入 `--voice` 指定一组足够大的候选音色，或选用以下一种方式。
 
