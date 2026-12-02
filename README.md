@@ -4,14 +4,30 @@
 
 ## 安装
 
-在 Linux 上使用 Rust 1.89 或更新版本。从源码目录执行以下命令，ARM64 与 x86-64 使用相同命令。
+Linux x86-64 和 ARM64 都可以用 mise 从 Git 安装。需要可用的 Git、Cargo、Rust 1.89 或更新版本，以及系统的 C 链接器。在启用 mise 的终端执行以下命令。首次安装会在本机编译。
+
+```sh
+mise use --global 'cargo:https://github.com/RyderFreeman4Logos/pod2notion@branch:main'
+pod2notion --version
+pod2notion doctor
+```
+
+这条全局配置跟随 `main` 分支。手动拉取最新提交并重新编译时执行以下命令。更新后可以用 `mise which pod2notion` 查看正在运行的二进制路径。
+
+```sh
+mise install --force 'cargo:https://github.com/RyderFreeman4Logos/pod2notion@branch:main'
+```
+
+要定时更新，可以让本机更新服务比较远端 `refs/heads/main` 和安装目录 `.crates2.json` 中的 Git 提交。两者不同时才执行上述重装命令。这种方式直接跟随分支提交，无需发布新版本标签。
+
+从源码安装可使用 Rust 1.89 或更新版本，在源码目录执行以下命令。
 
 ```sh
 cargo install --path . --locked --root "$HOME/.local"
 pod2notion doctor
 ```
 
-将 `~/.local/bin` 加入 PATH。转录需要 yt-dlp、FFmpeg、ffprobe 和支持 `speech-to-text convert` 的官方 ElevenLabs CLI。使用 `elevenlabs auth login` 或在运行环境中设置 `ELEVENLABS_API_KEY`。下载单个已结束的节目。可用 `POD2NOTION_YTDLP_CONFIG` 指定绝对路径，加载自己的 yt-dlp cookies、代理等下载配置。请使用专门的下载配置，保留 CLI 指定的文件名、单集选择和 JSON 输出。
+源码安装后将 `~/.local/bin` 加入 PATH。转录需要 yt-dlp、FFmpeg、ffprobe 和支持 `speech-to-text convert` 的官方 ElevenLabs CLI。使用 `elevenlabs auth login` 或在运行环境中设置 `ELEVENLABS_API_KEY`。下载单个已结束的节目。可用 `POD2NOTION_YTDLP_CONFIG` 指定绝对路径，加载自己的 yt-dlp cookies、代理等下载配置。请使用专门的下载配置，保留 CLI 指定的文件名、单集选择和 JSON 输出。
 
 默认使用批量模型 `scribe_v3`，自动识别语言，返回词级时间、说话人 ID 及音频事件。可以通过 `--language en`、`--model` 或重复的 `--keyterms TERM` 指定参数。Keyterms 会产生额外费用。说话人标签来自模型，不代表身份已经核实。[ElevenLabs 批量接口](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
 
