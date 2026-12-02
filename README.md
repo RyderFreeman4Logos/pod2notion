@@ -127,10 +127,20 @@ pod2notion URL --parent data-source:UUID
 ## 验证
 
 ```sh
+just install-hooks
+just check
+```
+
+等价于依次执行：
+
+```sh
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
+cargo deny -L error check
 cargo test --locked
 ```
+
+仓库使用 `lefthook.yml` 在 `pre-commit` 与 `pre-push` 自动执行分支保护与上述全部门禁。
 
 测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR 和 Notion，包括有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏以及无外部命令时的离线重放。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
