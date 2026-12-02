@@ -37,7 +37,7 @@ pub struct Edition {
     #[arg(long, requires = "translate")]
     audio: bool,
     /// Use this Edge voice instead of the defaults; repeat for distinct speakers in order
-    #[arg(long,requires="audio",value_parser=voice_name)]
+    #[arg(long,requires="audio",value_parser=parse_voice_name)]
     voice: Vec<String>,
     /// Allow extra speakers to share randomly assigned voices, fixed for this episode
     #[arg(long, requires = "audio", conflicts_with = "single_voice")]
@@ -52,7 +52,7 @@ pub struct Edition {
     #[arg(long, requires = "audio")]
     resynthesize: bool,
 }
-fn voice_name(value: &str) -> Result<String, String> {
+pub(crate) fn parse_voice_name(value: &str) -> Result<String, String> {
     let stem = value.strip_suffix(".mp3").unwrap_or(value);
     let name = stem
         .strip_prefix("TW_")

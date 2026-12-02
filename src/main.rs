@@ -3,6 +3,8 @@ mod edition;
 mod media;
 mod notion;
 mod render;
+#[cfg_attr(not(test), allow(dead_code))]
+mod speakers;
 mod store;
 use anyhow::{Context, Result, bail, ensure};
 use asr::{Plan, Settings};
