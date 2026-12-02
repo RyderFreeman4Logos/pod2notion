@@ -18,7 +18,15 @@ pod2notion doctor
 mise install --force 'cargo:https://github.com/RyderFreeman4Logos/pod2notion@branch:main'
 ```
 
-要定时更新，可以让本机更新服务比较远端 `refs/heads/main` 和安装目录 `.crates2.json` 中的 Git 提交。两者不同时才执行上述重装命令。这种方式直接跟随分支提交，无需发布新版本标签。
+同一个包版本号可以对应多个分支提交。要核对已安装版本，分别查看 Cargo 安装收据中的 Git 提交（`#` 后的哈希）和远端分支提交。
+
+```sh
+tool='cargo:https://github.com/RyderFreeman4Logos/pod2notion'
+jq -r '.installs | keys[]' "$(mise where "$tool")/.crates2.json"
+git ls-remote https://github.com/RyderFreeman4Logos/pod2notion refs/heads/main
+```
+
+本机使用的 `mise-auto-update` 服务会比较这两个提交。远端分支有变化时，它用 mise 在临时目录构建，核对新收据后替换已安装的版本。普通安装只需上面的 `mise use` 命令。
 
 从源码安装可使用 Rust 1.89 或更新版本，在源码目录执行以下命令。
 
