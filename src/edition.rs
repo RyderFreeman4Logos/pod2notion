@@ -266,6 +266,48 @@ fn audio(dir: &Path, dialogue: &str, config: &str, force: bool, output: &Path) -
     Ok(())
 }
 
+fn is_audio_event_only(source: &str) -> bool {
+    let mut stack = Vec::new();
+    let mut saw_tag = false;
+    let mut saw_tag_content = false;
+    let mut outside_has_alnum = false;
+    for ch in source.chars() {
+        match ch {
+            '[' => {
+                if stack.is_empty() {
+                    saw_tag_content = false;
+                }
+                stack.push(']');
+            }
+            '(' => {
+                if stack.is_empty() {
+                    saw_tag_content = false;
+                }
+                stack.push(')');
+            }
+            ']' | ')' => {
+                if stack.pop() != Some(ch) {
+                    return false;
+                }
+                if stack.is_empty() && saw_tag_content {
+                    saw_tag = true;
+                }
+            }
+            _ if !stack.is_empty() => {
+                if ch.is_alphanumeric() {
+                    saw_tag_content = true;
+                }
+            }
+            _ => {
+                if ch.is_alphanumeric() {
+                    outside_has_alnum = true;
+                }
+            }
+        }
+    }
+    stack.is_empty() && saw_tag && !outside_has_alnum
+}
+
 pub fn generate(
     t: &Transcript,
     rev: &Path,
@@ -313,7 +355,7 @@ pub fn generate(
             render::escape(speaker),
             render::escape(&text)
         ));
-        if opt.audio {
+        if opt.audio && !is_audio_event_only(&source) {
             // Internal labels keep arbitrary provider IDs and translated markup out of the dialogue grammar.
             let next = speaker_map.len() + 1;
             let label = speaker_map.entry(&first.speaker).or_insert(next);
@@ -410,5 +452,47 @@ mod tests {
         assert_eq!(pool.iter().collect::<BTreeSet<_>>().len(), 8);
         assert_eq!(config, opts.cast(dir.path(), "episode", Language::Zh, 8)?);
         Ok(())
+    }
+
+    #[test]
+    fn audio_event_only_detection_is_strict_and_fail_safe() {
+        for pure in [
+            "[laughing]",
+            "[indistinct background chatter]",
+            "[laughs] [music]",
+            "(applause)",
+            "  [music] (soft applause)  ",
+            "[sighs], (laughter).",
+            "(笑声)",
+            "[music (soft)]",
+        ] {
+            assert!(
+                is_audio_event_only(pure),
+                "expected audio-event-only for {pure:?}"
+            );
+        }
+        for spoken in [
+            "[laughing] Wow.",
+            "Really? [laughing]",
+            "[laughing] 真的吗？",
+            "[unclosed text",
+            "unopened text]",
+            "(unclosed",
+            "[mismatched)",
+            "[laughing] (unclosed",
+            "[laughing] )",
+            "Hello, world!",
+            "今天我们来聊聊播客转录。",
+            "",
+            "   ",
+            "...",
+            "[]",
+            "()",
+        ] {
+            assert!(
+                !is_audio_event_only(spoken),
+                "expected spoken (fail-safe false) for {spoken:?}"
+            );
+        }
     }
 }
