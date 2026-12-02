@@ -3,6 +3,7 @@ name = "pod2notion"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+publish = false
 description = "Resumable diarized transcription of individual episodes"
 
 [dependencies]

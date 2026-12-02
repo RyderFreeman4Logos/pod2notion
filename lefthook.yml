@@ -1,0 +1,14 @@
+no_tty: true
+
+pre-commit:
+  piped: true
+  commands:
+    branch-protection:
+      run: just check-branch
+    quality-gates:
+      run: just pre-commit
+
+pre-push:
+  commands:
+    quality-gates:
+      run: just pre-push
