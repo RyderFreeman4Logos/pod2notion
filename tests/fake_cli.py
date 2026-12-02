@@ -43,6 +43,12 @@ if tool == "yt-dlp":
     data = dict(extractor_key="Example", id="id/1", title="<Talk>", webpage_url="https://example.org/p")
     if args[-1].endswith("/other"):
         data.update(id="2",webpage_url=args[-1])
+    if (root / "chapters").exists():
+        data["chapters"] = [
+            {"start_time": 0.0, "end_time": 5.0, "title": "Intro <1>"},
+            {"start_time": 5.0, "end_time": 12.0, "title": "Main Discussion"},
+            {"start_time": 20.0, "end_time": 30.0, "title": "Silent Outro"},
+        ]
     if "--dump-single-json" not in args:
         Path("source.m4a").write_bytes(b"sample")
         data["filepath"] = str(Path("source.m4a").absolute())
@@ -63,6 +69,18 @@ if tool == "elevenlabs":
         words = [dict(text=line, start=i*4,end=i*4+3,speaker_id=f"speaker_{i%2}")
                  for i,line in enumerate(lines)]
         reply(dict(text="".join(lines),words=words))
+    if (root / "audio-events").exists():
+        items = [
+            ("first line", 0, 3, "speaker_0"),
+            ("[indistinct background chatter]", 4, 6, "speaker_2"),
+            ("second line", 7, 10, "speaker_1"),
+            ("[laughing] third line", 11, 14, "speaker_0"),
+        ]
+        words = [
+            dict(text=text, start=start, end=end, speaker_id=speaker)
+            for text, start, end, speaker in items
+        ]
+        reply(dict(text="".join(w["text"] for w in words), words=words))
     if (root / "monologue").exists():
         words = []
         t = 0.0
