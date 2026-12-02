@@ -349,5 +349,179 @@ class Workflow(unittest.TestCase):
         )
         self.assertIn("2 speakers, 1 distinct voice", one_voice.stderr)
 
+    def test_speaker_mapping_render_notion_and_tts_reuse(self):
+        (self.root / "split-speakers").touch()
+        for tool in ["hymt", "md2audio"]:
+            (self.bin / tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        def calls(tool):
+            return [row for row in map(json.loads, (self.root / "calls").read_text().splitlines()) if row[0] == tool]
+        def plain(block):
+            return "".join(r["plain_text"] for r in block[block["type"]]["rich_text"])
+
+        # 1. Baseline translation without speakers.toml caches 4 hymt turns.
+        self.call(URL, "--translate", "zh", "--no-notion")
+        ep = self.episode
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 4)
+        orig_segments = (ep / "r1/segments.json").read_bytes()
+        unmapped_md = (self.root / f"{ep.name}.md").read_text()
+        self.assertNotIn("Speaker mapping:", unmapped_md)
+        orig_fp_line = next(
+            l for l in unmapped_md.splitlines() if l.startswith("Source fingerprint: ")
+        )
+
+        # 2. Place revision-bound r1/speakers.toml (auto-loaded) merging speaker_0 & speaker_2
+        #    for TTS casting while keeping raw speaker boundaries in Markdown/Notion.
+        auto_map = ep / "r1/speakers.toml"
+        auto_map.write_text(
+            f'episode = "{ep.name}"\n'
+            'revision = "r1"\n\n'
+            '[speakers.speaker_0]\n'
+            'name = "John Greer"\n'
+            'role = "host"\n'
+            'voice = "zh-CN-YunxiNeural"\n'
+            'evidence = "Introduces himself in S00001"\n\n'
+            '[speakers.speaker_2]\n'
+            'name = "John Greer"\n\n'
+            '[speakers.speaker_1]\n'
+            'name = "Eliezer Yudkowsky"\n'
+            'role = "guest"\n'
+        )
+
+        # 3. Publish to Notion + synthesize audio with only 2 CLI voices:
+        #    explicit YunxiNeural covers speaker_0 & speaker_2 as one shared slot,
+        #    leaving 2 unvoiced slots (Eliezer, speaker_6) for the 2 CLI voices; 0 extra hymt calls!
+        url = self.call(
+            URL,
+            "--translate", "zh",
+            "--audio",
+            "--voice", "zh-TW-HsiaoChenNeural",
+            "--voice", "zh-CN-XiaoxiaoNeural",
+        ).stdout
+        self.assertEqual(url, "https://notion.so/" + "0" * 32 + "\n")
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 4)
+        self.assertEqual((ep / "r1/segments.json").read_bytes(), orig_segments)
+
+        # Notion blocks & readback carry mapped labels, Speaker mapping header, and unchanged Source fingerprint.
+        blocks = json.loads((self.root / "blocks").read_text())
+        readback = json.loads((ep / "notion/blocks.json").read_text())
+        self.assertEqual(blocks, readback)
+        header = plain(blocks[0])
+        self.assertIn("Speaker mapping: blake3:", header)
+        self.assertIn(orig_fp_line.rstrip(), header)
+        self.assertEqual(
+            plain(blocks[2]),
+            "00:00:00 | John Greer (host; speaker_0) | S00001\nhost intro",
+        )
+        self.assertEqual(
+            plain(blocks[3]),
+            "00:00:03 | Eliezer Yudkowsky (guest; speaker_1) | S00002\nguest reply",
+        )
+        self.assertEqual(
+            plain(blocks[4]),
+            "00:00:06 | John Greer (speaker_2) | S00003\nhost followup",
+        )
+        self.assertEqual(
+            plain(blocks[5]),
+            "00:00:09 | speaker_6 | S00004–S00007\nmixed before question part one question part two mixed after",
+        )
+
+        # Translated Markdown has mapped display labels; TTS casts speaker_0 & speaker_2 to Voice1.
+        zh_md = (self.root / f"{ep.name}.zh.md").read_text()
+        self.assertIn(r"John Greer (host; speaker\_0)", zh_md)
+        self.assertIn(r"Eliezer Yudkowsky (guest; speaker\_1)", zh_md)
+        self.assertIn(r"John Greer (speaker\_2)", zh_md)
+
+        synth = calls("md2audio")[-1]
+        dialogue = Path(synth[-1]).read_text()
+        self.assertEqual(
+            dialogue,
+            "**Voice1:** zh host intro\n\n"
+            "**Voice2:** zh guest reply\n\n"
+            "**Voice1:** zh host followup\n\n"
+            "**Voice3:** zh mixed before question part one question part two mixed after\n\n",
+        )
+        voices = Path(synth[synth.index("--speaker-config") + 1]).read_text()
+        self.assertIn('[speakers.Voice1]\nvoice = "zh-CN-YunxiNeural"', voices)
+        self.assertIn('[speakers.Voice2]\nvoice = "zh-TW-HsiaoChenNeural"', voices)
+        self.assertIn('[speakers.Voice3]\nvoice = "zh-CN-XiaoxiaoNeural"', voices)
+        self.assertNotIn("Voice4", voices)
+
+        # 4. Offline render parity (compact, granular, raw SRT/VTT) and explicit --speakers with [[overrides]].
+        override_map = self.root / "override-speakers.toml"
+        override_map.write_text(
+            f'episode = "{ep.name}"\n'
+            'revision = "r1"\n\n'
+            '[speakers.speaker_0]\n'
+            'name = "John Greer"\n\n'
+            '[[overrides]]\n'
+            'speaker = "speaker_6"\n'
+            'start_segment = 5\n'
+            'end_segment = 6\n'
+            'name = "Audience Q1"\n'
+            'role = "audience"\n'
+        )
+        saved_path = self.env["PATH"]
+        self.env["PATH"] = ""
+        mapped_md = (self.root / f"{ep.name}.md").read_text()
+        replay1 = self.call("render", ep.name, "--stdout", "-o", "off1").stdout
+        replay2 = self.call("render", ep.name, "--stdout", "-o", "off2").stdout
+        self.assertEqual(replay1, mapped_md)
+        self.assertEqual(replay2, mapped_md)
+
+        granular = self.call("render", ep.name, "--granular", "--stdout", "-o", "off-grn").stdout
+        self.assertIn(r"S00001 \[00:00:00.000\] John Greer (host; speaker\_0)", granular)
+        self.assertIn("Speaker mapping: blake3:", granular)
+
+        for fmt in ("srt", "vtt"):
+            sub = self.call("render", ep.name, "--format", fmt, "--stdout", "-o", f"off-{fmt}").stdout
+            self.assertIn("speaker_0: host intro", sub)
+            self.assertIn("speaker_2: host followup", sub)
+            self.assertNotIn("John Greer", sub)
+
+        override_md = self.call(
+            "render", ep.name, "--speakers", str(override_map), "--stdout", "-o", "off-ov"
+        ).stdout
+        self.assertIn(r"**00:00:09 | speaker\_6 | S00004**", override_md)
+        self.assertIn(r"**00:00:11 | Audience Q1 (audience; speaker\_6) | S00005–S00006**", override_md)
+        self.assertIn(r"**00:00:16 | speaker\_6 | S00007**", override_md)
+        mapped_map_line = next(l for l in mapped_md.splitlines() if l.startswith("Speaker mapping: "))
+        override_map_line = next(l for l in override_md.splitlines() if l.startswith("Speaker mapping: "))
+        self.assertNotEqual(mapped_map_line, override_map_line)
+        self.call(
+            "render", ep.name, "--speakers", str(self.root / "missing.toml"),
+            success=False,
+        )
+
+        # 5. Revision binding: reject stale r1 mapping against r2 (both pre-ASR and after --retranscribe).
+        self.env["PATH"] = saved_path
+        stale_pre = self.call(
+            URL, "--retranscribe", "--speakers", str(auto_map), "--no-notion",
+            success=False,
+        )
+        self.assertIn("revision mismatch", stale_pre.stderr)
+        self.assertEqual(self.count_asr(), 1)
+
+        self.call(URL, "--retranscribe", "--no-notion")
+        self.assertEqual(self.count_asr(), 2)
+        r2_md = (self.root / f"{ep.name}.md").read_text()
+        self.assertNotIn("Speaker mapping:", r2_md)
+        self.assertNotIn("John Greer", r2_md)
+
+        stale_explicit = self.call(
+            "render", ep.name, "--speakers", str(auto_map),
+            success=False,
+        )
+        self.assertIn("revision mismatch", stale_explicit.stderr)
+
+        (ep / "r2/speakers.toml").write_text(auto_map.read_text())
+        stale_auto = self.call("render", ep.name, success=False)
+        self.assertIn("revision mismatch", stale_auto.stderr)
+
+        # Replaying r1 explicitly still loads r1/speakers.toml cleanly.
+        r1_replay = self.call("render", ep.name, "--revision", "1", "--stdout", "-o", "r1-out").stdout
+        self.assertEqual(r1_replay, mapped_md)
+
 if __name__ == "__main__":
     unittest.main()

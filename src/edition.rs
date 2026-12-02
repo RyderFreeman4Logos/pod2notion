@@ -1,4 +1,4 @@
-use crate::{Transcript, media, render, store::*};
+use crate::{Transcript, media, render, speakers::SpeakerMap, store::*};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -37,7 +37,7 @@ pub struct Edition {
     #[arg(long, requires = "translate")]
     audio: bool,
     /// Use this Edge voice instead of the defaults; repeat for distinct speakers in order
-    #[arg(long,requires="audio",value_parser=voice_name)]
+    #[arg(long,requires="audio",value_parser=parse_voice_name)]
     voice: Vec<String>,
     /// Allow extra speakers to share randomly assigned voices, fixed for this episode
     #[arg(long, requires = "audio", conflicts_with = "single_voice")]
@@ -52,7 +52,7 @@ pub struct Edition {
     #[arg(long, requires = "audio")]
     resynthesize: bool,
 }
-fn voice_name(value: &str) -> Result<String, String> {
+pub(crate) fn parse_voice_name(value: &str) -> Result<String, String> {
     let stem = value.strip_suffix(".mp3").unwrap_or(value);
     let name = stem
         .strip_prefix("TW_")
@@ -140,6 +140,49 @@ fn audio_root(dir: &Path, dialogue: &str, config: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("audio-{fingerprint}")))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CastKey {
+    MappedName(String),
+    Override(usize),
+    Raw(Option<String>),
+}
+
+fn same_turn(a: &render::Segment, b: &render::Segment, speakers: Option<&SpeakerMap>) -> bool {
+    a.speaker == b.speaker
+        && speakers.and_then(|m| m.override_index(a.speaker.as_deref(), a.id))
+            == speakers.and_then(|m| m.override_index(b.speaker.as_deref(), b.id))
+}
+
+fn assign_cast_slot(
+    speaker_map: &mut BTreeMap<CastKey, usize>,
+    cast_slots: &mut Vec<Option<String>>,
+    speakers: Option<&SpeakerMap>,
+    raw_speaker: Option<&str>,
+    segment_id: usize,
+) -> usize {
+    let (key, explicit_voice) = match speakers.and_then(|m| m.resolve(raw_speaker, segment_id)) {
+        Some(resolved) if resolved.name.is_some() => (
+            CastKey::MappedName(resolved.name.unwrap().to_owned()),
+            resolved.voice.map(str::to_owned),
+        ),
+        Some(resolved) => {
+            let key = match resolved.override_index {
+                Some(idx) => CastKey::Override(idx),
+                None => CastKey::Raw(raw_speaker.map(str::to_owned)),
+            };
+            (key, resolved.voice.map(str::to_owned))
+        }
+        None => (CastKey::Raw(raw_speaker.map(str::to_owned)), None),
+    };
+    if let Some(&label) = speaker_map.get(&key) {
+        return label;
+    }
+    let next = cast_slots.len() + 1;
+    speaker_map.insert(key, next);
+    cast_slots.push(explicit_voice);
+    next
+}
+
 impl Edition {
     fn default_pool(&self, dir: &Path, episode: &str, lang: Language) -> Result<Vec<String>> {
         let pin = dir.join("default-voices.json");
@@ -163,7 +206,7 @@ impl Edition {
         Ok(pool)
     }
 
-    fn cast(&self, dir: &Path, episode: &str, lang: Language, count: usize) -> Result<String> {
+    fn voice_pool(&self, dir: &Path, episode: &str, lang: Language) -> Result<Vec<String>> {
         let mut pool = if self.voice.is_empty() {
             self.default_pool(dir, episode, lang)?
         } else {
@@ -172,31 +215,98 @@ impl Edition {
         let mut seen = BTreeSet::new();
         pool.retain(|voice| seen.insert(voice.to_ascii_lowercase()));
         ensure!(!pool.is_empty(), "empty speaker voice pool");
-        ensure!(
-            !self.single_voice || self.voice.is_empty() || pool.len() == 1,
-            "--single-voice accepts at most one distinct --voice"
-        );
-        ensure!(
-            self.single_voice || self.random_reuse || count <= pool.len(),
-            "TTS stopped: {count} speakers, {} distinct {} available for {}. Supply more --voice values, add --random-reuse to allow sharing, or add --single-voice to use one voice for everyone.",
-            pool.len(),
-            if pool.len() == 1 { "voice" } else { "voices" },
-            lang.code()
-        );
+        Ok(pool)
+    }
+
+    fn cast_slots(
+        &self,
+        dir: &Path,
+        episode: &str,
+        lang: Language,
+        slots: &[Option<String>],
+    ) -> Result<String> {
         let mut speakers = BTreeMap::new();
-        for i in 0..count {
-            let voice = if self.single_voice {
-                &pool[0]
-            } else if let Some(voice) = pool.get(i) {
-                voice
+        if self.single_voice {
+            let pool = self.voice_pool(dir, episode, lang)?;
+            ensure!(
+                self.voice.is_empty() || pool.len() == 1,
+                "--single-voice accepts at most one distinct --voice"
+            );
+            for i in 0..slots.len() {
+                speakers.insert(
+                    format!("Voice{}", i + 1),
+                    Voice {
+                        voice: pool[0].as_str(),
+                    },
+                );
+            }
+            return Ok(toml::to_string(&BTreeMap::from([("speakers", speakers)]))?);
+        }
+
+        let explicit_set: BTreeSet<String> = slots
+            .iter()
+            .filter_map(|v| v.as_deref().map(str::to_ascii_lowercase))
+            .collect();
+        let unvoiced_count = slots.iter().filter(|v| v.is_none()).count();
+        let (pool, remaining_pool) = if unvoiced_count > 0 {
+            let pool = self.voice_pool(dir, episode, lang)?;
+            let remaining: Vec<String> = pool
+                .iter()
+                .filter(|v| !explicit_set.contains(&v.to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            let kind = match (explicit_set.is_empty(), unvoiced_count == 1) {
+                (true, true) => "speaker",
+                (true, false) => "speakers",
+                (false, true) => "unvoiced speaker",
+                (false, false) => "unvoiced speakers",
+            };
+            ensure!(
+                self.random_reuse || unvoiced_count <= remaining.len(),
+                "TTS stopped: {unvoiced_count} {kind}, {} distinct {} available for {}. Supply more --voice values, add --random-reuse to allow sharing, or add --single-voice to use one voice for everyone.",
+                remaining.len(),
+                if remaining.len() == 1 {
+                    "voice"
+                } else {
+                    "voices"
+                },
+                lang.code()
+            );
+            (pool, remaining)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let reuse_pool = if remaining_pool.is_empty() {
+            &pool
+        } else {
+            &remaining_pool
+        };
+
+        let mut next_unvoiced = 0usize;
+        for (i, explicit) in slots.iter().enumerate() {
+            let voice = if let Some(voice) = explicit {
+                voice.as_str()
             } else {
-                pool.iter()
-                    .max_by_key(|v| hash(format!("{episode}\0{i}\0{v}").as_bytes()))
-                    .unwrap()
+                let chosen = if let Some(voice) = remaining_pool.get(next_unvoiced) {
+                    voice.as_str()
+                } else {
+                    reuse_pool
+                        .iter()
+                        .max_by_key(|v| hash(format!("{episode}\0{i}\0{v}").as_bytes()))
+                        .unwrap()
+                        .as_str()
+                };
+                next_unvoiced += 1;
+                chosen
             };
             speakers.insert(format!("Voice{}", i + 1), Voice { voice });
         }
         Ok(toml::to_string(&BTreeMap::from([("speakers", speakers)]))?)
+    }
+
+    #[cfg(test)]
+    fn cast(&self, dir: &Path, episode: &str, lang: Language, count: usize) -> Result<String> {
+        self.cast_slots(dir, episode, lang, &vec![None; count])
     }
 }
 
@@ -315,12 +425,14 @@ pub fn generate(
     id: &str,
     lang: Language,
     opt: &Edition,
+    speakers: Option<&SpeakerMap>,
 ) -> Result<(PathBuf, String)> {
     let root = rev.join("translations").join(lang.code());
     let generation = generation(&root, opt.retranslate)?;
     let dir = root.join(format!("t{generation}"));
     fs::create_dir_all(&dir)?;
     let mut speaker_map = BTreeMap::new();
+    let mut cast_slots = Vec::new();
     let mut dialogue = String::new();
     let mut markdown = format!(
         "# {}\n\n{} · hymt ({})\n\n",
@@ -331,7 +443,7 @@ pub fn generate(
     // Bound checkpoints for long monologues while retaining context across subtitle cues.
     for turn in t
         .segs
-        .chunk_by(|a, b| a.speaker == b.speaker)
+        .chunk_by(|a, b| same_turn(a, b, speakers))
         .flat_map(|speech| speech.chunks(12))
     {
         let first = &turn[0];
@@ -343,7 +455,15 @@ pub fn generate(
             .join(" ");
         let text = translate_turn(&dir, lang, &source, generation > 1)
             .with_context(|| format!("translating S{:05}–S{:05}", first.id, last.id))?;
-        let speaker = first.speaker.as_deref().unwrap_or("Unattributed");
+        let speaker = match speakers {
+            Some(map) => map.display_label(first.speaker.as_deref(), first.id),
+            None => first
+                .speaker
+                .as_deref()
+                .unwrap_or("Unattributed")
+                .to_owned(),
+        }
+        .replace(['\r', '\n'], " ");
         let range = if first.id == last.id {
             format!("S{:05}", first.id)
         } else {
@@ -352,13 +472,18 @@ pub fn generate(
         markdown.push_str(&format!(
             "**{range} [{}] {}**\n\n{}\n\n",
             render::time(first.start, '.'),
-            render::escape(speaker),
+            render::escape(&speaker),
             render::escape(&text)
         ));
         if opt.audio && !is_audio_event_only(&source) {
             // Internal labels keep arbitrary provider IDs and translated markup out of the dialogue grammar.
-            let next = speaker_map.len() + 1;
-            let label = speaker_map.entry(&first.speaker).or_insert(next);
+            let label = assign_cast_slot(
+                &mut speaker_map,
+                &mut cast_slots,
+                speakers,
+                first.speaker.as_deref(),
+                first.id,
+            );
             dialogue.push_str(&format!(
                 "**Voice{label}:** {}\n\n",
                 text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -373,7 +498,7 @@ pub fn generate(
     if opt.audio {
         ensure!(!dialogue.is_empty(), "no spoken text to synthesize");
         let mp3 = dest.join(format!("{filename}.mp3"));
-        let config = opt.cast(&dir, id, lang, speaker_map.len())?;
+        let config = opt.cast_slots(&dir, id, lang, &cast_slots)?;
         audio(&dir, &dialogue, &config, opt.resynthesize, &mp3)?;
         eprintln!("Translated audio: {}", mp3.display());
         return Ok((mp3, markdown));
@@ -494,5 +619,239 @@ mod tests {
                 "expected spoken (fail-safe false) for {spoken:?}"
             );
         }
+    }
+
+    #[test]
+    fn speaker_map_tts_casting_shares_named_slots_respects_explicit_voices_and_preserves_legacy()
+    -> Result<()> {
+        let map = SpeakerMap::parse(
+            r#"
+episode = "ep1"
+revision = "r1"
+
+[speakers.speaker_0]
+name = "John Greer"
+role = "host"
+voice = "zh-CN-YunyangNeural"
+
+[speakers.speaker_2]
+name = "John Greer"
+
+[speakers.speaker_3]
+role = "audience"
+
+[speakers.speaker_4]
+role = "audience"
+
+[[overrides]]
+speaker = "speaker_6"
+start_segment = 5
+end_segment = 6
+name = "Audience Q1"
+voice = "zh-CN-XiaoxiaoNeural"
+
+[[overrides]]
+speaker = "speaker_6"
+start_segment = 7
+end_segment = 7
+role = "audience"
+"#,
+            "ep1",
+            "r1",
+        )?;
+
+        let seg = |id: usize, speaker: Option<&str>| render::Segment {
+            id,
+            start: id as f64,
+            end: id as f64 + 0.5,
+            speaker: speaker.map(String::from),
+            text: format!("line {id}"),
+        };
+
+        // Scoped overrides split turns; whole-speaker mappings keep turn boundaries unchanged.
+        let s4 = seg(4, Some("speaker_6"));
+        let s5 = seg(5, Some("speaker_6"));
+        let s6 = seg(6, Some("speaker_6"));
+        let s7 = seg(7, Some("speaker_6"));
+        assert!(!same_turn(&s4, &s5, Some(&map)));
+        assert!(same_turn(&s5, &s6, Some(&map)));
+        assert!(!same_turn(&s6, &s7, Some(&map)));
+        assert!(same_turn(&s4, &s5, None));
+
+        // Split IDs (speaker_2 before speaker_0) share ONE Voice slot and inherit John Greer's explicit voice.
+        // Role-only entries (speaker_3, speaker_4, override@7) do NOT merge.
+        let mut labels = BTreeMap::new();
+        let mut slots = Vec::new();
+        let l_s2 = assign_cast_slot(&mut labels, &mut slots, Some(&map), Some("speaker_2"), 1);
+        let l_s1 = assign_cast_slot(&mut labels, &mut slots, Some(&map), Some("speaker_1"), 2);
+        let l_s0 = assign_cast_slot(&mut labels, &mut slots, Some(&map), Some("speaker_0"), 3);
+        let l_s3 = assign_cast_slot(&mut labels, &mut slots, Some(&map), Some("speaker_3"), 4);
+        let l_s4 = assign_cast_slot(&mut labels, &mut slots, Some(&map), Some("speaker_4"), 4);
+        let l_ov1 = assign_cast_slot(&mut labels, &mut slots, Some(&map), Some("speaker_6"), 5);
+        let l_ov2 = assign_cast_slot(&mut labels, &mut slots, Some(&map), Some("speaker_6"), 7);
+        assert_eq!(l_s2, 1);
+        assert_eq!(l_s0, 1);
+        assert_eq!(l_s1, 2);
+        assert_eq!(l_s3, 3);
+        assert_eq!(l_s4, 4);
+        assert_eq!(l_ov1, 5);
+        assert_eq!(l_ov2, 6);
+        assert_eq!(
+            slots,
+            vec![
+                Some("zh-CN-YunyangNeural".into()),
+                None,
+                None,
+                None,
+                Some("zh-CN-XiaoxiaoNeural".into()),
+                None,
+            ]
+        );
+
+        let dir = tempfile::tempdir()?;
+        let config = Edition::default().cast_slots(dir.path(), "ep1", Language::Zh, &slots)?;
+        let parsed: toml::Table = toml::from_str(&config)?;
+        let voices: Vec<String> = (1..=slots.len())
+            .map(|i| {
+                parsed["speakers"][format!("Voice{i}")]["voice"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(voices[0], "zh-CN-YunyangNeural");
+        assert_eq!(voices[4], "zh-CN-XiaoxiaoNeural");
+        // All 6 cast slots get distinct voices (unvoiced slots exclude explicit Yunyang & Xiaoxiao).
+        assert_eq!(voices.iter().collect::<BTreeSet<_>>().len(), 6);
+
+        // Explicit voice outside the 8-voice zh pool does not consume a pool slot.
+        let mut nine_slots = vec![Some("en-US-GuyNeural".into())];
+        nine_slots.extend(vec![None; 8]);
+        let nine_dir = tempfile::tempdir()?;
+        let nine_cfg =
+            Edition::default().cast_slots(nine_dir.path(), "ep1", Language::Zh, &nine_slots)?;
+        let nine_parsed: toml::Table = toml::from_str(&nine_cfg)?;
+        assert_eq!(
+            nine_parsed["speakers"]["Voice1"]["voice"].as_str(),
+            Some("en-US-GuyNeural")
+        );
+
+        // Split IDs sharing a name without explicit voice still merge into one slot.
+        let unvoiced_map = SpeakerMap::parse(
+            r#"
+episode = "ep1"
+revision = "r1"
+[speakers.speaker_0]
+name = "John Greer"
+[speakers.speaker_2]
+name = "John Greer"
+"#,
+            "ep1",
+            "r1",
+        )?;
+        let mut ulabels = BTreeMap::new();
+        let mut uslots = Vec::new();
+        assert_eq!(
+            assign_cast_slot(
+                &mut ulabels,
+                &mut uslots,
+                Some(&unvoiced_map),
+                Some("speaker_0"),
+                1
+            ),
+            1
+        );
+        assert_eq!(
+            assign_cast_slot(
+                &mut ulabels,
+                &mut uslots,
+                Some(&unvoiced_map),
+                Some("speaker_1"),
+                2
+            ),
+            2
+        );
+        assert_eq!(
+            assign_cast_slot(
+                &mut ulabels,
+                &mut uslots,
+                Some(&unvoiced_map),
+                Some("speaker_2"),
+                3
+            ),
+            1
+        );
+        assert_eq!(uslots, vec![None, None]);
+
+        // Unmapped overflow still errors cleanly without --random-reuse, and --single-voice overrides all.
+        let tight = Edition {
+            voice: vec!["zh-CN-YunyangNeural".into()],
+            ..Default::default()
+        };
+        let err = tight
+            .cast_slots(
+                dir.path(),
+                "ep1",
+                Language::Zh,
+                &[Some("zh-CN-YunyangNeural".into()), None],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--random-reuse"));
+        assert!(err.contains("--single-voice"));
+
+        let reuse = Edition {
+            voice: vec!["zh-CN-YunyangNeural".into()],
+            random_reuse: true,
+            ..Default::default()
+        };
+        let reuse_cfg = reuse.cast_slots(
+            dir.path(),
+            "ep1",
+            Language::Zh,
+            &[Some("zh-CN-YunyangNeural".into()), None],
+        )?;
+        assert_eq!(reuse_cfg.matches("zh-CN-YunyangNeural").count(), 2);
+
+        let single = Edition {
+            voice: vec!["zh-TW-HsiaoChenNeural".into()],
+            single_voice: true,
+            ..Default::default()
+        };
+        let single_cfg = single.cast_slots(dir.path(), "ep1", Language::Zh, &slots)?;
+        assert_eq!(
+            single_cfg.matches("zh-TW-HsiaoChenNeural").count(),
+            slots.len()
+        );
+
+        // Legacy behavior (speakers = None) keeps distinct raw speaker slots identical.
+        let mut legacy_labels = BTreeMap::new();
+        let mut legacy_slots = Vec::new();
+        assert_eq!(
+            assign_cast_slot(
+                &mut legacy_labels,
+                &mut legacy_slots,
+                None,
+                Some("speaker_0"),
+                1
+            ),
+            1
+        );
+        assert_eq!(
+            assign_cast_slot(
+                &mut legacy_labels,
+                &mut legacy_slots,
+                None,
+                Some("speaker_2"),
+                2
+            ),
+            2
+        );
+        let legacy_dir = tempfile::tempdir()?;
+        assert_eq!(
+            Edition::default().cast_slots(legacy_dir.path(), "ep1", Language::Zh, &legacy_slots)?,
+            Edition::default().cast(legacy_dir.path(), "ep1", Language::Zh, 2)?
+        );
+        Ok(())
     }
 }
