@@ -5,7 +5,7 @@ _io_prefix := "ionice -c 3 nice -n 19"
 
 default: check
 
-check: fmt-check clippy deny test
+check: fmt-check clippy deny test feature-matrix
 
 fmt:
     {{_io_prefix}} cargo fmt --all
@@ -22,6 +22,12 @@ deny:
 test:
     {{_io_prefix}} cargo test --locked
 
+# Default features are covered by test. Exercise each remaining public build.
+feature-matrix:
+    {{_io_prefix}} cargo test --locked --no-default-features --features telegram-bot --test telegram
+    {{_io_prefix}} cargo test --locked --no-default-features --features telegram-tdlib --test telegram
+    {{_io_prefix}} cargo test --locked --no-default-features
+
 check-branch:
     @branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"; \
     if [ "$branch" = "main" ] && [ "${ALLOW_MAIN_COMMIT:-0}" != "1" ]; then \
@@ -29,7 +35,7 @@ check-branch:
         exit 1; \
     fi
 
-pre-commit: fmt-check clippy deny test
+pre-commit: check
 
 pre-push: check
 

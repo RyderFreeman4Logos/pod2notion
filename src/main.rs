@@ -4,6 +4,8 @@ mod media;
 mod notion;
 mod render;
 mod store;
+#[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+mod telegram;
 mod url_norm;
 use anyhow::{Context, Result, bail, ensure};
 use asr::{Plan, Settings};
@@ -61,6 +63,12 @@ enum Action {
     Status {
         episode: String,
     },
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    /// Check the explicitly selected Telegram Bot API endpoint
+    Telegram {
+        #[command(subcommand)]
+        action: telegram::Action,
+    },
     /// Inspect tools, authentication and destination without paid requests
     Doctor,
 }
@@ -112,6 +120,12 @@ struct Export {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    #[serde(default)]
+    telegram: telegram::Config,
+    #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
+    #[serde(rename = "telegram")]
+    _telegram: Option<serde::de::IgnoredAny>,
     model: Option<String>,
     language: Option<String>,
     retain_audio: Option<bool>,
@@ -537,6 +551,8 @@ fn run() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&state)?);
             Ok(())
         }
+        #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+        Action::Telegram { action } => telegram::run(action, &cfg.telegram),
         Action::Doctor => {
             let mut ok = true;
             for (name, flag) in [

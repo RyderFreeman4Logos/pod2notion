@@ -4,3 +4,11 @@ model = "scribe_v3"
 # parent = "page:YOUR_PRIVATE_PARENT_UUID"
 # data_dir = "/absolute/path/to/pod2notion-data"
 # retain_audio = false   # Remove source audio after successful export/publication
+
+# Only used by the explicit telegram command. Inject POD2NOTION_TELEGRAM_TOKEN separately.
+# [telegram]
+# mode = "cloud"
+# max_upload_bytes = 50000000
+# For the official --local server:
+# mode = "local"
+# endpoint = "http://127.0.0.1:8081"

@@ -182,3 +182,18 @@ cargo test --locked
 测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR、Notion、hymt 与 md2audio，覆盖有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏、无外部命令与无模型凭据时的离线重放，以及各模式外部进程白名单（普通转录/Notion 发布不调用 hymt/md2audio，缺少所请求工具时显式报错且不回退）。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
 MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。本期按当前默认分配会在合成前提示音色不足。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
+
+## Telegram transport
+
+Only an explicit `pod2notion telegram` command connects to the Bot API. Create a private bot using BotFather's `/newbot` and inject its token as `POD2NOTION_TELEGRAM_TOKEN` through your service's secret environment. Run `pod2notion telegram check` to verify the bot ID and effective upload budget. Both modes use the system curl executable and stream files with multipart uploads.
+
+| Source build flags | Modes |
+| --- | --- |
+| Default | Hosted (default), local |
+| `--no-default-features --features telegram-bot` | Hosted |
+| `--no-default-features --features telegram-tdlib` | Local, explicit endpoint required |
+| `--no-default-features` | CLI workflows only |
+
+Append these flags to the source install command. Run `just check` for the local feature matrix. The hosted endpoint is https://api.telegram.org and its default budget is 50,000,000 bytes. For local mode configure an existing official `telegram-bot-api --local` server (2,000,000,000 bytes by default). Lower either limit with `max_upload_bytes`. Network errors leave the selected endpoint in effect.
+
+Install and operate the local server separately with your own Telegram application ID and hash. Bind it to loopback, or protect a remote connection with TLS and restricted network access. Multipart works across separate container mounts. Local-mode files still go to Telegram. To move a bot from the hosted API, stop its poller and explicitly call the hosted Bot API's `logOut` method before starting the local server. See the [official deployment and migration instructions](https://github.com/tdlib/telegram-bot-api#usage).
