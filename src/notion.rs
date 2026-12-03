@@ -358,7 +358,8 @@ pub fn publish(
         &expected_refs,
         episode,
         &revision,
-        &transcript.doc.fingerprint,
+        &transcript.doc.asr_fingerprint,
+        &transcript.doc.segments_fingerprint,
     )?;
     let remote = n.blocks(id)?;
     let marker = state.join("append.json");
@@ -459,7 +460,8 @@ pub fn publish(
         &readback_refs,
         episode,
         &revision,
-        &transcript.doc.fingerprint,
+        &transcript.doc.asr_fingerprint,
+        &transcript.doc.segments_fingerprint,
     )?;
     if marker.exists() {
         std::fs::remove_file(&marker)?;
@@ -473,7 +475,8 @@ pub fn publish(
             "revision": revision,
             "schema": transcript.doc.view.schema(),
             "segments": transcript.segs.len(),
-            "source_fingerprint": transcript.doc.fingerprint,
+            "asr_fingerprint": transcript.doc.asr_fingerprint,
+            "segments_fingerprint": transcript.doc.segments_fingerprint,
         }),
     )?;
     Ok(url)

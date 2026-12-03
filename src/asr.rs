@@ -79,6 +79,49 @@ pub fn replay(dir: &Path, plan: &Plan) -> Result<Vec<(Response, Part)>> {
         .map(|(i, p)| Ok((load_part(&dir.join(format!("part-{i:04}")))?, p.clone())))
         .collect()
 }
+#[derive(Serialize)]
+struct SourceIdentity<'a> {
+    audio_hash: &'a str,
+    duration: f64,
+    settings: &'a Settings,
+    parts: &'a [Part],
+    part_hashes: &'a [String],
+}
+/// Computes an immutable BLAKE3 fingerprint over the ASR request plan and
+/// ordered per-part raw response checksums, reusing `part-NNNN/blake3.json`.
+pub fn source_fingerprint(dir: &Path, plan: &Plan) -> Result<String> {
+    let mut part_hashes = Vec::with_capacity(plan.parts.len());
+    for i in 0..plan.parts.len() {
+        let part_dir = dir.join(format!("part-{i:04}"));
+        let sum = part_dir.join("blake3.json");
+        if !sum.exists() {
+            load_part(&part_dir)?;
+        }
+        let saved: String = read(&sum)?;
+        ensure!(
+            saved.len() == 64
+                && saved
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "invalid raw transcript checksum in {}",
+            part_dir.display()
+        );
+        ensure!(
+            digest(&part_dir.join("asr.raw.json"))? == saved,
+            "raw transcript checksum mismatch in {}",
+            part_dir.display()
+        );
+        part_hashes.push(saved);
+    }
+    let identity = SourceIdentity {
+        audio_hash: &plan.audio_hash,
+        duration: plan.duration,
+        settings: &plan.settings,
+        parts: &plan.parts,
+        part_hashes: &part_hashes,
+    };
+    Ok(format!("blake3:{}", hash(&serde_json::to_vec(&identity)?)))
+}
 pub fn transcribe(
     dir: &Path,
     episode: &Path,
@@ -221,4 +264,90 @@ pub fn transcribe(
         "--recover-id needs an outstanding request"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_plan(keyterms: Vec<&str>) -> Plan {
+        Plan {
+            settings: Settings {
+                model: "scribe_v3".into(),
+                language: Some("en".into()),
+                keyterms: keyterms.into_iter().map(String::from).collect(),
+                vad: false,
+            },
+            audio_hash: "a".repeat(64),
+            duration: 12.5,
+            parts: vec![Part {
+                start: 0.0,
+                end: 12.5,
+                kept: vec![],
+            }],
+        }
+    }
+
+    fn write_raw(part_dir: &Path, text: &str) -> Result<()> {
+        fs::create_dir_all(part_dir)?;
+        let raw = serde_json::json!({
+            "text": text,
+            "words": [
+                {"text": text, "start": 0.0, "end": 1.0, "speaker_id": "speaker_0"}
+            ]
+        });
+        fs::write(part_dir.join("asr.raw.json"), serde_json::to_vec(&raw)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn source_fingerprint_reuses_part_checksums_and_distinguishes_raw_or_plan_changes() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let r1_a = root.path().join("dir_a/r1");
+        let r1_b = root.path().join("dir_b/r1");
+        let plan = sample_plan(vec![]);
+
+        write_raw(&r1_a.join("part-0000"), "perfect it")?;
+        write_raw(&r1_b.join("part-0000"), "detect it")?;
+
+        let fp_a = source_fingerprint(&r1_a, &plan)?;
+        assert!(fp_a.starts_with("blake3:"));
+        assert_eq!(fp_a.len(), 7 + 64);
+
+        // No extra storage files beyond existing part-0000/blake3.json.
+        let mut entries: Vec<_> = fs::read_dir(r1_a.join("part-0000"))?
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["asr.raw.json", "blake3.json"]);
+        assert_eq!(
+            fs::read_dir(&r1_a)?.count(),
+            1,
+            "source_fingerprint must not create new revision-level files"
+        );
+
+        // Deterministic across repeated calls.
+        assert_eq!(source_fingerprint(&r1_a, &plan)?, fp_a);
+
+        // Distinct raw ASR responses in independent r1 dirs produce distinct fingerprints.
+        let fp_b = source_fingerprint(&r1_b, &plan)?;
+        assert_ne!(fp_a, fp_b);
+
+        // Plan changes (settings/audio_hash/parts) change the fingerprint.
+        let plan_with_terms = sample_plan(vec!["Lisbon Treaty"]);
+        assert_ne!(source_fingerprint(&r1_a, &plan_with_terms)?, fp_a);
+
+        let mut plan_other_audio = sample_plan(vec![]);
+        plan_other_audio.audio_hash = "b".repeat(64);
+        assert_ne!(source_fingerprint(&r1_a, &plan_other_audio)?, fp_a);
+
+        // Tampering with asr.raw.json after blake3.json exists fails closed.
+        fs::write(
+            r1_a.join("part-0000/asr.raw.json"),
+            br#"{"text":"tampered","words":[{"text":"tampered","start":0.0,"end":1.0,"speaker_id":"speaker_0"}]}"#,
+        )?;
+        assert!(source_fingerprint(&r1_a, &plan).is_err());
+        Ok(())
+    }
 }
