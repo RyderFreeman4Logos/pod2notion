@@ -141,14 +141,20 @@ class Workflow(unittest.TestCase):
         check_shortage()
         self.assertEqual(len(calls("md2audio")),2)
         self.call(*limited,"--single-voice")
+        single=calls("md2audio")[-1]
+        self.assertNotIn("--multi-speaker",single)
+        self.assertNotIn("--speaker-config",single)
+        self.assertEqual(single[single.index("--voice")+1],"zh-TW-HsiaoChenNeural")
+        self.assertEqual(Path(single[-1]).name,"speech.md")
+        self.assertEqual(Path(single[-1]).read_text(),"zh first line\n\nzh second line\n\nzh third line\n\n")
+        self.call(*limited,"--random-reuse")
         shared=calls("md2audio")[-1]
         shared_config=Path(shared[shared.index("--speaker-config")+1]).read_text()
         self.assertEqual(shared_config.count('voice = "zh-TW-HsiaoChenNeural"'),2)
-        self.call(*limited,"--random-reuse")
         check_shortage()
         self.call(*limited,"--single-voice","--random-reuse",success=False)
         self.assertEqual(len(calls("hymt")),4)
-        self.assertEqual(len(calls("md2audio")),3)
+        self.assertEqual(len(calls("md2audio")),4)
         (self.root/"lose-audio").touch()
         self.call(*zh,"--audio","--resynthesize",success=False)
         self.assertEqual(mp3.read_bytes(),b"fake mp3")
@@ -164,7 +170,10 @@ class Workflow(unittest.TestCase):
         en=[URL,"--translate","en","--audio","--single-voice","--voice","EN_en-US-JennyNeural.mp3","--no-notion"]
         self.call(*en)
         audio=calls("md2audio")[-1]
-        self.assertIn("en-US-JennyNeural",Path(audio[audio.index("--speaker-config")+1]).read_text())
+        self.assertNotIn("--multi-speaker",audio)
+        self.assertNotIn("--speaker-config",audio)
+        self.assertEqual(audio[audio.index("--voice")+1],"en-US-JennyNeural")
+        self.assertEqual(Path(audio[-1]).read_text(),"en first line\n\nen second line\n\nen third line\n\n")
         self.assertEqual(self.count_asr(),1)
         self.assertEqual(len(calls("yt-dlp")),2)
         self.env["PATH"]=""
@@ -507,13 +516,24 @@ class Workflow(unittest.TestCase):
         for leaked in ["John Greer", "speaker_0", "speaker_1", "speaker_2", "speaker_6", "Unattributed"]:
             self.assertNotIn(leaked, dialogue)
 
-        # Single-voice synthesis works cleanly and leaks no speaker metadata.
+        # Single-voice synthesis works cleanly without multi-speaker config and leaks no speaker metadata.
         self.call(
             URL, "--translate", "zh", "--audio", "--single-voice",
             "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
         )
-        single_cfg = Path(calls("md2audio")[-1][calls("md2audio")[-1].index("--speaker-config") + 1]).read_text()
-        self.assertEqual(single_cfg.count('voice = "zh-TW-HsiaoChenNeural"'), 4)
+        single_call = calls("md2audio")[-1]
+        self.assertNotIn("--multi-speaker", single_call)
+        self.assertNotIn("--speaker-config", single_call)
+        self.assertEqual(single_call[single_call.index("--voice") + 1], "zh-TW-HsiaoChenNeural")
+        single_speech = Path(single_call[-1]).read_text()
+        self.assertEqual(
+            single_speech,
+            "zh host intro\n\n"
+            "zh guest reply\n\n"
+            "zh host followup\n\n"
+            "zh mixed before question part one question part two mixed after\n\n",
+        )
+        self.assertNotIn("**Voice", single_speech)
 
         # Offline replay ignores corrupt speakers.toml, produces speaker-free compact/granular, keeps raw SRT/VTT.
         self.env["PATH"] = ""

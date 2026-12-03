@@ -33,6 +33,17 @@ if tool == "hymt":
     Path(args[args.index("-o") + 1]).write_text(f"{lang} {source}")
     sys.exit(0)
 if tool == "md2audio":
+    assert args and args[0] == "synth", args
+    assert "--no-strip" in args, args
+    input_path = Path(args[-1])
+    assert input_path.is_file(), f"missing md2audio input: {input_path}"
+    if "--multi-speaker" in args:
+        assert "--speaker-config" in args and "--voice" not in args, args
+        cfg_path = Path(args[args.index("--speaker-config") + 1])
+        assert cfg_path.is_file(), f"missing speaker config: {cfg_path}"
+    else:
+        assert "--voice" in args and "--speaker-config" not in args, args
+        assert args[args.index("--voice") + 1], args
     (root/"audio-cache").write_text(os.environ.get("XDG_CACHE_HOME",""))
     target = Path(args[args.index("-o") + 1])
     target.write_bytes(b"fake mp3")

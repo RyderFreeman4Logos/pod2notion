@@ -1,4 +1,4 @@
-use crate::{Transcript, media, render, store::*};
+use crate::{media, render, store::*};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,13 @@ fn parse_voice_name(value: &str) -> Result<String, String> {
         return Err("expected an Edge voice short name".into());
     }
     Ok(name.into())
+}
+
+pub struct SourceProvenance<'a> {
+    pub episode: &'a str,
+    pub revision: &'a str,
+    pub asr_fingerprint: &'a str,
+    pub segments_fingerprint: &'a str,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -199,8 +206,21 @@ struct Voice<'a> {
     voice: &'a str,
 }
 
-fn audio_root(dir: &Path, dialogue: &str, config: &str) -> Result<PathBuf> {
-    let fingerprint = hash(&serde_json::to_vec(&(dialogue, config))?);
+#[derive(Debug, PartialEq, Eq)]
+enum AudioPlan {
+    SingleVoice { speech: String, voice: String },
+    MultiVoice { dialogue: String, config: String },
+}
+
+fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
+    let fingerprint = match plan {
+        AudioPlan::SingleVoice { speech, voice } => {
+            hash(&serde_json::to_vec(&("single-voice", speech, voice))?)
+        }
+        AudioPlan::MultiVoice { dialogue, config } => {
+            hash(&serde_json::to_vec(&("multi-voice", dialogue, config))?)
+        }
+    };
     Ok(dir.join(format!("audio-{fingerprint}")))
 }
 
@@ -227,7 +247,7 @@ impl Edition {
         Ok(pool)
     }
 
-    fn cast(&self, dir: &Path, episode: &str, lang: Language, count: usize) -> Result<String> {
+    fn resolve_voice_pool(&self, dir: &Path, episode: &str, lang: Language) -> Result<Vec<String>> {
         let mut pool = if self.voice.is_empty() {
             self.default_pool(dir, episode, lang)?
         } else {
@@ -236,12 +256,22 @@ impl Edition {
         let mut seen = BTreeSet::new();
         pool.retain(|voice| seen.insert(voice.to_ascii_lowercase()));
         ensure!(!pool.is_empty(), "empty speaker voice pool");
+        Ok(pool)
+    }
+
+    fn resolve_single_voice(&self, dir: &Path, episode: &str, lang: Language) -> Result<String> {
+        let pool = self.resolve_voice_pool(dir, episode, lang)?;
         ensure!(
-            !self.single_voice || self.voice.is_empty() || pool.len() == 1,
+            self.voice.is_empty() || pool.len() == 1,
             "--single-voice accepts at most one distinct --voice"
         );
+        Ok(pool.into_iter().next().unwrap())
+    }
+
+    fn cast(&self, dir: &Path, episode: &str, lang: Language, count: usize) -> Result<String> {
+        let pool = self.resolve_voice_pool(dir, episode, lang)?;
         ensure!(
-            self.single_voice || self.random_reuse || count <= pool.len(),
+            self.random_reuse || count <= pool.len(),
             "TTS stopped: {count} speakers, {} distinct {} available for {}. Supply more --voice values, add --random-reuse to allow sharing, or add --single-voice to use one voice for everyone.",
             pool.len(),
             if pool.len() == 1 { "voice" } else { "voices" },
@@ -249,9 +279,7 @@ impl Edition {
         );
         let mut speakers = BTreeMap::new();
         for i in 0..count {
-            let voice = if self.single_voice {
-                &pool[0]
-            } else if let Some(voice) = pool.get(i) {
+            let voice = if let Some(voice) = pool.get(i) {
                 voice
             } else {
                 pool.iter()
@@ -264,8 +292,8 @@ impl Edition {
     }
 }
 
-fn audio(dir: &Path, dialogue: &str, config: &str, force: bool, output: &Path) -> Result<()> {
-    let root = audio_root(dir, dialogue, config)?;
+fn audio(dir: &Path, plan: &AudioPlan, force: bool, output: &Path) -> Result<()> {
+    let root = audio_root(dir, plan)?;
     let attempt = generation(&root, force)?;
     let cache = if attempt == 1 {
         root
@@ -287,18 +315,29 @@ fn audio(dir: &Path, dialogue: &str, config: &str, force: bool, output: &Path) -
         );
         file
     } else {
-        let script = cache.join("dialogue.md");
-        let voices = cache.join("voices.toml");
-        atomic(&script, dialogue.as_bytes())?;
-        atomic(&voices, config.as_bytes())?;
         let tmp = tempfile::tempdir_in(&cache)?;
         let candidate = tmp.path().join("audio.mp3");
         let mut cmd = Command::new("md2audio");
-        cmd.args(["synth", "--multi-speaker", "--no-strip", "--speaker-config"])
-            .arg(&voices)
-            .arg("-o")
-            .arg(&candidate)
-            .arg(&script);
+        match plan {
+            AudioPlan::SingleVoice { speech, voice } => {
+                let script = cache.join("speech.md");
+                atomic(&script, speech.as_bytes())?;
+                cmd.args(["synth", "--no-strip", "--voice", voice, "-o"])
+                    .arg(&candidate)
+                    .arg(&script);
+            }
+            AudioPlan::MultiVoice { dialogue, config } => {
+                let script = cache.join("dialogue.md");
+                let voices = cache.join("voices.toml");
+                atomic(&script, dialogue.as_bytes())?;
+                atomic(&voices, config.as_bytes())?;
+                cmd.args(["synth", "--multi-speaker", "--no-strip", "--speaker-config"])
+                    .arg(&voices)
+                    .arg("-o")
+                    .arg(&candidate)
+                    .arg(&script);
+            }
+        }
         if attempt > 1 {
             // A fresh cache regenerates the audio and retains checkpoints for interrupted synthesis.
             cmd.env("XDG_CACHE_HOME", cache.canonicalize()?.join("cache"));
@@ -415,28 +454,113 @@ fn translate_canonical_document(
     Ok((md, doc))
 }
 
+fn build_audio_plan(
+    opt: &Edition,
+    rev: &Path,
+    dir: &Path,
+    canonical_doc: &render::ParsedDocument,
+    translated_doc: &render::ParsedDocument,
+    lang: Language,
+) -> Result<AudioPlan> {
+    ensure!(
+        canonical_doc.entries.len() == translated_doc.entries.len()
+            && canonical_doc
+                .entries
+                .iter()
+                .zip(&translated_doc.entries)
+                .all(|(a, b)| a.first_id == b.first_id && a.last_id == b.last_id),
+        "translated Markdown entry ranges do not match canonical Markdown"
+    );
+    let spoken_entries: Vec<(&render::ParsedEntry, String)> = canonical_doc
+        .entries
+        .iter()
+        .zip(&translated_doc.entries)
+        .filter_map(|(orig, tr)| {
+            if is_audio_event_only(&orig.text) || is_audio_event_only(&tr.text) {
+                return None;
+            }
+            let spoken = normalize_paragraph(&tr.text);
+            if spoken.is_empty() {
+                return None;
+            }
+            Some((tr, spoken))
+        })
+        .collect();
+    ensure!(!spoken_entries.is_empty(), "no spoken text to synthesize");
+
+    if opt.single_voice {
+        let voice = opt.resolve_single_voice(dir, &translated_doc.episode, lang)?;
+        let mut speech = String::new();
+        for (_, spoken) in &spoken_entries {
+            speech.push_str(spoken);
+            speech.push_str("\n\n");
+        }
+        return Ok(AudioPlan::SingleVoice { speech, voice });
+    }
+
+    let segs_path = rev.join("segments.json");
+    let segs: Vec<render::Segment> = read(&segs_path).with_context(|| {
+        format!(
+            "reading anonymous diarization sidecar {} (run `pod2notion render` or use `--single-voice`)",
+            segs_path.display()
+        )
+    })?;
+    let actual_seg_fp = render::fingerprint(&segs)?;
+    ensure!(
+        actual_seg_fp == translated_doc.segments_fingerprint,
+        "diarization sidecar {} fingerprint mismatch; run `pod2notion render` to rebuild",
+        segs_path.display()
+    );
+    for (idx, seg) in segs.iter().enumerate() {
+        ensure!(
+            seg.id == idx + 1,
+            "diarization sidecar {} has non-sequential segment ID at index {idx}",
+            segs_path.display()
+        );
+    }
+
+    let mut speaker_map = BTreeMap::new();
+    let mut dialogue = String::new();
+    for (tr, spoken) in &spoken_entries {
+        let range = segs.get(tr.first_id - 1..tr.last_id).with_context(|| {
+            format!(
+                "segment range S{:05}–S{:05} out of bounds for diarization sidecar",
+                tr.first_id, tr.last_id
+            )
+        })?;
+        let first_seg = range.first().context("empty segment range")?;
+        let speaker = &first_seg.speaker;
+        ensure!(
+            range.iter().all(|s| &s.speaker == speaker),
+            "segment range S{:05}–S{:05} spans multiple speakers in diarization sidecar",
+            tr.first_id,
+            tr.last_id
+        );
+        // Internal anonymous labels keep provider IDs out of public Markdown and spoken prose.
+        let next = speaker_map.len() + 1;
+        let label = *speaker_map.entry(speaker.clone()).or_insert(next);
+        dialogue.push_str(&format!("**Voice{label}:** {spoken}\n\n"));
+    }
+    let config = opt.cast(dir, &translated_doc.episode, lang, speaker_map.len())?;
+    Ok(AudioPlan::MultiVoice { dialogue, config })
+}
+
 pub fn generate(
-    t: &Transcript,
+    source: &SourceProvenance<'_>,
     rev: &Path,
     dest: &Path,
-    id: &str,
     lang: Language,
     opt: &Edition,
 ) -> Result<(PathBuf, String)> {
-    let rev_name = rev
-        .file_name()
-        .context("missing revision")?
-        .to_string_lossy()
-        .into_owned();
     let canonical_path = rev.join("transcript.original.md");
     let canonical_md = fs::read_to_string(&canonical_path)
         .with_context(|| format!("reading canonical Markdown {}", canonical_path.display()))?;
     let canonical_doc = render::parse_canonical_markdown(
         &canonical_md,
-        id,
-        &rev_name,
-        &t.doc.asr_fingerprint,
-        &t.doc.segments_fingerprint,
+        source.episode,
+        source.revision,
+        source.asr_fingerprint,
+        source.segments_fingerprint,
     )
     .with_context(|| format!("validating canonical Markdown {}", canonical_path.display()))?;
 
@@ -451,14 +575,14 @@ pub fn generate(
     let had_source = ensure_translation_source(&dir, &expected_source)?;
 
     let transcript_path = dir.join("transcript.md");
-    let (markdown, translated_doc) = if had_source && transcript_path.exists() {
+    let markdown = if had_source && transcript_path.exists() {
         let saved = fs::read_to_string(&transcript_path).with_context(|| {
             format!("reading translated Markdown {}", transcript_path.display())
         })?;
         let parsed = render::parse_translated_markdown(
             &saved,
-            id,
-            &rev_name,
+            source.episode,
+            source.revision,
             &canonical_doc.asr_fingerprint,
             &canonical_doc.segments_fingerprint,
             lang.code(),
@@ -470,44 +594,42 @@ pub fn generate(
             )
         })?;
         if translated_matches_canonical(&canonical_doc, &parsed) {
-            (saved, parsed)
+            saved
         } else {
-            translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?
+            translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
         }
     } else {
-        translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?
+        translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
     };
 
-    let filename = format!("{id}.{}", lang.code());
+    let filename = format!("{}.{}", source.episode, lang.code());
     let path = dest.join(format!("{filename}.md"));
     atomic(&path, markdown.as_bytes())?;
     eprintln!("Translated Markdown: {}", path.display());
     if opt.audio {
-        let mut speaker_map = BTreeMap::new();
-        let mut dialogue = String::new();
-        for (orig, tr) in canonical_doc.entries.iter().zip(&translated_doc.entries) {
-            if is_audio_event_only(&orig.text) || is_audio_event_only(&tr.text) {
-                continue;
-            }
-            let speaker = t
-                .segs
-                .get(tr.first_id - 1)
-                .context("segment ID out of bounds")?
-                .speaker
-                .clone();
-            let next = speaker_map.len() + 1;
-            let label = *speaker_map.entry(speaker).or_insert(next);
-            dialogue.push_str(&format!(
-                "**Voice{label}:** {}\n\n",
-                normalize_paragraph(&tr.text)
-            ));
-        }
-        ensure!(!dialogue.is_empty(), "no spoken text to synthesize");
+        // TTS always consumes the saved, validated translated Markdown from disk.
+        let saved_translated_md = fs::read_to_string(&transcript_path).with_context(|| {
+            format!("reading translated Markdown {}", transcript_path.display())
+        })?;
+        let translated_doc = render::parse_translated_markdown(
+            &saved_translated_md,
+            source.episode,
+            source.revision,
+            &canonical_doc.asr_fingerprint,
+            &canonical_doc.segments_fingerprint,
+            lang.code(),
+        )
+        .with_context(|| {
+            format!(
+                "validating translated Markdown {}",
+                transcript_path.display()
+            )
+        })?;
+        let plan = build_audio_plan(opt, rev, &dir, &canonical_doc, &translated_doc, lang)?;
         let mp3 = dest.join(format!("{filename}.mp3"));
-        let config = opt.cast(&dir, id, lang, speaker_map.len())?;
-        audio(&dir, &dialogue, &config, opt.resynthesize, &mp3)?;
+        audio(&dir, &plan, opt.resynthesize, &mp3)?;
         eprintln!("Translated audio: {}", mp3.display());
-        return Ok((mp3, markdown));
+        return Ok((mp3, saved_translated_md));
     }
     Ok((path, markdown))
 }
@@ -557,7 +679,30 @@ mod tests {
                 single_voice: true,
                 ..Default::default()
             };
-            assert_eq!(cast("one", overflow, single)?, vec![names[0]; overflow]);
+            let single_dir = tempfile::tempdir()?;
+            assert_eq!(
+                single.resolve_single_voice(single_dir.path(), "one", lang)?,
+                names[0]
+            );
+            let single_explicit = Edition {
+                single_voice: true,
+                voice: vec![names[1].into(), names[1].to_ascii_uppercase()],
+                ..Default::default()
+            };
+            assert_eq!(
+                single_explicit.resolve_single_voice(single_dir.path(), "one", lang)?,
+                names[1]
+            );
+            let single_conflict = Edition {
+                single_voice: true,
+                voice: vec![names[0].into(), names[1].into()],
+                ..Default::default()
+            };
+            assert!(
+                single_conflict
+                    .resolve_single_voice(single_dir.path(), "one", lang)
+                    .is_err()
+            );
         }
         Ok(())
     }
@@ -595,6 +740,8 @@ mod tests {
             "  [music] (soft applause)  ",
             "[sighs], (laughter).",
             "(笑声)",
+            "（掌声）",
+            "【笑声】",
             "[music (soft)]",
         ] {
             assert!(
@@ -606,6 +753,8 @@ mod tests {
             "[laughing] Wow.",
             "Really? [laughing]",
             "[laughing] 真的吗？",
+            "（笑声）太好了",
+            "【音乐】开场白",
             "[unclosed text",
             "unopened text]",
             "(unclosed",
@@ -741,6 +890,106 @@ mod tests {
             segments_fingerprint: format!("blake3:{}", "3".repeat(64)),
         };
         assert!(ensure_translation_source(dir.path(), &mismatched_seg).is_err());
+
+        // Single-voice TTS derives pure speech prose without reading segments.json.
+        let parsed_translated = render::parse_translated_markdown(
+            &markdown,
+            ep,
+            "r1",
+            &doc.asr_fingerprint,
+            &doc.segments_fingerprint,
+            "zh",
+        )?;
+        let rev_dir = tempfile::tempdir()?;
+        let tr_dir = tempfile::tempdir()?;
+        let single_opt = Edition {
+            single_voice: true,
+            voice: vec!["zh-TW-HsiaoChenNeural".into()],
+            ..Default::default()
+        };
+        assert!(
+            !rev_dir.path().join("segments.json").exists(),
+            "segments.json must not exist for single-voice test"
+        );
+        let single_plan = build_audio_plan(
+            &single_opt,
+            rev_dir.path(),
+            tr_dir.path(),
+            &canonical,
+            &parsed_translated,
+            Language::Zh,
+        )?;
+        assert_eq!(
+            single_plan,
+            AudioPlan::SingleVoice {
+                speech:
+                    "ZH:Opening note.\n\nZH:First part. Still first part.\n\nZH:Second part.\n\n"
+                        .into(),
+                voice: "zh-TW-HsiaoChenNeural".into(),
+            }
+        );
+
+        // Multi-voice fails cleanly when segments.json is missing or mismatched.
+        assert!(
+            build_audio_plan(
+                &Edition::default(),
+                rev_dir.path(),
+                tr_dir.path(),
+                &canonical,
+                &parsed_translated,
+                Language::Zh,
+            )
+            .is_err()
+        );
+        let mut tampered_segs = segs.to_vec();
+        tampered_segs[0].text = "Tampered.".into();
+        save(&rev_dir.path().join("segments.json"), &tampered_segs)?;
+        assert!(
+            build_audio_plan(
+                &Edition::default(),
+                rev_dir.path(),
+                tr_dir.path(),
+                &canonical,
+                &parsed_translated,
+                Language::Zh,
+            )
+            .is_err()
+        );
+
+        // Multi-voice succeeds with verified segments.json and assigns 3 anonymous voice slots.
+        save(&rev_dir.path().join("segments.json"), &segs)?;
+        let multi_plan = build_audio_plan(
+            &Edition::default(),
+            rev_dir.path(),
+            tr_dir.path(),
+            &canonical,
+            &parsed_translated,
+            Language::Zh,
+        )?;
+        match multi_plan {
+            AudioPlan::MultiVoice { dialogue, config } => {
+                assert_eq!(
+                    dialogue,
+                    "**Voice1:** ZH:Opening note.\n\n\
+                     **Voice2:** ZH:First part. Still first part.\n\n\
+                     **Voice3:** ZH:Second part.\n\n"
+                );
+                for leaked in ["Unattributed", "speaker_0", "speaker_9", "part1-", "part2-"] {
+                    assert!(!dialogue.contains(leaked));
+                    assert!(!config.contains(leaked));
+                }
+                let parsed_cfg: toml::Table = toml::from_str(&config)?;
+                let voices: BTreeSet<&str> = (1..=3)
+                    .map(|i| {
+                        parsed_cfg["speakers"][format!("Voice{i}")]["voice"]
+                            .as_str()
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(voices.len(), 3);
+            }
+            AudioPlan::SingleVoice { .. } => panic!("expected multi-voice plan"),
+        }
         Ok(())
     }
 }
