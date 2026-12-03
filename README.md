@@ -4,7 +4,7 @@
 
 ## 项目架构与设计边界
 
-> 以下是项目的目标架构（[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）。当前版本已实现下载、转录、无说话人标注的规范渲染与发布（[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)）、不可变 ASR 指纹与派生段指纹分离（[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)）、原生章节对齐的紧凑段落（[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)）以及翻译与音频合成；以 Markdown 为阶段接口（[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）等后续调整尚待实现。下方使用说明描述当前版本的实际行为。
+> 以下为当前版本的架构与设计边界（[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）：下载、转录、无说话人标注的规范渲染与发布、不可变 ASR 指纹与派生段指纹分离、原生章节对齐的紧凑段落，以及以经过校验的 Markdown 作为翻译（`hymt`）与音频合成（`md2audio`）的阶段接口均已实现。下方使用说明描述当前版本的实际行为。
 
 pod2notion 是一个用 Rust 实现的、可断点续跑的媒体转录与转换工具。它遵循简单、可组合、可重放的设计原则，将专业任务委托给用户已经配置好的独立 CLI，不负责理解、评价或改写节目内容。
 
@@ -27,7 +27,7 @@ flowchart TD
 
 - **原始证据与文本接口分离**：保留不可变的 ASR JSON、词级时间戳及请求记录；原语言 Markdown 是供人和 Agent 阅读、发布及翻译的统一文本产物。Notion 发布同一逻辑文档，不单独改写内容。
 - **Markdown 优先**：hymt 以已保存且通过校验的原语言 Markdown 为输入，必要时只提取正文并按确定性规则分块，保留原文定位与完整性信息，生成完整的译文 Markdown。md2audio 以译文 Markdown 为基础，确定性地提取需朗读的文本，避免朗读时间戳、段号、来源元数据与非语音事件。翻译与朗读均不需要先发布到 Notion，也不应分别从 ASR 重建另一份独立正文。
-- **不推断说话人身份**：目标默认 Markdown 与 Notion 不标注说话人姓名、角色或匿名 ID；保留 ASR 原生 diarization 作为内部元数据，可用于段落边界和可选多音色朗读。不需要语义推断或姓名映射。
+- **不推断说话人身份**：默认 Markdown 与 Notion 不标注说话人姓名、角色或匿名 ID；保留 ASR 原生 diarization 作为内部元数据，可用于段落边界和可选多音色朗读。不需要语义推断或姓名映射。
 - **确定性与保真度**：保留全部转录正文、时间定位、段号覆盖和原生章节（若存在）。禁止自动纠错、摘要、润色、生成章节或其他语义加工；来源与派生版本应可验证，格式转换不能改变正文。
 - **成本与职责边界**：正常流程不调用通用文本 LLM，不引入 Agent 运行时或通用模型服务。翻译与 TTS 使用现有 hymt、md2audio 配置；本机调用 CLI 不等于其后端一定离线。外部 Agent 是产物的消费者，而不是生产流程的必需阶段。
 - **独立重放与缓存**：各阶段保存产物及必要的校验信息，后续阶段从已完成的上游产物恢复；改变导出格式或重新发布不得隐式触发收费 ASR。优先复用现有检查点机制，不引入新的工作流引擎、数据库或多余的中间格式。
@@ -106,16 +106,16 @@ pod2notion "$url" --translate zh --audio --random-reuse --no-notion -o ./output
 pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 ```
 
-`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。译文保存为 `ID.zh.md` 或 `ID.en.md`，采用无说话人定位头（`**S00001–S00005 [00:00:02.540]**`）标记每次说话的段号范围与原片时间。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
+`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。翻译阶段读取并校验已保存的规范原语言 Markdown（`rN/transcript.original.md`），仅把去转义后的正文段落送给 hymt（来源信息、`## Chapters`、时间戳、段号与结束标记均不参与翻译），输出经过校验的无说话人译文 Markdown（`Schema: translated-v1`，保存为 `rN/translations/<lang>/tN/transcript.md` 与 `ID.zh.md` / `ID.en.md`），保留与原文一致的定位头（`**HH:MM:SS | S00001–S00012**` / `**HH:MM:SS | S00001**`）、双指纹来源信息及文末 `END OF TRANSCRIPT` 校验行。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
 
-默认根据内部匿名 ASR 说话人 ID 为每位说话人分配一个独占音色，同一 ID 的所有发言和断点续跑都沿用这个音色，且说话人 ID 不会写入译文或朗读正文。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。原文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`）的纯事件轮次仍完整保留在译文 Markdown 中，但不会写入 TTS 对话稿，也不计入说话人音色名额。
+`--audio` 读取并校验已保存的译文 Markdown（`tN/transcript.md`），确定性地剥离来源信息、时间戳、段号与结束标记，并过滤原文或译文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`、`（掌声）`）的纯事件段落（这些段落仍完整保留在译文 Markdown 中，但不会被朗读，也不占用音色名额）。默认多音色模式通过当前版本经过指纹校验的内部匿名 `rN/segments.json` 按段号范围查找原生说话人 ID，为每位说话人分配一个独占音色；同一 ID 的所有发言和断点续跑都沿用这个音色，且说话人 ID 不会写入译文或朗读正文。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。
 
 说话人多于候选音色时，程序保存译文，在启动 md2audio 前报错退出。即使已有旧版共享音色的 MP3，也会先检查本次分配。可以重复传入 `--voice` 指定一组足够大的候选音色，或选用以下一种方式。
 
 | 参数 | 分配方式 |
 | --- | --- |
 | `--random-reuse` | 按顺序为前几位分配不同音色，音色用完后为每位新增说话人从候选中随机选一次。重跑同一节目可复现分配。 |
-| `--single-voice` | 全员使用目标语言的首选音色。加一个 `--voice` 可指定音色。 |
+| `--single-voice` | 全员使用目标语言的首选音色（或一个 `--voice`），直接以纯朗读文本 `speech.md` 调用 `md2audio synth --no-strip --voice`，无需说话人映射，也不读取 `segments.json`。 |
 
 例如，让整期节目都用台湾音色朗读。
 
@@ -123,7 +123,7 @@ pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 pod2notion "$url" --translate zh --audio --single-voice --voice zh-TW-HsiaoChenNeural --no-notion
 ```
 
-译文按 ASR 版本、目标语言及原文分块保存。每块覆盖同一说话人的至多 12 个相邻字幕段。首次运行时逐块落盘，失败后原样重跑即可接续。已完成的 MP3 与译文及音色映射绑定；导出文件被删除或换了输出目录，也能从缓存恢复。翻译模式下 `--stdout` 输出译文 Markdown；`--format srt|vtt` 仍可额外导出原片字幕。
+译文按 ASR 版本、目标语言及规范原语言 Markdown 的分段保存。首次写入翻译版本目录时会在 `source.json` 记录 `asr_fingerprint` 与 `segments_fingerprint`（不匹配时拒绝静默复用），每段译文以规范化正文哈希作为检查点文件名逐段落盘，失败后原样重跑即可接续。已完成的 MP3 与规范化朗读文本及音色设置绑定；仅修改标题或排版格式而不改变规范化正文与音色设置时，重跑或重放均会复用既有 hymt 与 md2audio 缓存，不触发额外翻译、合成或收费 ASR；导出文件被删除或换了输出目录，也能离线从缓存恢复。翻译模式下 `--stdout` 输出译文 Markdown；`--format srt|vtt` 仍可额外导出原片字幕。
 
 | 想重做的部分 | 参数 |
 | --- | --- |

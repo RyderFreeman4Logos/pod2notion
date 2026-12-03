@@ -684,5 +684,281 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("## Chapters", md_without)
         self.assertEqual(self.count_asr(), 1)
 
+    def test_markdown_stage_contract_translation_and_tts_boundaries(self):
+        (self.root / "markdown-contract").touch()
+        for tool in ["hymt", "md2audio"]:
+            (self.bin / tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+
+        def calls(tool):
+            return [row for row in map(json.loads, (self.root / "calls").read_text().splitlines()) if row[0] == tool]
+
+        def hymt_inputs():
+            p = self.root / "hymt-inputs"
+            return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+        # 1. Translate from validated canonical compact-v2 Markdown (no Notion required).
+        zh_path = Path(self.call(URL, "--translate", "zh", "--no-notion").stdout.strip())
+        self.assertEqual(self.count_asr(), 1)
+        ep = self.episode
+        canonical_md = (ep / "r1/transcript.original.md").read_text()
+        self.assertIn("Schema: compact-v2", canonical_md)
+        self.assertIn("## Chapters", canonical_md)
+        self.assertIn("**00:00:00 | S00001–S00015**", canonical_md)
+        self.assertIn("**00:00:32 | S00016**", canonical_md)
+        self.assertIn("**00:00:41 | S00017**", canonical_md)
+        self.assertIn("**00:00:46 | S00018**", canonical_md)
+
+        # 2. hymt received the exact 4 canonical paragraph bodies (not legacy 12-segment chunks),
+        #    preserving quotations, negations, special chars, and audio-event brackets without
+        #    Markdown escapes, and NEVER receiving headers, timestamps, IDs, chapters, or tail.
+        inputs = hymt_inputs()
+        expected_p1 = " ".join(f"Seg{i + 1}." for i in range(15))
+        self.assertEqual(
+            inputs,
+            [
+                expected_p1,
+                "[indistinct background chatter]",
+                '[laughing] "Don\'t" *never* skip `raw` <1>.',
+                "Second speaker reply.",
+            ],
+        )
+        for chunk in inputs:
+            for forbidden in [
+                "Source:", "Episode:", "ASR fingerprint:", "Segments fingerprint:",
+                "Schema:", "Chapters", "Chapter Alpha", "Chapter Beta", "Full transcript",
+                "END OF TRANSCRIPT", "00:00:", "S00001", "speaker_0", r"\[", r"\*",
+            ]:
+                self.assertNotIn(forbidden, chunk)
+
+        # 3. Translated Markdown preserves speaker-free ranges, provenance, and END OF TRANSCRIPT.
+        t1_md_path = ep / "r1/translations/zh/t1/transcript.md"
+        t1_md = t1_md_path.read_text()
+        self.assertEqual(t1_md, (self.root / zh_path).read_text())
+        for marker in [
+            "Language: zh",
+            "Translator: hymt",
+            "Schema: translated-v1",
+            "Segments: 18 (S00001–S00018)",
+            "**00:00:00 | S00001–S00015**",
+            "**00:00:32 | S00016**",
+            "**00:00:41 | S00017**",
+            "**00:00:46 | S00018**",
+            "END OF TRANSCRIPT | Episode:",
+            "| Language: zh | Schema: translated-v1 | Segments: 18 (S00001–S00018) | ASR fingerprint: blake3:",
+        ]:
+            self.assertIn(marker, t1_md)
+        for forbidden in ["## Chapters", "Chapter Alpha", "speaker_0", "speaker_1", "speaker_2", "Unattributed"]:
+            self.assertNotIn(forbidden, t1_md)
+
+        source_json = json.loads((ep / "r1/translations/zh/t1/source.json").read_text())
+        self.assertIn(f"ASR fingerprint: {source_json['asr_fingerprint']}", t1_md)
+        self.assertIn(f"Segments fingerprint: {source_json['segments_fingerprint']}", t1_md)
+
+        # 4. --single-voice succeeds even with r1/segments.json deleted before synthesis,
+        #    invoking md2audio synth --no-strip --voice <VOICE> with pure speech-only speech.md.
+        segs_path = ep / "r1/segments.json"
+        segs_path.unlink()
+        self.assertFalse(segs_path.exists())
+        single_mp3 = self.root / self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+        ).stdout.strip()
+        self.assertEqual(single_mp3.read_bytes(), b"fake mp3")
+        self.assertFalse(segs_path.exists(), "--single-voice must neither read nor recreate segments.json")
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 4)
+        single_call = calls("md2audio")[-1]
+        self.assertEqual(single_call[:5], ["md2audio", "synth", "--no-strip", "--voice", "zh-TW-HsiaoChenNeural"])
+        self.assertNotIn("--multi-speaker", single_call)
+        self.assertNotIn("--speaker-config", single_call)
+        self.assertEqual(Path(single_call[-1]).name, "speech.md")
+        speech_text = Path(single_call[-1]).read_text()
+        self.assertEqual(
+            speech_text,
+            f"zh {expected_p1}\n\n"
+            'zh [laughing] "Don\'t" *never* skip `raw` <1>.\n\n'
+            "zh Second speaker reply.\n\n",
+        )
+        for forbidden in [
+            "**Voice", "Source:", "Episode:", "00:00:", "S00001", "END OF TRANSCRIPT",
+            "indistinct background chatter", "Chapter Alpha", "speaker_0",
+        ]:
+            self.assertNotIn(forbidden, speech_text)
+
+        # 5. Multi-voice requires verified r1/segments.json; fails cleanly while deleted, then
+        #    succeeds after offline render with 2 anonymous voices (pure event speaker_2 excluded).
+        missing_sidecar = self.call(
+            URL, "--translate", "zh", "--audio",
+            "--voice", "zh-CN-YunyangNeural", "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+            success=False,
+        )
+        self.assertIn("segments.json", missing_sidecar.stderr)
+        self.assertEqual(len(calls("md2audio")), 1)
+
+        saved_path = self.env["PATH"]
+        self.env["PATH"] = ""
+        self.call("render", ep.name, "-o", "rebuild")
+        self.env["PATH"] = saved_path
+        self.assertTrue(segs_path.exists())
+
+        self.call(
+            URL, "--translate", "zh", "--audio",
+            "--voice", "zh-CN-YunyangNeural", "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+        )
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 4)
+        self.assertEqual(len(calls("md2audio")), 2)
+        multi_call = calls("md2audio")[-1]
+        self.assertIn("--multi-speaker", multi_call)
+        self.assertIn("--speaker-config", multi_call)
+        dialogue_text = Path(multi_call[-1]).read_text()
+        self.assertEqual(
+            dialogue_text,
+            f"**Voice1:** zh {expected_p1}\n\n"
+            '**Voice1:** zh [laughing] "Don\'t" *never* skip `raw` <1>.\n\n'
+            "**Voice2:** zh Second speaker reply.\n\n",
+        )
+        voices_toml = Path(multi_call[multi_call.index("--speaker-config") + 1]).read_text()
+        self.assertNotIn("Voice3", voices_toml)
+        for leaked in ["speaker_0", "speaker_1", "speaker_2", "Unattributed"]:
+            self.assertNotIn(leaked, dialogue_text)
+            self.assertNotIn(leaked, voices_toml)
+
+        # 6. Editing t1/transcript.md directly drives TTS (proving no hidden parallel source),
+        #    while corrupting t1/transcript.md fails closed with 0 extra md2audio calls.
+        edited_t1 = t1_md.replace("zh Second speaker reply.", "zh Edited translated reply.")
+        t1_md_path.write_text(edited_t1)
+        self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+        )
+        self.assertEqual(len(calls("hymt")), 4)
+        self.assertEqual(len(calls("md2audio")), 3)
+        self.assertIn("zh Edited translated reply.", Path(calls("md2audio")[-1][-1]).read_text())
+
+        t1_md_path.write_text(
+            edited_t1.replace("**00:00:46 | S00018**", "**00:00:46 | speaker_1 | S00018**")
+        )
+        bad_tr = self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+            success=False,
+        )
+        self.assertIn("speaker label", bad_tr.stderr)
+        self.assertEqual(len(calls("md2audio")), 3)
+        self.assertEqual(self.count_asr(), 1)
+
+    def test_markdown_formatting_cache_reuse_replay_and_fail_closed_guards(self):
+        (self.root / "short").touch()
+        for tool in ["hymt", "md2audio"]:
+            (self.bin / tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+
+        def calls(tool):
+            return [row for row in map(json.loads, (self.root / "calls").read_text().splitlines()) if row[0] == tool]
+
+        # 1. Baseline ingest + translate + multi-voice + single-voice.
+        self.call(URL, "--translate", "zh", "--audio", "--no-notion")
+        self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+        )
+        ep = self.episode
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 3)
+        self.assertEqual(len(calls("md2audio")), 2)
+
+        # 2. Formatting-only layout changes to r1/transcript.original.md reuse 100% of caches.
+        canonical_path = ep / "r1/transcript.original.md"
+        reformatted = (
+            canonical_path.read_text()
+            .replace("  \n", "\n")
+            .replace("## Full transcript\n\n", "\n## Full transcript\n\n\n")
+        )
+        canonical_path.write_text(reformatted)
+        self.call(URL, "--translate", "zh", "--audio", "--no-notion")
+        self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+        )
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 3)
+        self.assertEqual(len(calls("md2audio")), 2)
+
+        # 3. Title-only metadata change + offline render updates headers in canonical & translated
+        #    Markdown while reusing 100% of hymt chunks and md2audio caches (0 extra calls!).
+        meta_path = ep / "metadata.json"
+        meta = json.loads(meta_path.read_text())
+        meta["title"] = "Renamed Title <v2>"
+        meta_path.write_text(json.dumps(meta))
+        saved_path = self.env["PATH"]
+        self.env["PATH"] = ""
+        self.call("render", ep.name, "-o", "rerendered")
+        self.env["PATH"] = saved_path
+        self.assertTrue(canonical_path.read_text().startswith(r"# Renamed Title \<v2\>"))
+
+        self.call(URL, "--translate", "zh", "--audio", "--no-notion")
+        self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
+        )
+        self.assertTrue((ep / "r1/translations/zh/t1/transcript.md").read_text().startswith(r"# Renamed Title \<v2\>"))
+        self.assertTrue((self.root / f"{ep.name}.zh.md").read_text().startswith(r"# Renamed Title \<v2\>"))
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 3)
+        self.assertEqual(len(calls("md2audio")), 2)
+
+        # 4. Independent offline stage replay works with PATH="".
+        self.env["PATH"] = ""
+        (self.root / f"{ep.name}.zh.md").unlink()
+        (self.root / f"{ep.name}.zh.mp3").unlink()
+        multi_out = self.root / self.call(
+            URL, "--translate", "zh", "--audio", "--no-notion", "-o", "replay-multi"
+        ).stdout.strip()
+        single_out = self.root / self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion", "-o", "replay-single"
+        ).stdout.strip()
+        self.assertEqual(multi_out.read_bytes(), b"fake mp3")
+        self.assertEqual(single_out.read_bytes(), b"fake mp3")
+        self.assertTrue((self.root / "replay-multi" / f"{ep.name}.zh.md").is_file())
+        self.assertTrue((self.root / "replay-single" / f"{ep.name}.zh.md").is_file())
+
+        # 5. Fail-closed guards: corrupt canonical Markdown, tampered segments.json, mismatched source.json.
+        valid_canonical = canonical_path.read_text()
+        canonical_path.write_text(valid_canonical.replace("**00:00:08 | S00003**\n\nthird line\n\n", ""))
+        self.assertIn(
+            "incomplete transcript",
+            self.call(URL, "--translate", "zh", "--no-notion", success=False).stderr,
+        )
+        canonical_path.write_text(valid_canonical)
+
+        segs_path = ep / "r1/segments.json"
+        valid_segs = segs_path.read_bytes()
+        tampered_segs = json.loads(valid_segs)
+        tampered_segs[0]["text"] = "tampered"
+        segs_path.write_text(json.dumps(tampered_segs))
+        self.assertIn(
+            "fingerprint mismatch",
+            self.call(URL, "--translate", "zh", "--audio", "--no-notion", success=False).stderr,
+        )
+        # Single-voice ignores tampered segments.json because it has zero sidecar dependency.
+        self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion", "-o", "replay-single-2",
+        )
+        segs_path.write_bytes(valid_segs)
+
+        source_path = ep / "r1/translations/zh/t1/source.json"
+        bad_source = json.loads(source_path.read_text())
+        bad_source["asr_fingerprint"] = "blake3:" + "f" * 64
+        source_path.write_text(json.dumps(bad_source))
+        self.assertIn(
+            "source fingerprint mismatch",
+            self.call(URL, "--translate", "zh", "--no-notion", success=False).stderr,
+        )
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(calls("hymt")), 3)
+        self.assertEqual(len(calls("md2audio")), 2)
+
 if __name__ == "__main__":
     unittest.main()
