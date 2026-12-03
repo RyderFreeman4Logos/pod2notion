@@ -63,7 +63,7 @@ struct Word {
     end: Option<f64>,
     speaker_id: Option<String>,
 }
-#[derive(Clone, Serialize, Debug)]
+#[derive(Clone, Deserialize, Serialize, Debug)]
 pub struct Segment {
     pub id: usize,
     pub start: f64,
@@ -92,6 +92,28 @@ pub struct Document {
     pub segments_fingerprint: String,
     pub markdown: String,
     pub blocks: Vec<(&'static str, String)>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedEntry {
+    pub start: String,
+    pub first_id: usize,
+    pub last_id: usize,
+    pub text: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedDocument {
+    pub title: String,
+    pub source: String,
+    pub episode: String,
+    pub publisher: String,
+    pub published: String,
+    pub duration: String,
+    pub asr: String,
+    pub revision: String,
+    pub asr_fingerprint: String,
+    pub segments_fingerprint: String,
+    pub segment_count: usize,
+    pub entries: Vec<ParsedEntry>,
 }
 
 pub fn segments(parts: Vec<(Response, crate::media::Part)>) -> Result<Vec<Segment>> {
@@ -297,13 +319,31 @@ pub(crate) fn public_source(m: &Metadata) -> String {
     }
     base.to_owned()
 }
+const ESCAPED_CHARS: &str = "\\`*_{}[]<>#!|~";
+
 pub(crate) fn escape(s: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if "\\`*_{}[]<>#!|~".contains(c) {
+        if ESCAPED_CHARS.contains(c) {
             out.push('\\');
         }
         out.push(c);
+    }
+    out
+}
+pub(crate) fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(&next) = chars.peek()
+            && ESCAPED_CHARS.contains(next)
+        {
+            out.push(next);
+            chars.next();
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -420,13 +460,14 @@ pub fn document(
     let episode = single_line(info.episode);
     let revision = single_line(info.revision);
     let summary = segments_summary(segs.len());
+    let expected_title = single_line(&meta.title);
+    let expected_source = single_line(&public_source(meta));
+    let expected_publisher = single_line(meta.uploader.as_deref().unwrap_or("unknown"));
+    let expected_published = single_line(meta.upload_date.as_deref().unwrap_or("unknown"));
+    let expected_duration = time(info.duration, '.');
+    let expected_asr = format!("ElevenLabs / {}", single_line(info.model));
     let header = format!(
-        "Source: {}\nEpisode: {episode}\nPublisher: {}\nPublished: {}\nDuration: {}\nASR: ElevenLabs / {}\nASR revision: {revision}\nASR fingerprint: {asr_fp}\nSchema: {}\nSegments: {summary}\nSegments fingerprint: {seg_fp}",
-        single_line(&public_source(meta)),
-        single_line(meta.uploader.as_deref().unwrap_or("unknown")),
-        single_line(meta.upload_date.as_deref().unwrap_or("unknown")),
-        time(info.duration, '.'),
-        single_line(info.model),
+        "Source: {expected_source}\nEpisode: {episode}\nPublisher: {expected_publisher}\nPublished: {expected_published}\nDuration: {expected_duration}\nASR: {expected_asr}\nASR revision: {revision}\nASR fingerprint: {asr_fp}\nSchema: {}\nSegments: {summary}\nSegments fingerprint: {seg_fp}",
         view.schema(),
     );
     let footer = format!(
@@ -438,7 +479,7 @@ pub fn document(
     let mut blocks = vec![("paragraph", header.clone())];
     let mut markdown = format!(
         "# {}\n\n{}\n\n",
-        escape(&single_line(&meta.title)),
+        escape(&expected_title),
         header.lines().map(escape).collect::<Vec<_>>().join("  \n")
     );
     if !chapters.is_empty() {
@@ -482,6 +523,7 @@ pub fn document(
     }
     blocks.push(("heading_2", "Full transcript".into()));
     markdown.push_str("## Full transcript\n\n");
+    let mut compact_entries = Vec::new();
     match view {
         View::Compact => {
             for p in paragraphs(segs, &chapter_breaks) {
@@ -489,6 +531,12 @@ pub fn document(
                 let range = id_range(p.first_id, p.last_id);
                 blocks.push(("paragraph", format!("{ts} | {range}\n{}", p.text)));
                 markdown.push_str(&format!("**{ts} | {range}**\n\n{}\n\n", escape(&p.text)));
+                compact_entries.push(ParsedEntry {
+                    start: ts,
+                    first_id: p.first_id,
+                    last_id: p.last_id,
+                    text: p.text,
+                });
             }
         }
         View::Granular => {
@@ -509,6 +557,24 @@ pub fn document(
     ));
     let refs: Vec<(&str, &str)> = blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
     verify_blocks(&refs, &episode, &revision, asr_fp, &seg_fp)?;
+    if view == View::Compact {
+        let parsed = parse_canonical_markdown(&markdown, &episode, &revision, asr_fp, &seg_fp)?;
+        ensure!(
+            parsed.title == expected_title
+                && parsed.source == expected_source
+                && parsed.episode == episode
+                && parsed.publisher == expected_publisher
+                && parsed.published == expected_published
+                && parsed.duration == expected_duration
+                && parsed.asr == expected_asr
+                && parsed.revision == revision
+                && parsed.asr_fingerprint == asr_fp
+                && parsed.segments_fingerprint == seg_fp
+                && parsed.segment_count == segs.len()
+                && parsed.entries == compact_entries,
+            "canonical Markdown round-trip verification failed"
+        );
+    }
     Ok(Document {
         view,
         asr_fingerprint: asr_fp.to_owned(),
@@ -1036,6 +1102,214 @@ fn verify_blocks_inner(
         "incomplete transcript: covered {covered} of {expected_count} segments"
     );
     Ok(covered)
+}
+fn split_markdown_blocks(md: &str) -> Result<Vec<String>> {
+    ensure!(
+        !md.contains('\r'),
+        "carriage return not allowed in Markdown"
+    );
+    let mut blocks = Vec::new();
+    let mut current = Vec::new();
+    for line in md.split('\n') {
+        if line.is_empty() {
+            if !current.is_empty() {
+                blocks.push(current.join("\n"));
+                current.clear();
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current.join("\n"));
+    }
+    Ok(blocks)
+}
+fn parse_markdown_title(block: &str) -> Result<String> {
+    ensure!(
+        !block.contains('\n'),
+        "Markdown title must be a single line"
+    );
+    let raw = block
+        .strip_prefix("# ")
+        .context("Markdown document missing '# ' title")?;
+    Ok(unescape(raw))
+}
+fn unescape_header_block(block: &str) -> String {
+    block
+        .split('\n')
+        .map(|line| unescape(line.strip_suffix("  ").unwrap_or(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn parse_header_fields(plain_header: &str) -> Result<BTreeMap<&str, &str>> {
+    let mut fields = BTreeMap::new();
+    for line in plain_header.lines() {
+        let (k, v) = line
+            .split_once(": ")
+            .with_context(|| format!("malformed provenance header line: {line}"))?;
+        ensure!(
+            fields.insert(k, v).is_none(),
+            "duplicate provenance header field {k}"
+        );
+    }
+    Ok(fields)
+}
+fn unescape_pipe_record(raw: &str) -> Result<String> {
+    ensure!(!raw.contains('\n'), "terminal marker must be a single line");
+    let mut out = Vec::new();
+    for (idx, part) in raw.split(" | ").enumerate() {
+        if idx == 0 {
+            out.push(part.to_owned());
+        } else {
+            let (k, v) = part
+                .split_once(": ")
+                .with_context(|| format!("malformed terminal marker field: {part}"))?;
+            out.push(format!("{k}: {}", unescape(v)));
+        }
+    }
+    Ok(out.join(" | "))
+}
+fn parse_bold_compact_locator(raw: &str) -> Result<(&str, usize, usize)> {
+    ensure!(!raw.contains('\n'), "compact locator must be a single line");
+    let inner = raw
+        .strip_prefix("**")
+        .and_then(|s| s.strip_suffix("**"))
+        .with_context(|| format!("expected bold compact locator, got: {raw}"))?;
+    let (ts, range_str) = inner
+        .split_once(" | ")
+        .with_context(|| format!("invalid compact locator: {inner}"))?;
+    ensure!(
+        !range_str.contains(" | "),
+        "speaker label not allowed in compact locator: {inner}"
+    );
+    ensure!(
+        is_valid_short_time(ts),
+        "invalid timestamp in compact locator: {inner}"
+    );
+    let (first_id, last_id) = parse_id_range(range_str)?;
+    Ok((ts, first_id, last_id))
+}
+pub fn parse_canonical_markdown(
+    md: &str,
+    expected_episode: &str,
+    expected_revision: &str,
+    expected_asr_fp: &str,
+    expected_segments_fp: &str,
+) -> Result<ParsedDocument> {
+    let chunks = split_markdown_blocks(md)?;
+    ensure!(
+        chunks.len() >= 4,
+        "incomplete canonical Markdown: expected title, header, heading, and terminal marker"
+    );
+    let title = parse_markdown_title(&chunks[0])?;
+    let header_plain = unescape_header_block(&chunks[1]);
+    if let Some(schema_line) = header_plain
+        .lines()
+        .find_map(|l| l.strip_prefix("Schema: "))
+    {
+        match parse_schema(schema_line) {
+            Some((View::Compact, SchemaVersion::V2)) => {}
+            Some((view, SchemaVersion::V1)) => bail!(
+                "legacy schema {schema_line} contains speaker labels; re-render as {}",
+                view.schema()
+            ),
+            Some((View::Granular, SchemaVersion::V2)) => {
+                bail!("expected canonical compact-v2 Markdown, found {schema_line}");
+            }
+            None => bail!("unknown Schema {schema_line} in canonical Markdown provenance header"),
+        }
+    }
+    let mut blocks: Vec<(&'static str, String)> = vec![("paragraph", header_plain.clone())];
+    let mut pos = 2usize;
+    let last_idx = chunks.len() - 1;
+    if chunks.get(pos).map(String::as_str) == Some("## Chapters") {
+        blocks.push(("heading_2", "Chapters".into()));
+        pos += 1;
+        while pos < last_idx && chunks[pos] != "## Full transcript" {
+            let plain_chapters = chunks[pos]
+                .split('\n')
+                .map(unescape)
+                .collect::<Vec<_>>()
+                .join("\n");
+            blocks.push(("paragraph", plain_chapters));
+            pos += 1;
+        }
+    }
+    ensure!(
+        chunks.get(pos).map(String::as_str) == Some("## Full transcript"),
+        "missing '## Full transcript' heading in canonical Markdown"
+    );
+    blocks.push(("heading_2", "Full transcript".into()));
+    pos += 1;
+
+    let (entry_pairs, remainder) = chunks[pos..last_idx].as_chunks::<2>();
+    ensure!(
+        remainder.is_empty(),
+        "unpaired locator/body entries in canonical Markdown"
+    );
+    let mut entries = Vec::with_capacity(entry_pairs.len());
+    for (idx, [raw_loc, raw_body]) in entry_pairs.iter().enumerate() {
+        let (ts, first_id, last_id) = parse_bold_compact_locator(raw_loc)
+            .with_context(|| format!("invalid locator in canonical Markdown entry {}", idx + 1))?;
+        ensure!(
+            parse_bold_compact_locator(raw_body).is_err(),
+            "missing body text before next locator in canonical Markdown entry {}",
+            idx + 1
+        );
+        let text = unescape(raw_body);
+        ensure!(
+            !text.trim().is_empty(),
+            "empty body text in canonical Markdown entry {}",
+            idx + 1
+        );
+        let locator = format!("{ts} | {}", id_range(first_id, last_id));
+        blocks.push(("paragraph", format!("{locator}\n{text}")));
+        entries.push(ParsedEntry {
+            start: ts.to_owned(),
+            first_id,
+            last_id,
+            text,
+        });
+    }
+    let tail_plain = unescape_pipe_record(&chunks[last_idx])?;
+    blocks.push(("paragraph", tail_plain));
+
+    let refs: Vec<(&str, &str)> = blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let segment_count = verify_blocks(
+        &refs,
+        expected_episode,
+        expected_revision,
+        expected_asr_fp,
+        expected_segments_fp,
+    )?;
+
+    let fields = parse_header_fields(&header_plain)?;
+    let field = |name: &str| -> Result<String> {
+        fields
+            .get(name)
+            .copied()
+            .map(str::to_owned)
+            .with_context(|| format!("missing provenance header field {name}"))
+    };
+    ensure!(
+        field("Schema")? == "compact-v2",
+        "expected canonical compact-v2 Markdown"
+    );
+    Ok(ParsedDocument {
+        title,
+        source: field("Source")?,
+        episode: field("Episode")?,
+        publisher: field("Publisher")?,
+        published: field("Published")?,
+        duration: field("Duration")?,
+        asr: field("ASR")?,
+        revision: field("ASR revision")?,
+        asr_fingerprint: field("ASR fingerprint")?,
+        segments_fingerprint: field("Segments fingerprint")?,
+        segment_count,
+        entries,
+    })
 }
 pub fn export_format(fmt: Format, doc: &Document, segs: &[Segment]) -> String {
     if fmt == Format::Md {
@@ -2294,6 +2568,249 @@ mod tests {
                 &ov_doc.segments_fingerprint,
             )?,
             5
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn escape_unescape_exact_inverse_on_specials_quotes_negations_cjk_and_events() {
+        let cases = [
+            "",
+            "plain text",
+            ESCAPED_CHARS,
+            r"\ ` * _ { } [ ] < > # ! | ~",
+            r"\\ \* \_ \\* \\a trailing\",
+            r#""Don't do it!" she said — it's *not* _never_ `code` {a|b} <1> #2 ~3."#,
+            "[laughing] [indistinct background chatter] (applause)",
+            "你好，世界！“不要忽略否定词”——[笑声] `Rust_CLI` <v2> #14 | 100%~",
+        ];
+        for sample in cases {
+            let escaped = escape(sample);
+            assert_eq!(
+                unescape(&escaped),
+                sample,
+                "round-trip failed for {sample:?} (escaped={escaped:?})"
+            );
+        }
+        // Unescaped stray backslash before non-special char or EOF is preserved safely.
+        assert_eq!(unescape(r"a\zb"), r"a\zb");
+        assert_eq!(unescape(r"tail\"), r"tail\");
+    }
+
+    #[test]
+    fn parse_canonical_markdown_roundtrip_and_corruption_rejections() -> Result<()> {
+        let ep = "Example-ep_1-1234567890ab";
+        let mut m = meta();
+        m.title = r#"<Talk> *Special* _Title_ [1] `Code` \ ~ | #!"#.into();
+        m.uploader = Some(r"Host_Name <Team>".into());
+        m.webpage_url = "https://example.org/ep_1".into();
+        m.chapters = Some(vec![
+            Chapter {
+                start_time: 0.0,
+                end_time: Some(3.0),
+                title: Some("Intro <1> [A]".into()),
+            },
+            Chapter {
+                start_time: 3.0,
+                end_time: None,
+                title: Some("Main *Part*".into()),
+            },
+        ]);
+        let segs = vec![
+            seg(1, 0.0, 1.0, Some("speaker_0"), r#""Don't" *stop* _now_."#),
+            seg(2, 1.2, 2.0, Some("speaker_0"), "[laughing] `ok` <1> | ~ \\"),
+            seg(3, 3.2, 4.0, Some("speaker_1"), "你好，世界！"),
+            seg(4, 4.2, 5.0, Some("speaker_1"), "[applause]"),
+        ];
+        let mut p = prov();
+        p.episode = ep;
+        let doc = document(&m, &p, View::Compact, &segs)?;
+        let parsed = parse_canonical_markdown(
+            &doc.markdown,
+            ep,
+            "r1",
+            &doc.asr_fingerprint,
+            &doc.segments_fingerprint,
+        )?;
+        assert_eq!(parsed.title, m.title);
+        assert_eq!(parsed.source, "https://example.org/ep_1");
+        assert_eq!(parsed.episode, ep);
+        assert_eq!(parsed.publisher, "Host_Name <Team>");
+        assert_eq!(parsed.published, "20261201");
+        assert_eq!(parsed.duration, "00:01:00.500");
+        assert_eq!(parsed.asr, "ElevenLabs / scribe_v3");
+        assert_eq!(parsed.revision, "r1");
+        assert_eq!(parsed.asr_fingerprint, doc.asr_fingerprint);
+        assert_eq!(parsed.segments_fingerprint, doc.segments_fingerprint);
+        assert_eq!(parsed.segment_count, 4);
+        // Chapters stay outside entries; entries have exact unescaped bodies.
+        assert_eq!(
+            parsed.entries,
+            vec![
+                ParsedEntry {
+                    start: "00:00:00".into(),
+                    first_id: 1,
+                    last_id: 2,
+                    text: r#""Don't" *stop* _now_. [laughing] `ok` <1> | ~ \"#.into(),
+                },
+                ParsedEntry {
+                    start: "00:00:03".into(),
+                    first_id: 3,
+                    last_id: 4,
+                    text: "你好，世界！ [applause]".into(),
+                },
+            ]
+        );
+
+        // Formatting-only header line breaks and extra blank lines parse identically.
+        let reformatted = doc
+            .markdown
+            .replace("  \n", "\n")
+            .replace("## Full transcript\n\n", "\n## Full transcript\n\n\n");
+        let reparsed = parse_canonical_markdown(
+            &reformatted,
+            ep,
+            "r1",
+            &doc.asr_fingerprint,
+            &doc.segments_fingerprint,
+        )?;
+        assert_eq!(reparsed, parsed);
+
+        // Empty and single-segment canonical Markdown round-trip cleanly.
+        let empty = document(&meta(), &p, View::Compact, &[])?;
+        let empty_parsed = parse_canonical_markdown(
+            &empty.markdown,
+            ep,
+            "r1",
+            &empty.asr_fingerprint,
+            &empty.segments_fingerprint,
+        )?;
+        assert_eq!(empty_parsed.segment_count, 0);
+        assert!(empty_parsed.entries.is_empty());
+
+        let single = document(
+            &meta(),
+            &p,
+            View::Compact,
+            &[seg(1, 0.0, 1.0, None, "Only line.")],
+        )?;
+        let single_parsed = parse_canonical_markdown(
+            &single.markdown,
+            ep,
+            "r1",
+            &single.asr_fingerprint,
+            &single.segments_fingerprint,
+        )?;
+        assert_eq!(single_parsed.segment_count, 1);
+        assert_eq!(single_parsed.entries.len(), 1);
+        assert_eq!(single_parsed.entries[0].text, "Only line.");
+
+        // Reject granular-v2 Markdown.
+        let granular = document(&m, &p, View::Granular, &segs)?;
+        assert!(
+            parse_canonical_markdown(
+                &granular.markdown,
+                ep,
+                "r1",
+                &granular.asr_fingerprint,
+                &granular.segments_fingerprint,
+            )
+            .is_err()
+        );
+
+        let check = |md: &str| {
+            parse_canonical_markdown(
+                md,
+                ep,
+                "r1",
+                &doc.asr_fingerprint,
+                &doc.segments_fingerprint,
+            )
+        };
+
+        // Missing title / wrong heading / missing terminal / stray trailer / CR.
+        assert!(check(doc.markdown.strip_prefix("# ").unwrap()).is_err());
+        assert!(check(&doc.markdown.replace("## Full transcript\n\n", "")).is_err());
+        assert!(check(doc.markdown.split("\nEND OF TRANSCRIPT").next().unwrap()).is_err());
+        assert!(check(&format!("{}\nstray trailer\n", doc.markdown)).is_err());
+        assert!(check(&doc.markdown.replace('\n', "\r\n")).is_err());
+
+        // Speaker label leaked in locator.
+        assert!(
+            check(&doc.markdown.replace(
+                "**00:00:00 | S00001–S00002**",
+                "**00:00:00 | speaker_0 | S00001–S00002**"
+            ))
+            .is_err()
+        );
+
+        // Missing middle/last entry (truncated) and overlapping/out-of-order range.
+        assert!(
+            check(&doc.markdown.replace(
+                "**00:00:03 | S00003–S00004**\n\n你好，世界！ \\[applause\\]\n\n",
+                ""
+            ))
+            .is_err()
+        );
+        assert!(
+            check(&doc.markdown.replace(
+                "**00:00:03 | S00003–S00004**",
+                "**00:00:03 | S00002–S00004**"
+            ))
+            .is_err()
+        );
+
+        // Missing body or whitespace-only body.
+        assert!(check(&doc.markdown.replace("你好，世界！ \\[applause\\]", "   ")).is_err());
+        assert!(check(&doc.markdown.replace("\n\n你好，世界！ \\[applause\\]", "")).is_err());
+
+        // Corrupted chapter line (out-of-range segment ID).
+        assert!(check(&doc.markdown.replace("(S00003–S00004)", "(S00003–S00009)")).is_err());
+
+        // Mismatched expected identity / fingerprints.
+        let other_fp = format!("blake3:{}", "0".repeat(64));
+        assert!(
+            parse_canonical_markdown(
+                &doc.markdown,
+                "Wrong-ep-000000000000",
+                "r1",
+                &doc.asr_fingerprint,
+                &doc.segments_fingerprint,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_canonical_markdown(
+                &doc.markdown,
+                ep,
+                "r2",
+                &doc.asr_fingerprint,
+                &doc.segments_fingerprint,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_canonical_markdown(
+                &doc.markdown,
+                ep,
+                "r1",
+                &other_fp,
+                &doc.segments_fingerprint,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_canonical_markdown(&doc.markdown, ep, "r1", &doc.asr_fingerprint, &other_fp,)
+                .is_err()
+        );
+
+        // Escaped pipe separator spoofing in terminal marker is rejected.
+        assert!(
+            check(&doc.markdown.replace(
+                "END OF TRANSCRIPT | Episode:",
+                r"END OF TRANSCRIPT \| Episode:"
+            ))
+            .is_err()
         );
         Ok(())
     }
