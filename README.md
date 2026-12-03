@@ -4,7 +4,7 @@
 
 ## 项目架构与设计边界
 
-> 以下为当前版本的架构与设计边界（[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）：下载、转录、无说话人标注的规范渲染与发布、不可变 ASR 指纹与派生段指纹分离、原生章节对齐的紧凑段落，以及以经过校验的 Markdown 作为翻译（`hymt`）与音频合成（`md2audio`）的阶段接口均已实现。下方使用说明描述当前版本的实际行为。
+> 以下为当前版本的架构与设计边界（[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）：下载、转录、无说话人标注的规范渲染与发布、不可变 ASR 指纹与派生段指纹分离、原生章节对齐的紧凑段落、以经过校验的 Markdown 作为翻译（`hymt`）与音频合成（`md2audio`）的阶段接口，以及仅按模式启动受控外部 CLI（不内置通用文本 LLM 编排）的职责边界均已实现。下方使用说明描述当前版本的实际行为。
 
 pod2notion 是一个用 Rust 实现的、可断点续跑的媒体转录与转换工具。它遵循简单、可组合、可重放的设计原则，将专业任务委托给用户已经配置好的独立 CLI，不负责理解、评价或改写节目内容。
 
@@ -29,7 +29,7 @@ flowchart TD
 - **Markdown 优先**：hymt 以已保存且通过校验的原语言 Markdown 为输入，必要时只提取正文并按确定性规则分块，保留原文定位与完整性信息，生成完整的译文 Markdown。md2audio 以译文 Markdown 为基础，确定性地提取需朗读的文本，避免朗读时间戳、段号、来源元数据与非语音事件。翻译与朗读均不需要先发布到 Notion，也不应分别从 ASR 重建另一份独立正文。
 - **不推断说话人身份**：默认 Markdown 与 Notion 不标注说话人姓名、角色或匿名 ID；保留 ASR 原生 diarization 作为内部元数据，可用于段落边界和可选多音色朗读。不需要语义推断或姓名映射。
 - **确定性与保真度**：保留全部转录正文、时间定位、段号覆盖和原生章节（若存在）。禁止自动纠错、摘要、润色、生成章节或其他语义加工；来源与派生版本应可验证，格式转换不能改变正文。
-- **成本与职责边界**：正常流程不调用通用文本 LLM，不引入 Agent 运行时或通用模型服务。翻译与 TTS 使用现有 hymt、md2audio 配置；本机调用 CLI 不等于其后端一定离线。外部 Agent 是产物的消费者，而不是生产流程的必需阶段。
+- **成本与职责边界**：正常流程不调用通用文本 LLM，不引入 LLM 凭据、提示词模板、Agent 运行时、自动纠错、摘要、说话人身份推断、语义章节生成或通用模型服务。翻译与 TTS 直接使用本机已配置的 hymt、md2audio CLI；本机调用 CLI 不等于其后端一定离线（例如 Edge TTS 会联网请求）；所请求的工具不可用或失败时显式报错退出，绝不静默回退到通用文本 LLM。未安装 hymt / md2audio 时，普通转录与 Notion 发布不受影响。外部 Agent 是产物的消费者，而不是生产流程的必需阶段。
 - **独立重放与缓存**：各阶段保存产物及必要的校验信息，后续阶段从已完成的上游产物恢复；改变导出格式或重新发布不得隐式触发收费 ASR。优先复用现有检查点机制，不引入新的工作流引擎、数据库或多余的中间格式。
 
 相关实现任务：[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)（取消公开说话人标注）、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)（职责边界）、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)（来源与保真度）、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)（原生章节边界）、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)（Markdown 阶段接口）。
@@ -91,7 +91,7 @@ pod2notion render "$episode" --format srt -o ./output
 pod2notion render "$episode" --format vtt --stdout -o ./output
 ```
 
-Markdown 与 Notion 默认采用无说话人标注的紧凑段落视图（`compact-v2`）：在不改动原始 `asr.raw.json`、`segments.json` 与字幕段号的前提下，按确定性规则无损合并相邻段落（遇到内部原生说话人 ID 变化、分片说话人前缀变化、原生章节边界、非连续段号、时间回退或 ≥ 2.5 秒停顿时切分；句末标点后达到 700 字符软切分，达到 1500 字符硬切分，超长单段仍完整保留）。跨段拼接采用 CJK 感知空白规范化：相邻 CJK 汉字、假名或全角标点之间不插入空格，其余边界使用单个 ASCII 空格。每段定位头仅保留时间与段号范围，格式为 `HH:MM:SS | S00001–S00012`（单段为 `HH:MM:SS | S00001`），不输出任何说话人姓名、角色或匿名 ID。传入 `--granular` 可在 `ingest`、`resume` 或 `render` 时输出无说话人标注的逐段视图（`granular-v2`，定位头为 `S00001 [HH:MM:SS.mmm]`）；无论是否传入 `--granular`，节目目录下的 `rN/transcript.original.md` 始终保存规范的 `compact-v2` 视图，`-o/--output-dir`、`--stdout` 与本次 Notion 发布则按请求的视图生成。SRT/VTT 字幕继续保留原生说话人 ID 与逐段时间戳。旧版的 `speakers.toml` / `--speakers` 说话人映射机制已下线；目录中已有的用户 `speakers.toml` 文件会被直接忽略（不会删除，也不会阻断转录或重放）。
+Markdown 与 Notion 默认采用无说话人标注的紧凑段落视图（`compact-v2`）：在不改动原始 `asr.raw.json`、`segments.json` 与字幕段号的前提下，按确定性规则无损合并相邻段落（遇到内部原生说话人 ID 变化、分片说话人前缀变化、原生章节边界、非连续段号、时间回退或 ≥ 2.5 秒停顿时切分；句末标点后达到 700 字符软切分，达到 1500 字符硬切分，超长单段仍完整保留）。跨段拼接采用 CJK 感知空白规范化：相邻 CJK 汉字、假名或全角标点之间不插入空格，其余边界使用单个 ASCII 空格。每段定位头仅保留时间与段号范围，格式为 `HH:MM:SS | S00001–S00012`（单段为 `HH:MM:SS | S00001`），不输出任何说话人姓名、角色或匿名 ID。传入 `--granular` 可在 `ingest`、`resume` 或 `render` 时输出无说话人标注的逐段视图（`granular-v2`，定位头为 `S00001 [HH:MM:SS.mmm]`）；无论是否传入 `--granular`，节目目录下的 `rN/transcript.original.md` 始终保存规范的 `compact-v2` 视图，`-o/--output-dir`、`--stdout` 与本次 Notion 发布则按请求的视图生成。SRT/VTT 字幕继续保留原生说话人 ID 与逐段时间戳。
 
 当 yt-dlp 提供结构化原生章节（`chapters`）时，章节会保存在 `metadata.json`，Markdown 与 Notion 会在来源信息与 `Full transcript` 之间自动插入 `Chapters` 索引（格式为 `- HH:MM:SS 标题 (S00001–S00005)`，Notion 侧按 1500 字符紧凑合块）；没有原生章节时不输出该节，也不会从简介文本猜测章节。章节按段起始时间确定性映射到既有段号（不拆分或重编号原始段落，并对完全重复条目去重、将重叠区间截断至下一章节起点），紧凑段落会严格在映射后的章节起止边界切分（含章节间空隙），确保任一原生章节都可以按完整段落块读取而不跨章溢出。
 
@@ -106,7 +106,7 @@ pod2notion "$url" --translate zh --audio --random-reuse --no-notion -o ./output
 pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 ```
 
-`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。翻译阶段读取并校验已保存的规范原语言 Markdown（`rN/transcript.original.md`），仅把去转义后的正文段落送给 hymt（来源信息、`## Chapters`、时间戳、段号与结束标记均不参与翻译），输出经过校验的无说话人译文 Markdown（`Schema: translated-v1`，保存为 `rN/translations/<lang>/tN/transcript.md` 与 `ID.zh.md` / `ID.en.md`），保留与原文一致的定位头（`**HH:MM:SS | S00001–S00012**` / `**HH:MM:SS | S00001**`）、双指纹来源信息及文末 `END OF TRANSCRIPT` 校验行。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
+`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。普通转录与 Notion 发布不会启动 hymt 或 md2audio，未安装这两个工具也可正常运行。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。pod2notion 遵循本机已配置的 hymt / md2audio 后端，本机调用 CLI 并不保证推理完全离线（例如 md2audio 默认使用的 Edge TTS 会联网发送待朗读文本，hymt 亦取决于其自身配置）；当所请求的 hymt 或 md2audio 不可用或执行失败时直接报错退出，保留已完成的上游产物，绝不回退到通用文本 LLM。翻译阶段读取并校验已保存的规范原语言 Markdown（`rN/transcript.original.md`），仅把去转义后的正文段落送给 hymt（来源信息、`## Chapters`、时间戳、段号与结束标记均不参与翻译），输出经过校验的无说话人译文 Markdown（`Schema: translated-v1`，保存为 `rN/translations/<lang>/tN/transcript.md` 与 `ID.zh.md` / `ID.en.md`），保留与原文一致的定位头（`**HH:MM:SS | S00001–S00012**` / `**HH:MM:SS | S00001**`）、双指纹来源信息及文末 `END OF TRANSCRIPT` 校验行。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
 
 `--audio` 读取并校验已保存的译文 Markdown（`tN/transcript.md`），确定性地剥离来源信息、时间戳、段号与结束标记，并过滤原文或译文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`、`（掌声）`）的纯事件段落（这些段落仍完整保留在译文 Markdown 中，但不会被朗读，也不占用音色名额）。默认多音色模式通过当前版本经过指纹校验的内部匿名 `rN/segments.json` 按段号范围查找原生说话人 ID，为每位说话人分配一个独占音色；同一 ID 的所有发言和断点续跑都沿用这个音色，且说话人 ID 不会写入译文或朗读正文。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。
 
@@ -157,9 +157,9 @@ pod2notion URL --parent data-source:UUID
 
 阅读代理可以直接读取页面，但不能仅凭页首与页尾判断全文完整。完整核对步骤如下：先检查页首来源块的 `Episode`、`ASR revision`、`ASR fingerprint`、`Schema`、`Segments` 与 `Segments fingerprint`；若 Markdown 视图截断或缺少正文块，通过 `ntn api v1/blocks/PAGE_ID/children` 的 `next_cursor` 分页（后续请求加 `start_cursor==CURSOR`）拉取全部子块；逐块解析无说话人定位头（`compact-v2` 为 `HH:MM:SS | S00001–S00012` 或 `HH:MM:SS | S00001`，`granular-v2` 为 `S00001 [HH:MM:SS.mmm]`），确认从 `S00001` 到总段数顺序连续覆盖，无缺段、重复、重叠或乱序；最后确认末块为 `END OF TRANSCRIPT | ...` 且其中的 `Episode`、`Revision`、`ASR fingerprint`、`Schema`、`Segments`、`Segments fingerprint` 与页首完全一致。站点地址和访问凭据由相应 CLI 管理。音频和 ASR 参数发送给 ElevenLabs，Notion 接收来源信息和原始语言转录稿。访问控制遵从所选父级。处理私有节目可加 `--no-notion`。
 
-## 自己的 agent 与 md2audio
+## 外部 Agent 与附带技能
 
-把离线 Markdown 或 Notion 链接交给所选模型即可纠错、分析或翻译。仓库附带可选的 [transcript-translate 技能](skills/transcript-translate/SKILL.md)，可复制该目录到支持 SKILL.md 的运行时技能目录（例如 `~/.codex/skills/`）。它要求检查全篇段号覆盖，单独保存中文稿和纠错记录，并可在用户要求时用现有 md2audio 生成朗读文件。
+外部 Agent 可以直接读取本地 Markdown 或 Notion 页面进行阅读、讨论与分析，但这些工作属于下游消费，不在 `pod2notion` 的生产链路内。仓库附带可选的 [transcript-translate 技能](skills/transcript-translate/SKILL.md)，可复制该目录到支持 `SKILL.md` 的运行时技能目录（例如 `~/.codex/skills/`）。该技能仅作为 CLI 委托与读回校验指南：指导 Agent 直接调用 `pod2notion` 完成转录、离线重放、`hymt` 翻译和 `md2audio` 音频合成，并在读取本地 Markdown 或 Notion 页面时核对来源字段、双指纹、连续段号覆盖、分页游标与 `END OF TRANSCRIPT` 标记；它明确禁止使用 Agent 自身的通用文本 LLM 来翻译、推断说话人姓名、改写或修复 ASR 原文、生成纠错记录/摘要或猜测章节，当 `hymt` 或 `md2audio` 不可用时只显式报错而不回退到通用文本模型。
 
 ## 验证
 
@@ -179,6 +179,6 @@ cargo test --locked
 
 仓库使用 `lefthook.yml` 在 `pre-commit` 与 `pre-push` 自动执行分支保护与上述全部门禁。
 
-测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR 和 Notion，包括有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏以及无外部命令时的离线重放。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
+测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR、Notion、hymt 与 md2audio，覆盖有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏、无外部命令与无模型凭据时的离线重放，以及各模式外部进程白名单（普通转录/Notion 发布不调用 hymt/md2audio，缺少所请求工具时显式报错且不回退）。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
 MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。本期按当前默认分配会在合成前提示音色不足。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
