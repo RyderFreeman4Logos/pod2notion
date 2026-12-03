@@ -302,22 +302,16 @@ fn segments_summary(count: usize) -> String {
     }
 }
 pub(crate) fn public_source(m: &Metadata) -> String {
-    let clean = m.webpage_url.split('#').next().unwrap_or("");
-    let (base, query) = clean.split_once('?').unwrap_or((clean, ""));
-    let authority = base
-        .split_once("://")
-        .and_then(|(_, rest)| rest.split('/').next());
-    if authority.is_none_or(|s| s.contains('@')) {
+    if crate::url_norm::has_userinfo(&m.webpage_url) {
         return "(private URL omitted)".into();
     }
-    if m.extractor_key.eq_ignore_ascii_case("youtube")
-        && query
-            .split('&')
-            .any(|q| q.strip_prefix("v=") == Some(&m.id))
-    {
-        return format!("https://www.youtube.com/watch?v={}", m.id);
+    let Ok(norm) = crate::url_norm::canonicalize_url(&m.webpage_url) else {
+        return "(private URL omitted)".into();
+    };
+    if crate::url_norm::has_userinfo(&norm.canonical) {
+        return "(private URL omitted)".into();
     }
-    base.to_owned()
+    norm.canonical
 }
 const ESCAPED_CHARS: &str = "\\`*_{}[]<>#!|~";
 
@@ -3304,5 +3298,40 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn public_source_cleans_trackers_and_omits_private_urls() {
+        let mut m = meta();
+        m.webpage_url = "https://user:pass@example.org/ep?utm_source=x".into();
+        assert_eq!(public_source(&m), "(private URL omitted)");
+
+        m.webpage_url = "https://@example.org/ep".into();
+        assert_eq!(public_source(&m), "(private URL omitted)");
+
+        m.webpage_url = "ftp://example.org/ep".into();
+        assert_eq!(public_source(&m), "(private URL omitted)");
+
+        m.webpage_url = "not-a-url".into();
+        assert_eq!(public_source(&m), "(private URL omitted)");
+
+        m.webpage_url = "https://youtu.be/5iSl7R6DtaE?si=abc&t=12#top".into();
+        assert_eq!(
+            public_source(&m),
+            "https://www.youtube.com/watch?v=5iSl7R6DtaE"
+        );
+
+        m.webpage_url =
+            "https://twitter.com/miriberkeley/status/2122788506519134377?s=20&t=xyz".into();
+        assert_eq!(
+            public_source(&m),
+            "https://x.com/i/status/2122788506519134377"
+        );
+
+        m.webpage_url = "https://example.org/ep?b=2&utm_source=rss&a=1&fbclid=fb#chap".into();
+        assert_eq!(public_source(&m), "https://example.org/ep?a=1&b=2");
+
+        m.webpage_url = "https://medium.com/@author/post?utm_source=share".into();
+        assert_eq!(public_source(&m), "https://medium.com/@author/post");
     }
 }

@@ -4,6 +4,7 @@ mod media;
 mod notion;
 mod render;
 mod store;
+mod url_norm;
 use anyhow::{Context, Result, bail, ensure};
 use asr::{Plan, Settings};
 use clap::{Args, Parser, Subcommand, error::ErrorKind};
@@ -401,7 +402,7 @@ fn run() -> Result<()> {
                 ErrorKind::InvalidSubcommand | ErrorKind::UnknownArgument
             ) && args.iter().skip(1).any(|s| {
                 let value = s.to_string_lossy();
-                value.starts_with("https://") || value.starts_with("http://")
+                url_norm::looks_like_http_url(&value)
             }) =>
         {
             args.insert(1, "ingest".into());

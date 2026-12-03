@@ -59,12 +59,9 @@ fn ytdlp() -> Command {
     c
 }
 pub fn discover(url: &str) -> Result<Metadata> {
-    ensure!(
-        url.starts_with("https://") || url.starts_with("http://"),
-        "expected a HTTP(S) episode URL"
-    );
+    let fetch = crate::url_norm::canonicalize_url(url)?.fetch;
     let data: Value = serde_json::from_slice(
-        &checked(ytdlp().args(["--dump-single-json", "--skip-download", "--", url]))?.stdout,
+        &checked(ytdlp().args(["--dump-single-json", "--skip-download", "--", &fetch]))?.stdout,
     )?;
     ensure!(
         data["entries"].is_null() && data["is_live"] != true,
