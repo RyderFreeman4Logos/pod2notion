@@ -96,6 +96,35 @@ if tool == "elevenlabs":
             for text, start, end, speaker in items
         ]
         reply(dict(text="".join(w["text"] for w in words), words=words))
+    if (root / "asr-diff-a").exists() or (root / "asr-diff-b").exists():
+        variant_b = (root / "asr-diff-b").exists()
+        phrase1 = "perfect" if variant_b else "detect"
+        phrase2 = "Lisbon" if variant_b else "nuclear"
+        phrase3 = "Treaty" if variant_b else "treaty"
+        words = [
+            dict(text="Don't", start=0.0, end=0.4, speaker_id="speaker_0"),
+            dict(text=" "),
+            dict(text=phrase1, start=0.5, end=0.9, speaker_id="speaker_0"),
+            dict(text=" "),
+            dict(text="it", start=1.0, end=1.2, speaker_id="speaker_0"),
+            dict(text=",", start=1.2, end=1.25, speaker_id="speaker_0"),
+            dict(text=" "),
+            dict(text="wait", start=3.0, end=3.4, speaker_id="speaker_0"),
+            dict(text="!", start=3.4, end=3.5, speaker_id="speaker_0"),
+            dict(text=" "),
+            dict(text="It's", start=3.6, end=3.9, speaker_id="speaker_0"),
+            dict(text=" "),
+            dict(text=phrase2, start=4.0, end=4.5, speaker_id="speaker_0"),
+            dict(text=" "),
+            dict(text=phrase3, start=4.6, end=5.0, speaker_id="speaker_0"),
+            dict(text=".", start=5.0, end=5.1, speaker_id="speaker_0"),
+            dict(text=" "),
+            dict(text="你好", start=5.5, end=6.0, speaker_id=None),
+            dict(text="，", start=6.0, end=6.1, speaker_id=None),
+            dict(text="世界", start=7.7, end=8.2, speaker_id=None),
+            dict(text="！", start=8.2, end=8.3, speaker_id=None),
+        ]
+        reply(dict(words=words, text="".join(w["text"] for w in words)))
     if (root / "monologue").exists():
         words = []
         t = 0.0

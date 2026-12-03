@@ -44,14 +44,19 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(blocks),133)
         header_text="".join(r["plain_text"] for r in blocks[0]["paragraph"]["rich_text"])
         tail_text="".join(r["plain_text"] for r in blocks[-1]["paragraph"]["rich_text"])
+        self.assertIn("ASR fingerprint: blake3:",header_text)
         self.assertIn("Schema: compact-v1",header_text)
         self.assertIn("Segments: 130 (S00001–S00130)",header_text)
-        self.assertIn("Source fingerprint: blake3:",header_text)
-        self.assertTrue(tail_text.startswith(f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | Schema: compact-v1 | Segments: 130 (S00001–S00130) | Source fingerprint: blake3:"))
+        self.assertIn("Segments fingerprint: blake3:",header_text)
+        asr_fp=next(l.split(": ",1)[1] for l in header_text.splitlines() if l.startswith("ASR fingerprint: "))
+        seg_fp=next(l.split(": ",1)[1] for l in header_text.splitlines() if l.startswith("Segments fingerprint: "))
+        self.assertNotEqual(asr_fp,seg_fp)
+        self.assertEqual(tail_text,f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | ASR fingerprint: {asr_fp} | Schema: compact-v1 | Segments: 130 (S00001–S00130) | Segments fingerprint: {seg_fp}")
         receipt=json.loads((ep/"notion/verified.json").read_text())
         self.assertEqual(receipt["schema"],"compact-v1")
         self.assertEqual(receipt["segments"],130)
-        self.assertTrue(receipt["source_fingerprint"].startswith("blake3:"))
+        self.assertEqual(receipt["asr_fingerprint"],asr_fp)
+        self.assertEqual(receipt["segments_fingerprint"],seg_fp)
         self.assertEqual(self.count_asr(),1)
         self.assertIn(b"future_field",first)
         self.env["PATH"]=""
@@ -210,7 +215,8 @@ class Workflow(unittest.TestCase):
         self.assertIn("Schema: granular-v1", plain(granular_blocks[-1]))
         self.assertIn("Schema: compact-v1", (ep/"r1/transcript.original.md").read_text())
         self.assertIn("Schema: granular-v1", (self.root/f"{ep.name}.md").read_text())
-        fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("Source fingerprint: "))
+        asr_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("ASR fingerprint: "))
+        seg_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("Segments fingerprint: "))
 
         # Republish the same episode in default compact mode: reuses ASR and deletes surplus blocks in place.
         self.assertEqual(self.call(URL).stdout, url)
@@ -224,13 +230,14 @@ class Workflow(unittest.TestCase):
 
         header = plain(compact_blocks[0])
         tail = plain(compact_blocks[-1])
+        self.assertIn(asr_fp_line, header)
         self.assertIn("Schema: compact-v1", header)
         self.assertIn("Segments: 121 (S00001–S00121)", header)
-        self.assertIn(fp_line, header)
+        self.assertIn(seg_fp_line, header)
         self.assertEqual(plain(compact_blocks[1]), "Full transcript")
         self.assertEqual(
             tail,
-            f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | Schema: compact-v1 | Segments: 121 (S00001–S00121) | {fp_line}",
+            f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | {asr_fp_line} | Schema: compact-v1 | Segments: 121 (S00001–S00121) | {seg_fp_line}",
         )
 
         # Verify contiguous ordered ranges and exact lossless spoken text across all compact blocks.
@@ -366,8 +373,11 @@ class Workflow(unittest.TestCase):
         orig_segments = (ep / "r1/segments.json").read_bytes()
         unmapped_md = (self.root / f"{ep.name}.md").read_text()
         self.assertNotIn("Speaker mapping:", unmapped_md)
-        orig_fp_line = next(
-            l for l in unmapped_md.splitlines() if l.startswith("Source fingerprint: ")
+        orig_asr_fp_line = next(
+            l for l in unmapped_md.splitlines() if l.startswith("ASR fingerprint: ")
+        )
+        orig_seg_fp_line = next(
+            l for l in unmapped_md.splitlines() if l.startswith("Segments fingerprint: ")
         )
 
         # 2. Place revision-bound r1/speakers.toml (auto-loaded) merging speaker_0 & speaker_2
@@ -409,7 +419,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(blocks, readback)
         header = plain(blocks[0])
         self.assertIn("Speaker mapping: blake3:", header)
-        self.assertIn(orig_fp_line.rstrip(), header)
+        self.assertIn(orig_asr_fp_line.rstrip(), header)
+        self.assertIn(orig_seg_fp_line.rstrip(), header)
         self.assertEqual(
             plain(blocks[2]),
             "00:00:00 | John Greer (host; speaker_0) | S00001\nhost intro",
@@ -522,6 +533,73 @@ class Workflow(unittest.TestCase):
         # Replaying r1 explicitly still loads r1/speakers.toml cleanly.
         r1_replay = self.call("render", ep.name, "--revision", "1", "--stdout", "-o", "r1-out").stdout
         self.assertEqual(r1_replay, mapped_md)
+
+    def test_asr_fingerprint_distinguishes_independent_r1_and_view_invariance(self):
+        def extract_header_field(md, key):
+            prefix = f"{key}: "
+            for line in md.splitlines():
+                if line.startswith(prefix):
+                    return line[len(prefix):].rstrip()
+            raise AssertionError(f"missing header field {key}")
+
+        def extract_body_chars(md):
+            body = md.split("## Full transcript\n\n", 1)[1].split("\nEND OF TRANSCRIPT", 1)[0]
+            paras = [p for p in body.strip().split("\n\n") if not p.startswith("**")]
+            return "".join("".join(p.split()) for p in paras)
+
+        data_a = self.root / "data-a"
+        data_b = self.root / "data-b"
+
+        (self.root / "asr-diff-a").touch()
+        self.call("--data-dir", str(data_a), URL, "--no-notion", "-o", "out-a")
+        self.assertEqual(self.count_asr(), 1)
+        ep_a = next((data_a / "episodes").iterdir())
+        segs_a_before = (ep_a / "r1/segments.json").read_bytes()
+        compact_a = (self.root / "out-a" / f"{ep_a.name}.md").read_text()
+
+        # View switches from cached ASR trigger 0 ElevenLabs calls and preserve both fingerprints & segments.
+        granular_a = self.call(
+            "--data-dir", str(data_a), "render", ep_a.name, "--granular", "--stdout", "-o", "out-a-grn"
+        ).stdout
+        compact_a_replay = self.call(
+            "--data-dir", str(data_a), "render", ep_a.name, "--stdout", "-o", "out-a-cmp"
+        ).stdout
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual((ep_a / "r1/segments.json").read_bytes(), segs_a_before)
+        self.assertEqual(compact_a_replay, compact_a)
+        self.assertEqual(
+            extract_header_field(compact_a, "ASR revision"),
+            "r1",
+        )
+        self.assertEqual(
+            extract_header_field(compact_a, "ASR fingerprint"),
+            extract_header_field(granular_a, "ASR fingerprint"),
+        )
+        self.assertEqual(
+            extract_header_field(compact_a, "Segments fingerprint"),
+            extract_header_field(granular_a, "Segments fingerprint"),
+        )
+        self.assertEqual(extract_body_chars(compact_a), extract_body_chars(granular_a))
+        self.assertIn("Don't detect it,", compact_a)
+        self.assertIn("你好，世界！", compact_a)
+
+        # Independent data dir with distinct raw ASR response also gets r1, but distinct ASR fingerprint.
+        (self.root / "asr-diff-a").unlink()
+        (self.root / "asr-diff-b").touch()
+        self.call("--data-dir", str(data_b), URL, "--no-notion", "-o", "out-b")
+        self.assertEqual(self.count_asr(), 2)
+        ep_b = next((data_b / "episodes").iterdir())
+        compact_b = (self.root / "out-b" / f"{ep_b.name}.md").read_text()
+
+        self.assertEqual(extract_header_field(compact_b, "ASR revision"), "r1")
+        self.assertNotEqual(
+            extract_header_field(compact_a, "ASR fingerprint"),
+            extract_header_field(compact_b, "ASR fingerprint"),
+        )
+        self.assertNotEqual(
+            extract_header_field(compact_a, "Segments fingerprint"),
+            extract_header_field(compact_b, "Segments fingerprint"),
+        )
 
 if __name__ == "__main__":
     unittest.main()

@@ -174,6 +174,7 @@ fn export(
 ) -> Result<Transcript> {
     let plan: Plan = read(&rev.join("plan.json"))?;
     let segs = render::segments(asr::replay(rev, &plan)?)?;
+    let asr_fp = asr::source_fingerprint(rev, &plan)?;
     let meta: media::Metadata = read(&ep.join("metadata.json"))?;
     let rev_name = rev
         .file_name()
@@ -186,6 +187,7 @@ fn export(
         model: &plan.settings.model,
         duration: plan.duration,
         multipart: plan.parts.len() > 1,
+        asr_fingerprint: &asr_fp,
     };
     let (canonical_md, doc) = if options.granular {
         let compact = render::document(&meta, &info, render::View::Compact, &segs, speakers)?;

@@ -82,10 +82,12 @@ pub struct Provenance<'a> {
     pub model: &'a str,
     pub duration: f64,
     pub multipart: bool,
+    pub asr_fingerprint: &'a str,
 }
 pub struct Document {
     pub view: View,
-    pub fingerprint: String,
+    pub asr_fingerprint: String,
+    pub segments_fingerprint: String,
     pub markdown: String,
     pub blocks: Vec<(&'static str, String)>,
 }
@@ -385,12 +387,17 @@ pub fn document(
     segs: &[Segment],
     speakers: Option<&SpeakerMap>,
 ) -> Result<Document> {
-    let fp = fingerprint(segs)?;
+    ensure!(
+        is_valid_fingerprint(info.asr_fingerprint),
+        "invalid ASR fingerprint"
+    );
+    let asr_fp = info.asr_fingerprint;
+    let seg_fp = fingerprint(segs)?;
     let episode = single_line(info.episode);
     let revision = single_line(info.revision);
     let summary = segments_summary(segs.len());
     let mut header = format!(
-        "Source: {}\nEpisode: {episode}\nPublisher: {}\nPublished: {}\nDuration: {}\nASR: ElevenLabs / {}\nASR revision: {revision}\nSchema: {}\nSegments: {summary}\nSource fingerprint: {fp}",
+        "Source: {}\nEpisode: {episode}\nPublisher: {}\nPublished: {}\nDuration: {}\nASR: ElevenLabs / {}\nASR revision: {revision}\nASR fingerprint: {asr_fp}\nSchema: {}\nSegments: {summary}\nSegments fingerprint: {seg_fp}",
         single_line(&public_source(meta)),
         single_line(meta.uploader.as_deref().unwrap_or("unknown")),
         single_line(meta.upload_date.as_deref().unwrap_or("unknown")),
@@ -405,7 +412,7 @@ pub fn document(
         header.push_str("\nSpeaker IDs are local to each numbered part.");
     }
     let footer = format!(
-        "END OF TRANSCRIPT | Episode: {episode} | Revision: {revision} | Schema: {} | Segments: {summary} | Source fingerprint: {fp}",
+        "END OF TRANSCRIPT | Episode: {episode} | Revision: {revision} | ASR fingerprint: {asr_fp} | Schema: {} | Segments: {summary} | Segments fingerprint: {seg_fp}",
         view.schema(),
     );
     let chapters = chapter_entries(meta.chapters.as_deref(), segs);
@@ -485,16 +492,17 @@ pub fn document(
     }
     blocks.push(("paragraph", footer));
     markdown.push_str(&format!(
-        "END OF TRANSCRIPT | Episode: {} | Revision: {} | Schema: {} | Segments: {summary} | Source fingerprint: {fp}\n",
+        "END OF TRANSCRIPT | Episode: {} | Revision: {} | ASR fingerprint: {asr_fp} | Schema: {} | Segments: {summary} | Segments fingerprint: {seg_fp}\n",
         escape(&episode),
         escape(&revision),
         view.schema(),
     ));
     let refs: Vec<(&str, &str)> = blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    verify_blocks(&refs, &episode, &revision, &fp)?;
+    verify_blocks(&refs, &episode, &revision, asr_fp, &seg_fp)?;
     Ok(Document {
         view,
-        fingerprint: fp,
+        asr_fingerprint: asr_fp.to_owned(),
+        segments_fingerprint: seg_fp,
         markdown,
         blocks,
     })
@@ -653,11 +661,16 @@ pub fn verify_blocks(
     blocks: &[(&str, &str)],
     expected_episode: &str,
     expected_revision: &str,
-    expected_fingerprint: &str,
+    expected_asr_fingerprint: &str,
+    expected_segments_fingerprint: &str,
 ) -> Result<usize> {
     ensure!(
-        is_valid_fingerprint(expected_fingerprint),
-        "invalid expected source fingerprint"
+        is_valid_fingerprint(expected_asr_fingerprint),
+        "invalid expected ASR fingerprint"
+    );
+    ensure!(
+        is_valid_fingerprint(expected_segments_fingerprint),
+        "invalid expected segments fingerprint"
     );
     ensure!(
         blocks.len() >= 3,
@@ -681,6 +694,14 @@ pub fn verify_blocks(
         ensure!(
             fields.insert(k, v).is_none(),
             "duplicate provenance header field {k}"
+        );
+    }
+    if fields.contains_key("Source fingerprint")
+        && !fields.contains_key("ASR fingerprint")
+        && !fields.contains_key("Segments fingerprint")
+    {
+        bail!(
+            "legacy provenance header uses Source fingerprint without ASR fingerprint; re-render from cached ASR"
         );
     }
     let field = |name: &str| -> Result<&str> {
@@ -708,15 +729,20 @@ pub fn verify_blocks(
         field("ASR revision")? == expected_revision,
         "provenance header revision mismatch"
     );
+    let header_asr_fp = field("ASR fingerprint")?;
+    ensure!(
+        is_valid_fingerprint(header_asr_fp) && header_asr_fp == expected_asr_fingerprint,
+        "provenance header ASR fingerprint mismatch"
+    );
     let header_view =
         View::from_schema(field("Schema")?).context("unknown Schema in provenance header")?;
     let expected_count = parse_segments_summary(field("Segments")?)?;
-    let header_fp = field("Source fingerprint")?;
+    let header_seg_fp = field("Segments fingerprint")?;
     ensure!(
-        is_valid_fingerprint(header_fp) && header_fp == expected_fingerprint,
-        "provenance header fingerprint mismatch"
+        is_valid_fingerprint(header_seg_fp) && header_seg_fp == expected_segments_fingerprint,
+        "provenance header segments fingerprint mismatch"
     );
-    let mut expected_fields = 10usize;
+    let mut expected_fields = 11usize;
     if let Some(mapping_fp) = fields.get("Speaker mapping").copied() {
         ensure!(
             is_valid_fingerprint(mapping_fp),
@@ -760,7 +786,7 @@ pub fn verify_blocks(
     );
     let parts: Vec<_> = tail_text.split(" | ").collect();
     ensure!(
-        parts.len() == 6 && parts[0] == "END OF TRANSCRIPT",
+        parts.len() == 7 && parts[0] == "END OF TRANSCRIPT",
         "missing or malformed END OF TRANSCRIPT marker"
     );
     ensure!(
@@ -771,7 +797,14 @@ pub fn verify_blocks(
         parts[2].strip_prefix("Revision: ") == Some(expected_revision),
         "terminal marker revision mismatch"
     );
-    let tail_view = parts[3]
+    let tail_asr_fp = parts[3]
+        .strip_prefix("ASR fingerprint: ")
+        .context("missing ASR fingerprint in terminal marker")?;
+    ensure!(
+        is_valid_fingerprint(tail_asr_fp) && tail_asr_fp == expected_asr_fingerprint,
+        "terminal marker ASR fingerprint mismatch"
+    );
+    let tail_view = parts[4]
         .strip_prefix("Schema: ")
         .and_then(View::from_schema)
         .context("unknown schema in terminal marker")?;
@@ -780,7 +813,7 @@ pub fn verify_blocks(
         "terminal marker schema differs from provenance header"
     );
     let tail_count = parse_segments_summary(
-        parts[4]
+        parts[5]
             .strip_prefix("Segments: ")
             .context("missing Segments in terminal marker")?,
     )?;
@@ -788,12 +821,12 @@ pub fn verify_blocks(
         tail_count == expected_count,
         "terminal marker segment count differs from provenance header"
     );
-    let tail_fp = parts[5]
-        .strip_prefix("Source fingerprint: ")
-        .context("missing Source fingerprint in terminal marker")?;
+    let tail_seg_fp = parts[6]
+        .strip_prefix("Segments fingerprint: ")
+        .context("missing Segments fingerprint in terminal marker")?;
     ensure!(
-        is_valid_fingerprint(tail_fp) && tail_fp == expected_fingerprint,
-        "terminal marker fingerprint mismatch"
+        is_valid_fingerprint(tail_seg_fp) && tail_seg_fp == expected_segments_fingerprint,
+        "terminal marker segments fingerprint mismatch"
     );
 
     let entries = &blocks[pos + 1..blocks.len() - 1];
@@ -925,6 +958,9 @@ mod tests {
         }
     }
 
+    const TEST_ASR_FP: &str =
+        "blake3:1111111111111111111111111111111111111111111111111111111111111111";
+
     fn prov<'a>(multipart: bool) -> Provenance<'a> {
         Provenance {
             episode: "Example-ep1-1234567890ab",
@@ -932,6 +968,7 @@ mod tests {
             model: "scribe_v3",
             duration: 60.5,
             multipart,
+            asr_fingerprint: TEST_ASR_FP,
         }
     }
 
@@ -1022,7 +1059,13 @@ mod tests {
                 let refs: Vec<(&str, &str)> =
                     doc.blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 assert_eq!(
-                    verify_blocks(&refs, "Example-ep1-1234567890ab", "r1", &doc.fingerprint)?,
+                    verify_blocks(
+                        &refs,
+                        "Example-ep1-1234567890ab",
+                        "r1",
+                        &doc.asr_fingerprint,
+                        &doc.segments_fingerprint,
+                    )?,
                     fixture.len()
                 );
             }
@@ -1179,10 +1222,11 @@ mod tests {
         let ep = "Example-ep1-1234567890ab";
         for view in [View::Compact, View::Granular] {
             let doc = document(&meta(), &prov(false), view, &segs, None)?;
-            let fp = doc.fingerprint.as_str();
+            let asr_fp = doc.asr_fingerprint.as_str();
+            let seg_fp = doc.segments_fingerprint.as_str();
             let check = |blks: &[(&str, String)]| {
                 let refs: Vec<(&str, &str)> = blks.iter().map(|(k, v)| (*k, v.as_str())).collect();
-                verify_blocks(&refs, ep, "r1", fp)
+                verify_blocks(&refs, ep, "r1", asr_fp, seg_fp)
             };
             assert_eq!(check(&doc.blocks)?, 6);
 
@@ -1238,7 +1282,7 @@ mod tests {
             // Stale revision (expected r2 against r1 document)
             let refs: Vec<(&str, &str)> =
                 doc.blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            assert!(verify_blocks(&refs, ep, "r2", fp).is_err());
+            assert!(verify_blocks(&refs, ep, "r2", asr_fp, seg_fp).is_err());
 
             // Header/footer revision mismatch
             let mut bad_tail_rev = doc.blocks.clone();
@@ -1249,18 +1293,37 @@ mod tests {
                 .replace("Revision: r1", "Revision: r2");
             assert!(check(&bad_tail_rev).is_err());
 
-            // Fingerprint mismatch (expected different hash)
+            // Fingerprint mismatches (ASR, segments, swapped)
             let other_fp = format!("blake3:{}", "0".repeat(64));
-            assert!(verify_blocks(&refs, ep, "r1", &other_fp).is_err());
+            assert!(verify_blocks(&refs, ep, "r1", &other_fp, seg_fp).is_err());
+            assert!(verify_blocks(&refs, ep, "r1", asr_fp, &other_fp).is_err());
+            assert!(verify_blocks(&refs, ep, "r1", seg_fp, asr_fp).is_err());
 
-            // Header/footer fingerprint mismatch
-            let mut bad_tail_fp = doc.blocks.clone();
-            bad_tail_fp.last_mut().unwrap().1 =
-                bad_tail_fp.last().unwrap().1.replace(fp, &other_fp);
-            assert!(check(&bad_tail_fp).is_err());
+            // Header/footer fingerprint mismatch (both ASR and segments)
+            let mut bad_tail_asr_fp = doc.blocks.clone();
+            bad_tail_asr_fp.last_mut().unwrap().1 =
+                bad_tail_asr_fp.last().unwrap().1.replace(asr_fp, &other_fp);
+            assert!(check(&bad_tail_asr_fp).is_err());
+
+            let mut bad_tail_seg_fp = doc.blocks.clone();
+            bad_tail_seg_fp.last_mut().unwrap().1 =
+                bad_tail_seg_fp.last().unwrap().1.replace(seg_fp, &other_fp);
+            assert!(check(&bad_tail_seg_fp).is_err());
+
+            // Legacy Source fingerprint header without ASR/Segments fingerprints is distinguished and rejected.
+            let mut legacy_header = doc.blocks.clone();
+            legacy_header[0].1 = legacy_header[0]
+                .1
+                .replace(&format!("ASR fingerprint: {asr_fp}\n"), "")
+                .replace("Segments fingerprint: ", "Source fingerprint: ");
+            let legacy_err = check(&legacy_header).unwrap_err().to_string();
+            assert!(
+                legacy_err.contains("legacy provenance header"),
+                "unexpected error: {legacy_err}"
+            );
 
             // Episode mismatch
-            assert!(verify_blocks(&refs, "Wrong-ep-000000000000", "r1", fp).is_err());
+            assert!(verify_blocks(&refs, "Wrong-ep-000000000000", "r1", asr_fp, seg_fp).is_err());
 
             // Schema mismatch between header and footer
             let mut bad_schema = doc.blocks.clone();
@@ -1293,20 +1356,47 @@ mod tests {
         let mut overlap = compact.blocks.clone();
         overlap[3].1 = "00:00:02 | s1 | S00002–S00003\nThree.".into();
         let refs: Vec<(&str, &str)> = overlap.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        assert!(verify_blocks(&refs, ep, "r1", &compact.fingerprint).is_err());
+        assert!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &compact.asr_fingerprint,
+                &compact.segments_fingerprint,
+            )
+            .is_err()
+        );
 
         // Reversed range in compact-v1
         let mut reversed = compact.blocks.clone();
         reversed[2].1 = "00:00:00 | s0 | S00002–S00001\nOne. Two.".into();
         let refs: Vec<(&str, &str)> = reversed.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        assert!(verify_blocks(&refs, ep, "r1", &compact.fingerprint).is_err());
+        assert!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &compact.asr_fingerprint,
+                &compact.segments_fingerprint,
+            )
+            .is_err()
+        );
 
         // Schema/locator mismatch (compact header with granular locator)
         let granular = document(&meta(), &prov(false), View::Granular, &segs, None)?;
         let mut mixed_loc = compact.blocks.clone();
         mixed_loc[2].1 = granular.blocks[2].1.clone();
         let refs: Vec<(&str, &str)> = mixed_loc.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        assert!(verify_blocks(&refs, ep, "r1", &compact.fingerprint).is_err());
+        assert!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &compact.asr_fingerprint,
+                &compact.segments_fingerprint,
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -1415,7 +1505,16 @@ mod tests {
             ));
             let refs: Vec<(&str, &str)> =
                 doc.blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            assert_eq!(verify_blocks(&refs, ep, "r1", &doc.fingerprint)?, 4);
+            assert_eq!(
+                verify_blocks(
+                    &refs,
+                    ep,
+                    "r1",
+                    &doc.asr_fingerprint,
+                    &doc.segments_fingerprint,
+                )?,
+                4
+            );
         }
 
         // Long chapter list packs into compact >1 paragraph blocks (each <= 1500 chars).
@@ -1446,14 +1545,24 @@ mod tests {
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
             .collect();
-        assert_eq!(verify_blocks(&refs, ep, "r1", &long_doc.fingerprint)?, 4);
+        assert_eq!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &long_doc.asr_fingerprint,
+                &long_doc.segments_fingerprint,
+            )?,
+            4
+        );
 
         // verify_blocks rejections for chapters.
         let doc = document(&m, &prov(false), View::Compact, &segs, None)?;
-        let fp = doc.fingerprint.as_str();
+        let asr_fp = doc.asr_fingerprint.as_str();
+        let seg_fp = doc.segments_fingerprint.as_str();
         let check = |blks: &[(&str, String)]| {
             let refs: Vec<(&str, &str)> = blks.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            verify_blocks(&refs, ep, "r1", fp)
+            verify_blocks(&refs, ep, "r1", asr_fp, seg_fp)
         };
 
         // Out-of-range single and range chapter segment IDs
@@ -1494,7 +1603,16 @@ mod tests {
         misplaced.insert(2, ("heading_2", "Chapters".into()));
         misplaced.insert(3, ("paragraph", "- 00:00:00 Intro (S00001)".into()));
         let refs: Vec<(&str, &str)> = misplaced.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        assert!(verify_blocks(&refs, ep, "r1", &baseline.fingerprint).is_err());
+        assert!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &baseline.asr_fingerprint,
+                &baseline.segments_fingerprint,
+            )
+            .is_err()
+        );
 
         // Non-decreasing timestamps enforced across split chapter blocks
         let mut cross_block = doc.blocks.clone();
@@ -1545,8 +1663,9 @@ role = "guest"
 
         for view in [View::Compact, View::Granular] {
             let mapped = document(&meta(), &prov(false), view, &split_host, Some(&host_map))?;
-            // Source fingerprint is computed from immutable raw segments and stays unchanged.
-            assert_eq!(mapped.fingerprint, unmapped.fingerprint);
+            // ASR & Segments fingerprints are computed from immutable raw data and stay unchanged.
+            assert_eq!(mapped.asr_fingerprint, unmapped.asr_fingerprint);
+            assert_eq!(mapped.segments_fingerprint, unmapped.segments_fingerprint);
             assert!(
                 mapped.blocks[0]
                     .1
@@ -1557,7 +1676,16 @@ role = "guest"
                 .iter()
                 .map(|(k, v)| (*k, v.as_str()))
                 .collect();
-            assert_eq!(verify_blocks(&refs, ep, "r1", &mapped.fingerprint)?, 3);
+            assert_eq!(
+                verify_blocks(
+                    &refs,
+                    ep,
+                    "r1",
+                    &mapped.asr_fingerprint,
+                    &mapped.segments_fingerprint,
+                )?,
+                3
+            );
         }
 
         let compact = document(
@@ -1607,7 +1735,16 @@ role = "guest"
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
             .collect();
-        assert!(verify_blocks(&refs, ep, "r1", &compact.fingerprint).is_err());
+        assert!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &compact.asr_fingerprint,
+                &compact.segments_fingerprint,
+            )
+            .is_err()
+        );
 
         // 2. Mixed raw ID with scoped [[overrides]] splits at override boundaries; unmapped segments stay raw.
         let mixed_id = vec![
@@ -1697,6 +1834,144 @@ role = "host"
                 .1
                 .contains("Speaker IDs are local to each numbered part.")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn differential_raw_asr_compact_vs_granular_preserves_content_and_fingerprints() -> Result<()> {
+        // Synthetic raw ElevenLabs response covering contractions, split punctuation, CJK, and None speaker.
+        let raw_json = serde_json::json!({
+            "text": "Don't detect it, wait! It's nuclear treaty. 你好，世界！ 没问题。",
+            "words": [
+                {"text": "Don't", "start": 0.0, "end": 0.4, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "detect", "start": 0.5, "end": 0.9, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "it", "start": 1.0, "end": 1.2, "speaker_id": "speaker_0"},
+                {"text": ",", "start": 1.2, "end": 1.25, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "wait", "start": 3.0, "end": 3.4, "speaker_id": "speaker_0"},
+                {"text": "!", "start": 3.4, "end": 3.5, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "It's", "start": 3.6, "end": 3.9, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "nuclear", "start": 4.0, "end": 4.5, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "treaty", "start": 4.6, "end": 5.0, "speaker_id": "speaker_0"},
+                {"text": ".", "start": 5.0, "end": 5.1, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "你好", "start": 5.5, "end": 6.0, "speaker_id": null},
+                {"text": "，", "start": 6.0, "end": 6.1, "speaker_id": null},
+                {"text": "世界", "start": 7.7, "end": 8.2, "speaker_id": null},
+                {"text": "！", "start": 8.2, "end": 8.3, "speaker_id": null},
+                {"text": " "},
+                {"text": "没问题", "start": 8.5, "end": 9.0, "speaker_id": null},
+                {"text": "。", "start": 9.0, "end": 9.1, "speaker_id": null}
+            ]
+        });
+        let raw_bytes = serde_json::to_vec(&raw_json)?;
+        let part = crate::media::Part {
+            start: 0.0,
+            end: 10.0,
+            kept: vec![],
+        };
+        let resp1: Response = serde_json::from_slice(&raw_bytes)?;
+        let resp2: Response = serde_json::from_slice(&raw_bytes)?;
+        let segs1 = segments(vec![(resp1, part.clone())])?;
+        let segs2 = segments(vec![(resp2, part)])?;
+        assert_eq!(serde_json::to_vec(&segs1)?, serde_json::to_vec(&segs2)?);
+        assert!(
+            segs1.len() >= 4,
+            "expected multi-segment split across 1.5s pauses and speaker change"
+        );
+
+        let compact = document(&meta(), &prov(false), View::Compact, &segs1, None)?;
+        let granular = document(&meta(), &prov(false), View::Granular, &segs1, None)?;
+        let compact_repeat = document(&meta(), &prov(false), View::Compact, &segs2, None)?;
+
+        assert_eq!(compact.markdown, compact_repeat.markdown);
+        assert_eq!(compact.blocks, compact_repeat.blocks);
+        assert_eq!(compact.asr_fingerprint, granular.asr_fingerprint);
+        assert_eq!(compact.segments_fingerprint, granular.segments_fingerprint);
+        assert_ne!(compact.asr_fingerprint, compact.segments_fingerprint);
+
+        let body_text = |doc: &Document| -> Vec<String> {
+            doc.blocks[2..doc.blocks.len() - 1]
+                .iter()
+                .map(|(_, text)| text.split_once('\n').unwrap().1.to_owned())
+                .collect()
+        };
+        let compact_bodies = body_text(&compact);
+        let granular_bodies = body_text(&granular);
+        assert!(compact_bodies.len() < granular_bodies.len());
+
+        // Non-whitespace character sequence is byte-for-byte identical across views.
+        let compact_chars: String = compact_bodies
+            .iter()
+            .flat_map(|s| s.chars().filter(|c| !c.is_whitespace()))
+            .collect();
+        let granular_chars: String = granular_bodies
+            .iter()
+            .flat_map(|s| s.chars().filter(|c| !c.is_whitespace()))
+            .collect();
+        assert_eq!(compact_chars, granular_chars);
+        assert!(
+            compact_bodies
+                .iter()
+                .any(|b| b.contains("Don't detect it,"))
+        );
+        assert!(
+            compact_bodies
+                .iter()
+                .any(|b| b.contains("It's nuclear treaty."))
+        );
+        assert!(compact_bodies.iter().any(|b| b.contains("你好，世界！")));
+
+        // Distinct raw ASR text changes both ASR fingerprint and segments fingerprint.
+        let alt_json = serde_json::json!({
+            "text": "Don't perfect it, wait! It's Lisbon Treaty. 你好，世界！ 没问题。",
+            "words": [
+                {"text": "Don't", "start": 0.0, "end": 0.4, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "perfect", "start": 0.5, "end": 0.9, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "it", "start": 1.0, "end": 1.2, "speaker_id": "speaker_0"},
+                {"text": ",", "start": 1.2, "end": 1.25, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "wait", "start": 3.0, "end": 3.4, "speaker_id": "speaker_0"},
+                {"text": "!", "start": 3.4, "end": 3.5, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "It's", "start": 3.6, "end": 3.9, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "Lisbon", "start": 4.0, "end": 4.5, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "Treaty", "start": 4.6, "end": 5.0, "speaker_id": "speaker_0"},
+                {"text": ".", "start": 5.0, "end": 5.1, "speaker_id": "speaker_0"},
+                {"text": " "},
+                {"text": "你好", "start": 5.5, "end": 6.0, "speaker_id": null},
+                {"text": "，", "start": 6.0, "end": 6.1, "speaker_id": null},
+                {"text": "世界", "start": 7.7, "end": 8.2, "speaker_id": null},
+                {"text": "！", "start": 8.2, "end": 8.3, "speaker_id": null},
+                {"text": " "},
+                {"text": "没问题", "start": 8.5, "end": 9.0, "speaker_id": null},
+                {"text": "。", "start": 9.0, "end": 9.1, "speaker_id": null}
+            ]
+        });
+        let alt_resp: Response = serde_json::from_value(alt_json)?;
+        let alt_segs = segments(vec![(
+            alt_resp,
+            crate::media::Part {
+                start: 0.0,
+                end: 10.0,
+                kept: vec![],
+            },
+        )])?;
+        let alt_asr_fp = format!("blake3:{}", "2".repeat(64));
+        let mut alt_prov = prov(false);
+        alt_prov.asr_fingerprint = &alt_asr_fp;
+        let alt_doc = document(&meta(), &alt_prov, View::Compact, &alt_segs, None)?;
+        assert_ne!(alt_doc.asr_fingerprint, compact.asr_fingerprint);
+        assert_ne!(alt_doc.segments_fingerprint, compact.segments_fingerprint);
         Ok(())
     }
 }
