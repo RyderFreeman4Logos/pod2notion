@@ -25,23 +25,26 @@ pub struct Metadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Vec<Chapter>>,
 }
+pub fn episode_key(extractor_key: &str, id: &str) -> String {
+    let readable: String = format!("{extractor_key}-{id}")
+        .chars()
+        .take(90)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(
+        "{readable}-{}",
+        &hash(format!("{extractor_key}\0{id}").as_bytes())[..12]
+    )
+}
 impl Metadata {
     pub fn key(&self) -> String {
-        let readable: String = format!("{}-{}", self.extractor_key, self.id)
-            .chars()
-            .take(90)
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        format!(
-            "{readable}-{}",
-            &hash(format!("{}\0{}", self.extractor_key, self.id).as_bytes())[..12]
-        )
+        episode_key(&self.extractor_key, &self.id)
     }
 }
 fn ytdlp() -> Command {
@@ -59,12 +62,9 @@ fn ytdlp() -> Command {
     c
 }
 pub fn discover(url: &str) -> Result<Metadata> {
-    ensure!(
-        url.starts_with("https://") || url.starts_with("http://"),
-        "expected a HTTP(S) episode URL"
-    );
+    let fetch = crate::url_norm::canonicalize_url(url)?.fetch;
     let data: Value = serde_json::from_slice(
-        &checked(ytdlp().args(["--dump-single-json", "--skip-download", "--", url]))?.stdout,
+        &checked(ytdlp().args(["--dump-single-json", "--skip-download", "--", &fetch]))?.stdout,
     )?;
     ensure!(
         data["entries"].is_null() && data["is_live"] != true,

@@ -1065,5 +1065,205 @@ class Workflow(unittest.TestCase):
         mp3_path = self.root / tts_ok.stdout.strip()
         self.assertEqual(mp3_path.read_bytes(), b"fake mp3")
 
+    def test_url_canonicalization_cross_variant_offline_asr_cache_reuse(self):
+        (self.root / "short").touch()
+        data_root = self.root / ".local/share/pod2notion"
+        urls_dir = data_root / "urls"
+        saved_path = self.env["PATH"]
+
+        def calls(tool):
+            p = self.root / "calls"
+            return [
+                row
+                for row in (json.loads(line) for line in p.read_text().splitlines())
+                if row[0] == tool
+            ] if p.exists() else []
+
+        # 1. YouTube: ingest once via mobile URL with tracking/timestamp/fragment,
+        #    then replay every equivalent variant completely offline (PATH="").
+        yt_out = Path(
+            self.call(
+                "https://m.youtube.com/watch?v=5iSl7R6DtaE&si=share1&t=42s#chapter1",
+                "--no-notion",
+                "-o",
+                "yt-out",
+            ).stdout.strip()
+        )
+        yt_md = (self.root / yt_out).read_text()
+        self.assertEqual(yt_out.name, "Youtube-5iSl7R6DtaE-be30ee9e0051.md")
+        self.assertIn("Source: https://www.youtube.com/watch?v=5iSl7R6DtaE", yt_md)
+        self.assertEqual(self.count_asr(), 1)
+        yt_dlp_calls = calls("yt-dlp")
+        self.assertEqual(len(yt_dlp_calls), 2)
+        self.assertEqual(yt_dlp_calls[0][-1], "https://www.youtube.com/watch?v=5iSl7R6DtaE")
+
+        self.env["PATH"] = ""
+        for variant in [
+            "https://www.youtube.com/watch?v=5iSl7R6DtaE&utm_source=share&fbclid=xyz#frag",
+            "https://youtu.be/5iSl7R6DtaE?feature=shared&si=abc&t=1m30s",
+            "https://youtube.com/shorts/5iSl7R6DtaE?feature=share",
+            "https://www.youtube.com/live/5iSl7R6DtaE?si=live",
+            "https://www.youtube-nocookie.com/embed/5iSl7R6DtaE?start=12",
+            "https://music.youtube.com/watch?v=5iSl7R6DtaE&si=music",
+            "https://www.youtube.com/redirect?event=desc&q=https%3A%2F%2Fyoutu.be%2F5iSl7R6DtaE%3Fsi%3Dwrap",
+            "HTTPS://M.YOUTUBE.COM:443/watch?v=5iSl7R6DtaE&pp=ygU",
+        ]:
+            replayed = self.call(variant, "--no-notion", "--stdout", "-o", "yt-replay").stdout
+            self.assertEqual(replayed, yt_md, f"variant mismatch: {variant}")
+        self.assertEqual(len(calls("yt-dlp")), 2)
+        self.assertEqual(self.count_asr(), 1)
+
+        # 2. X / Twitter: ingest once via twitter.com with tracking params & fragment,
+        #    verify yt-dlp receives clean x.com/<user>/status/<id>, then replay all variants offline.
+        self.env["PATH"] = saved_path
+        tw_out = Path(
+            self.call(
+                "https://twitter.com/miriberkeley/status/2122788506519134377?s=20&t=abc#reply",
+                "--no-notion",
+                "-o",
+                "tw-out",
+            ).stdout.strip()
+        )
+        tw_md = (self.root / tw_out).read_text()
+        self.assertIn("Source: https://x.com/i/status/2122788506519134377", tw_md)
+        self.assertEqual(self.count_asr(), 2)
+        self.assertEqual(len(calls("yt-dlp")), 4)
+        self.assertEqual(
+            calls("yt-dlp")[2][-1],
+            "https://x.com/miriberkeley/status/2122788506519134377",
+        )
+
+        self.env["PATH"] = ""
+        for variant in [
+            "https://x.com/miriberkeley/status/2122788506519134377",
+            "https://mobile.twitter.com/miriberkeley/statuses/2122788506519134377/video/1?s=46&t=xyz",
+            "https://www.x.com/miriberkeley/status/2122788506519134377/photo/1",
+            "https://mobile.x.com/miriberkeley/status/2122788506519134377/analytics",
+            "https://x.com/i/status/2122788506519134377?s=20",
+            "https://twitter.com/i/web/status/2122788506519134377",
+            "https://fxtwitter.com/miriberkeley/status/2122788506519134377",
+            "https://vxtwitter.com/miriberkeley/status/2122788506519134377",
+        ]:
+            replayed = self.call(variant, "--no-notion", "--stdout", "-o", "tw-replay").stdout
+            self.assertEqual(replayed, tw_md, f"variant mismatch: {variant}")
+        self.assertEqual(len(calls("yt-dlp")), 4)
+        self.assertEqual(self.count_asr(), 2)
+
+        # 3. Generic HTTP(S) URLs: trackers stripped, query order canonicalized, meaningful params kept.
+        self.env["PATH"] = saved_path
+        gen_out = Path(
+            self.call(
+                "https://example.org/podcast?b=2&utm_source=rss&a=1&fbclid=fb1&gclid=g1&si=s1#t=10",
+                "--no-notion",
+                "-o",
+                "gen-out",
+            ).stdout.strip()
+        )
+        gen_ep_id = gen_out.stem
+        gen_md = (self.root / gen_out).read_text()
+        self.assertIn("Source: https://example.org/podcast?a=1&b=2", gen_md)
+        self.assertEqual(self.count_asr(), 3)
+        self.assertEqual(len(calls("yt-dlp")), 6)
+        self.assertEqual(calls("yt-dlp")[4][-1], "https://example.org/podcast?b=2&a=1")
+
+        self.env["PATH"] = ""
+        replayed_gen = self.call(
+            "https://example.org/podcast?a=1&b=2&utm_medium=social&ref_src=tw&ref_url=https%3A%2F%2Fx.com#frag",
+            "--no-notion",
+            "--stdout",
+            "-o",
+            "gen-replay",
+        ).stdout
+        self.assertEqual(replayed_gen, gen_md)
+        self.assertEqual(len(calls("yt-dlp")), 6)
+        self.assertEqual(self.count_asr(), 3)
+
+        # Distinct resource query params stay distinct episodes.
+        self.env["PATH"] = saved_path
+        other_gen_out = Path(
+            self.call(
+                "https://example.org/podcast?a=1&b=3",
+                "--no-notion",
+                "-o",
+                "gen-out-2",
+            ).stdout.strip()
+        )
+        self.assertNotEqual(other_gen_out.stem, gen_ep_id)
+        self.assertEqual(self.count_asr(), 4)
+        self.assertEqual(len(calls("yt-dlp")), 8)
+
+        # 4. Discovered metadata.webpage_url canonical alias resolves offline too.
+        alias_out = Path(
+            self.call(
+                "https://example.org/short-alias?utm_source=newsletter",
+                "--no-notion",
+                "-o",
+                "alias-out",
+            ).stdout.strip()
+        )
+        alias_md = (self.root / alias_out).read_text()
+        self.assertIn("Source: https://example.org/canonical-slug", alias_md)
+        self.assertEqual(self.count_asr(), 5)
+        self.assertEqual(len(calls("yt-dlp")), 10)
+
+        self.env["PATH"] = ""
+        replayed_alias = self.call(
+            "https://example.org/canonical-slug?fbclid=abc#section",
+            "--no-notion",
+            "--stdout",
+            "-o",
+            "alias-replay",
+        ).stdout
+        self.assertEqual(replayed_alias, alias_md)
+        self.assertEqual(len(calls("yt-dlp")), 10)
+        self.assertEqual(self.count_asr(), 5)
+
+        # 5. Clear urls/ completely and verify offline resolution via:
+        #    (a) pre-existing episodes/Youtube-... and episodes/Twitter-... known episode keys
+        #    (b) legacy raw URL alias with automatic canonical backfill.
+        for f in urls_dir.iterdir():
+            f.unlink()
+        self.assertEqual(list(urls_dir.iterdir()), [])
+
+        self.assertEqual(
+            self.call("https://youtu.be/5iSl7R6DtaE?si=brandnew", "--no-notion", "--stdout", "-o", "yt-known").stdout,
+            yt_md,
+        )
+        self.assertEqual(
+            self.call(
+                "https://twitter.com/i/web/status/2122788506519134377?s=20",
+                "--no-notion",
+                "--stdout",
+                "-o",
+                "tw-known",
+            ).stdout,
+            tw_md,
+        )
+
+        # Seed ONLY a legacy raw URL alias for the generic podcast episode.
+        legacy_raw = "https://example.org/podcast?b=2&a=1&utm_source=old_legacy"
+        legacy_hash = "189252b58c21877e6e4d9721b95ae73847dd027b9edf57b84c39b8319480b20f"
+        canonical_hash = "576706f71b8d21371a8aaa726b0bfaaa5bc6021bf28a37289e16809630e98769"
+        (urls_dir / legacy_hash).write_text(json.dumps(gen_ep_id))
+        self.assertFalse((urls_dir / canonical_hash).exists())
+
+        self.assertEqual(
+            self.call(legacy_raw, "--no-notion", "--stdout", "-o", "legacy-1").stdout,
+            gen_md,
+        )
+        self.assertTrue((urls_dir / canonical_hash).is_file())
+        self.assertEqual(
+            self.call(
+                "https://example.org/podcast?a=1&b=2&fbclid=after_backfill#top",
+                "--no-notion",
+                "--stdout",
+                "-o",
+                "legacy-2",
+            ).stdout,
+            gen_md,
+        )
+        self.assertEqual(len(calls("yt-dlp")), 10)
+        self.assertEqual(self.count_asr(), 5)
+
 if __name__ == "__main__":
     unittest.main()
