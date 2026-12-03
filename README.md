@@ -2,6 +2,38 @@
 
 把一集节目的 HTTP(S) 链接交给 yt-dlp，使用 ElevenLabs Scribe 做原语言转录与说话人分离，保存原始 JSON、带时间戳的 Markdown，并可发布到 Notion。可选用本机的 hymt 中英互译，再用 md2audio 朗读译文。pod2notion 从 PATH 启动这些独立的 CLI 进程，Notion 同步也通过 `nln api` 或 `ntn api` 完成。
 
+## 项目架构与设计边界
+
+> 以下是项目的目标架构（[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）。现有版本已实现主要下载、转录、渲染、翻译、音频合成与发布流程；以 Markdown 为阶段接口、取消公开说话人标注等调整尚待实现。下方使用说明描述当前版本的实际行为。
+
+pod2notion 是一个用 Rust 实现的、可断点续跑的媒体转录与转换工具。它遵循简单、可组合、可重放的设计原则，将专业任务委托给用户已经配置好的独立 CLI，不负责理解、评价或改写节目内容。
+
+```mermaid
+flowchart TD
+    U["节目 URL"] --> D["yt-dlp / FFmpeg"]
+    D --> A["ElevenLabs ASR"]
+    A --> R["不可变 ASR JSON、请求记录与时间轴"]
+    D -->|原生来源元数据| P["确定性 Rust 渲染与校验"]
+    R --> P
+    P --> M["原语言 Markdown"]
+    M -->|可选发布| N["Notion"]
+    M --> E["外部 Agent：阅读、分析、讨论"]
+    N --> E
+    M -->|可选翻译| H["hymt：已配置的翻译工具"]
+    H --> T["译文 Markdown"]
+    T -->|可选朗读| V["md2audio：已配置的 TTS 工具"]
+    V --> O["音频文件"]
+```
+
+- **原始证据与文本接口分离**：保留不可变的 ASR JSON、词级时间戳及请求记录；原语言 Markdown 是供人和 Agent 阅读、发布及翻译的统一文本产物。Notion 发布同一逻辑文档，不单独改写内容。
+- **Markdown 优先**：hymt 以已保存且通过校验的原语言 Markdown 为输入，必要时只提取正文并按确定性规则分块，保留原文定位与完整性信息，生成完整的译文 Markdown。md2audio 以译文 Markdown 为基础，确定性地提取需朗读的文本，避免朗读时间戳、段号、来源元数据与非语音事件。翻译与朗读均不需要先发布到 Notion，也不应分别从 ASR 重建另一份独立正文。
+- **不推断说话人身份**：目标默认 Markdown 与 Notion 不标注说话人姓名、角色或匿名 ID；保留 ASR 原生 diarization 作为内部元数据，可用于段落边界和可选多音色朗读。不需要语义推断或姓名映射。
+- **确定性与保真度**：保留全部转录正文、时间定位、段号覆盖和原生章节（若存在）。禁止自动纠错、摘要、润色、生成章节或其他语义加工；来源与派生版本应可验证，格式转换不能改变正文。
+- **成本与职责边界**：正常流程不调用通用文本 LLM，不引入 Agent 运行时或通用模型服务。翻译与 TTS 使用现有 hymt、md2audio 配置；本机调用 CLI 不等于其后端一定离线。外部 Agent 是产物的消费者，而不是生产流程的必需阶段。
+- **独立重放与缓存**：各阶段保存产物及必要的校验信息，后续阶段从已完成的上游产物恢复；改变导出格式或重新发布不得隐式触发收费 ASR。优先复用现有检查点机制，不引入新的工作流引擎、数据库或多余的中间格式。
+
+相关实现任务：[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)（取消公开说话人标注）、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)（职责边界）、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)（来源与保真度）、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)（原生章节边界）、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)（Markdown 阶段接口）。
+
 ## 安装
 
 Linux x86-64 和 ARM64 都可以用 mise 从 Git 安装。需要可用的 Git、Cargo、Rust 1.89 或更新版本，以及系统的 C 链接器。在启用 mise 的终端执行以下命令。首次安装会在本机编译。
