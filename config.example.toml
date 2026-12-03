@@ -12,3 +12,11 @@ model = "scribe_v3"
 # For the official --local server:
 # mode = "local"
 # endpoint = "http://127.0.0.1:8081"
+# [telegram.audio]
+# auto_compress = true
+# target_size_ratio = 0.98
+# codec = "aac"          # AAC-LC/M4A or "mp3"
+# mono = false           # Keep stereo during encoding
+# min_mono_kbps = 32
+# min_stereo_kbps = 64
+# max_kbps = 192

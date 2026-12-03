@@ -82,3 +82,23 @@ if [ -f reject ]; then echo '{"ok":false,"error_code":401,"description":"dummy"}
             .success()
     );
 }
+
+#[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+#[test]
+fn real_delivery_media() {
+    assert!(
+        Command::new("python3")
+            .args([
+                "tests/telegram_media.py",
+                env!("CARGO_BIN_EXE_pod2notion"),
+                if cfg!(feature = "telegram-bot") {
+                    "cloud"
+                } else {
+                    "local"
+                }
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}

@@ -552,7 +552,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
-        Action::Telegram { action } => telegram::run(action, &cfg.telegram),
+        Action::Telegram { action } => telegram::run(action, &cfg.telegram, &root),
         Action::Doctor => {
             let mut ok = true;
             for (name, flag) in [

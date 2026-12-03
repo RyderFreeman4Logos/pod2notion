@@ -1,3 +1,4 @@
+mod audio;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde::Deserialize;
@@ -12,6 +13,8 @@ use url::{Host, Url};
 pub enum Action {
     /// Verify the selected endpoint and print the bot ID and upload budget
     Check,
+    /// Prepare and list verified delivery files offline using the selected transport budget
+    PrepareAudio { source: std::path::PathBuf },
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -24,6 +27,7 @@ enum Mode {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    audio: audio::Policy,
     mode: Option<Mode>,
     endpoint: Option<String>,
     max_upload_bytes: Option<u64>,
@@ -174,10 +178,18 @@ impl Bot {
     }
 }
 
-pub fn run(action: Action, cfg: &Config) -> Result<()> {
-    let bot = Bot::connect(cfg)?;
+pub fn run(action: Action, cfg: &Config, root: &std::path::Path) -> Result<()> {
     match action {
-        Action::Check => println!("bot {} | upload budget {} bytes", bot.id()?, bot.budget),
+        Action::Check => {
+            let bot = Bot::connect(cfg)?;
+            println!("bot {} | upload budget {} bytes", bot.id()?, bot.budget);
+        }
+        Action::PrepareAudio { source } => {
+            let (_, budget) = cfg.transport()?;
+            for file in audio::prepare(&root.join("telegram/audio"), &source, budget, &cfg.audio)? {
+                println!("{}", file.display());
+            }
+        }
     }
     Ok(())
 }
