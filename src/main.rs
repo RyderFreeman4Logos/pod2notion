@@ -135,18 +135,51 @@ fn episode(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(ep)
 }
 fn locate(root: &Path, url: &str) -> Result<String> {
-    let alias = root.join("urls").join(hash(url.as_bytes()));
-    if alias.exists() {
-        return read(&alias);
+    let norm = url_norm::canonicalize_url(url)?;
+    let urls_dir = root.join("urls");
+    let canonical_alias = urls_dir.join(hash(norm.canonical.as_bytes()));
+    if canonical_alias.exists() {
+        return read(&canonical_alias);
     }
-    let m = media::discover(url)?;
+    if url != norm.canonical {
+        let raw_alias = urls_dir.join(hash(url.as_bytes()));
+        if raw_alias.exists() {
+            let id: String = read(&raw_alias)?;
+            if root
+                .join("episodes")
+                .join(&id)
+                .join("metadata.json")
+                .exists()
+            {
+                save(&canonical_alias, &id)?;
+            }
+            return Ok(id);
+        }
+    }
+    if let Some(known_id) = &norm.known_episode_key
+        && root
+            .join("episodes")
+            .join(known_id)
+            .join("metadata.json")
+            .exists()
+    {
+        save(&canonical_alias, known_id)?;
+        return Ok(known_id.clone());
+    }
+    let m = media::discover(&norm.fetch)?;
     let id = m.key();
     let ep = root.join("episodes").join(&id);
     let _lock = lock(&ep)?;
     if !ep.join("metadata.json").exists() {
         save(&ep.join("metadata.json"), &m)?;
     }
-    save(&alias, &id)?;
+    save(&canonical_alias, &id)?;
+    if let Ok(webpage_norm) = url_norm::canonicalize_url(&m.webpage_url)
+        && webpage_norm.canonical != norm.canonical
+    {
+        let webpage_alias = urls_dir.join(hash(webpage_norm.canonical.as_bytes()));
+        save(&webpage_alias, &id)?;
+    }
     Ok(id)
 }
 fn write_stdout(data: &[u8]) -> Result<()> {
@@ -564,5 +597,113 @@ fn main() -> std::process::ExitCode {
             eprintln!("pod2notion: {e:#}");
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_metadata(
+        root: &Path,
+        extractor_key: &str,
+        id: &str,
+        webpage_url: &str,
+    ) -> Result<String> {
+        let meta = media::Metadata {
+            extractor_key: extractor_key.into(),
+            id: id.into(),
+            title: "Sample".into(),
+            webpage_url: webpage_url.into(),
+            uploader: Some("Host".into()),
+            upload_date: Some("20261201".into()),
+            description: None,
+            chapters: None,
+        };
+        let key = meta.key();
+        save(
+            &root.join("episodes").join(&key).join("metadata.json"),
+            &meta,
+        )?;
+        Ok(key)
+    }
+
+    #[test]
+    fn locate_reuses_canonical_alias_legacy_raw_alias_and_known_episode_keys() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+
+        // 1. Pre-existing YouTube episode dir with empty urls/ resolves offline via known_episode_key
+        //    and backfills the canonical alias for every other variant.
+        let yt_key = write_metadata(
+            root,
+            "Youtube",
+            "5iSl7R6DtaE",
+            "https://www.youtube.com/watch?v=5iSl7R6DtaE",
+        )?;
+        assert_eq!(yt_key, "Youtube-5iSl7R6DtaE-be30ee9e0051");
+        assert_eq!(
+            locate(root, "https://youtu.be/5iSl7R6DtaE?si=abc&t=42")?,
+            yt_key
+        );
+        let yt_canonical_alias = root
+            .join("urls")
+            .join(hash(b"https://www.youtube.com/watch?v=5iSl7R6DtaE"));
+        assert!(yt_canonical_alias.exists());
+        assert_eq!(
+            locate(
+                root,
+                "https://m.youtube.com/shorts/5iSl7R6DtaE?feature=share"
+            )?,
+            yt_key
+        );
+
+        // 2. Pre-existing Twitter episode dir resolves offline across x.com/twitter.com variants.
+        let tw_key = write_metadata(
+            root,
+            "Twitter",
+            "2122788000832585728",
+            "https://x.com/miriberkeley/status/2122788000832585728",
+        )?;
+        assert_eq!(tw_key, "Twitter-2122788000832585728-5078b92febdb");
+        assert_eq!(
+            locate(
+                root,
+                "https://mobile.twitter.com/miriberkeley/status/2122788000832585728/video/1?s=20&t=xyz"
+            )?,
+            tw_key
+        );
+        assert!(
+            root.join("urls")
+                .join(hash(b"https://x.com/i/status/2122788000832585728"))
+                .exists()
+        );
+
+        // 3. Legacy raw URL alias resolves offline and backfills the canonical alias so reordered
+        //    or tracker-bearing variants resolve offline afterwards too.
+        let gen_key = write_metadata(
+            root,
+            "Generic",
+            "ep42",
+            "https://example.org/ep?episode=7&id=42",
+        )?;
+        let legacy_raw = "https://example.org/ep?id=42&utm_source=legacy&episode=7";
+        save(
+            &root.join("urls").join(hash(legacy_raw.as_bytes())),
+            &gen_key,
+        )?;
+        assert_eq!(locate(root, legacy_raw)?, gen_key);
+        let gen_canonical_alias = root
+            .join("urls")
+            .join(hash(b"https://example.org/ep?episode=7&id=42"));
+        assert!(gen_canonical_alias.exists());
+        assert_eq!(
+            locate(
+                root,
+                "https://example.org/ep?episode=7&fbclid=xyz&id=42#t=10"
+            )?,
+            gen_key
+        );
+        Ok(())
     }
 }

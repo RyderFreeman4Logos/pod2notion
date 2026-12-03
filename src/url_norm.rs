@@ -102,6 +102,8 @@ pub struct CanonicalUrl {
     pub canonical: String,
     /// Cleaned HTTP(S) URL passed to `yt-dlp` on a cache miss.
     pub fetch: String,
+    /// Deterministic `episodes/<key>` ID when platform media identity is known offline.
+    pub known_episode_key: Option<String>,
 }
 
 /// Returns true if `raw` begins with an `http://` or `https://` scheme (ignoring
@@ -286,6 +288,7 @@ pub fn canonicalize_url(raw: &str) -> Result<CanonicalUrl> {
         return Ok(CanonicalUrl {
             fetch: canonical.clone(),
             canonical,
+            known_episode_key: Some(crate::media::episode_key("Youtube", &id)),
         });
     }
 
@@ -295,7 +298,11 @@ pub fn canonicalize_url(raw: &str) -> Result<CanonicalUrl> {
             Some(handle) => format!("https://x.com/{handle}/status/{digits}"),
             None => canonical.clone(),
         };
-        return Ok(CanonicalUrl { canonical, fetch });
+        return Ok(CanonicalUrl {
+            canonical,
+            fetch,
+            known_episode_key: Some(crate::media::episode_key("Twitter", &digits)),
+        });
     }
 
     let fetch = parsed.to_string();
@@ -314,6 +321,7 @@ pub fn canonicalize_url(raw: &str) -> Result<CanonicalUrl> {
     Ok(CanonicalUrl {
         canonical: canonical_url.to_string(),
         fetch,
+        known_episode_key: None,
     })
 }
 
@@ -349,6 +357,12 @@ mod tests {
             let norm = canonicalize_url(raw)?;
             assert_eq!(norm.canonical, expected, "canonical mismatch for {raw}");
             assert_eq!(norm.fetch, expected, "fetch mismatch for {raw}");
+            assert_eq!(
+                norm.known_episode_key.as_deref(),
+                Some("Youtube-5iSl7R6DtaE-be30ee9e0051"),
+                "known_episode_key mismatch for {raw}"
+            );
+            assert_eq!(canonicalize_url(&norm.canonical)?, norm);
         }
         Ok(())
     }
@@ -391,6 +405,12 @@ mod tests {
                 norm.fetch, "https://x.com/miriberkeley/status/2122788506519134377",
                 "fetch for {raw}"
             );
+            assert_eq!(
+                norm.known_episode_key,
+                Some(crate::media::episode_key("Twitter", "2122788506519134377")),
+                "known_episode_key for {raw}"
+            );
+            assert_eq!(canonicalize_url(&norm.fetch)?.canonical, expected_canonical);
         }
 
         for raw in [
@@ -400,7 +420,19 @@ mod tests {
             let norm = canonicalize_url(raw)?;
             assert_eq!(norm.canonical, expected_canonical, "canonical for {raw}");
             assert_eq!(norm.fetch, expected_canonical, "fetch for {raw}");
+            assert_eq!(
+                norm.known_episode_key,
+                Some(crate::media::episode_key("Twitter", "2122788506519134377"))
+            );
         }
+
+        // Verify exact parity with a known cached Twitter episode key.
+        let known_tw =
+            canonicalize_url("https://twitter.com/miriberkeley/status/2122788000832585728?s=20")?;
+        assert_eq!(
+            known_tw.known_episode_key.as_deref(),
+            Some("Twitter-2122788000832585728-5078b92febdb")
+        );
         Ok(())
     }
 
@@ -414,6 +446,8 @@ mod tests {
         assert_eq!(a.canonical, "https://example.org/podcast?a=1&b=2");
         assert_eq!(b.canonical, a.canonical);
         assert_eq!(a.fetch, "https://example.org/podcast?b=2&a=1");
+        assert_eq!(a.known_episode_key, None);
+        assert_eq!(canonicalize_url(&a.fetch)?.canonical, a.canonical);
 
         let distinct = canonicalize_url("https://example.org/podcast?id=42&episode=7")?;
         let other = canonicalize_url("https://example.org/podcast?id=42&episode=8")?;
