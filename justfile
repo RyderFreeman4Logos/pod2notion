@@ -1,25 +1,26 @@
 set shell := ["bash", "-e", "-u", "-o", "pipefail", "-c"]
 
 export PATH := env("HOME") + "/.local/share/mise/shims:" + env("HOME") + "/.local/bin:" + env("PATH")
+_io_prefix := "ionice -c 3 nice -n 19"
 
 default: check
 
 check: fmt-check clippy deny test
 
 fmt:
-    cargo fmt --all
+    {{_io_prefix}} cargo fmt --all
 
 fmt-check:
-    cargo fmt --all -- --check
+    {{_io_prefix}} cargo fmt --all -- --check
 
 clippy:
-    cargo clippy --all-targets --locked -- -D warnings
+    {{_io_prefix}} cargo clippy --all-targets --locked -- -D warnings
 
 deny:
-    cargo deny -L error check
+    {{_io_prefix}} cargo deny -L error check
 
 test:
-    cargo test --locked
+    {{_io_prefix}} cargo test --locked
 
 check-branch:
     @branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"; \
