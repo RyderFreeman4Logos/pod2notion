@@ -1744,6 +1744,7 @@ mod tests {
 
     fn meta() -> Metadata {
         Metadata {
+            duration: None,
             extractor_key: "Example".into(),
             id: "ep1".into(),
             title: "Test Episode".into(),

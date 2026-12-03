@@ -890,6 +890,7 @@ mod tests {
             upload_date: Some("20261201".into()),
             description: None,
             chapters: None,
+            duration: None,
         };
         let asr_fp = format!("blake3:{}", "1".repeat(64));
         let segs = [

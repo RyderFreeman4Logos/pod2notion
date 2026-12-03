@@ -727,6 +727,7 @@ mod tests {
             upload_date: Some("20261201".into()),
             description: None,
             chapters: None,
+            duration: None,
         };
         let key = meta.key();
         save(
