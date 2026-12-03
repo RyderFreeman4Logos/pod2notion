@@ -24,6 +24,8 @@ def fail_once(name):
 
 if tool == "hymt":
     source = sys.stdin.read()
+    with (root / "hymt-inputs").open("a") as f:
+        print(json.dumps(source), file=f)
     if "second line" in source and (root/"lose-translation").exists():
         (root/"lose-translation").unlink()
         notice = "Translation incomplete. Untranslated original paragraphs were retained unchanged. Body line numbers below exclude this notice."
@@ -33,6 +35,17 @@ if tool == "hymt":
     Path(args[args.index("-o") + 1]).write_text(f"{lang} {source}")
     sys.exit(0)
 if tool == "md2audio":
+    assert args and args[0] == "synth", args
+    assert "--no-strip" in args, args
+    input_path = Path(args[-1])
+    assert input_path.is_file(), f"missing md2audio input: {input_path}"
+    if "--multi-speaker" in args:
+        assert "--speaker-config" in args and "--voice" not in args, args
+        cfg_path = Path(args[args.index("--speaker-config") + 1])
+        assert cfg_path.is_file(), f"missing speaker config: {cfg_path}"
+    else:
+        assert "--voice" in args and "--speaker-config" not in args, args
+        assert args[args.index("--voice") + 1], args
     (root/"audio-cache").write_text(os.environ.get("XDG_CACHE_HOME",""))
     target = Path(args[args.index("-o") + 1])
     target.write_bytes(b"fake mp3")
@@ -54,6 +67,11 @@ if tool == "yt-dlp":
             {"start_time": 0.0, "end_time": 5.0, "title": "Opening"},
             {"start_time": 5.0, "end_time": 11.0, "title": "Deep Dive"},
             {"start_time": 14.0, "end_time": 1400.0, "title": "Closing"},
+        ]
+    if (root / "markdown-contract").exists():
+        data["chapters"] = [
+            {"start_time": 0.0, "end_time": 40.0, "title": "Chapter Alpha <1>"},
+            {"start_time": 40.0, "end_time": 1400.0, "title": "Chapter Beta *2*"},
         ]
     if "--dump-single-json" not in args:
         Path("source.m4a").write_bytes(b"sample")
@@ -99,6 +117,22 @@ if tool == "elevenlabs":
             dict(text=text, start=start, end=end, speaker_id=speaker)
             for text, start, end, speaker in items
         ]
+        reply(dict(text="".join(w["text"] for w in words), words=words))
+    if (root / "markdown-contract").exists():
+        # 15 consecutive same-speaker segments (<700 chars, <2.5s gaps) merge into ONE compact-v2
+        # paragraph S00001–S00015 (proving hymt follows canonical compact paragraphs, not legacy 12-seg chunks).
+        items = [
+            (f"Seg{i + 1}.", i * 2.0, i * 2.0 + 0.4, "speaker_0")
+            for i in range(15)
+        ]
+        items.extend([
+            ("[indistinct background chatter]", 32.0, 34.0, "speaker_2"),
+            ('[laughing] "Don\'t" *never* skip `raw` <1>.', 41.0, 44.0, "speaker_0"),
+            ("Second speaker reply.", 46.0, 48.0, "speaker_1"),
+        ])
+        words = []
+        for text, start, end, speaker in items:
+            words.extend([dict(text=text, start=start, end=end, speaker_id=speaker), dict(text=" ")])
         reply(dict(text="".join(w["text"] for w in words), words=words))
     if (root / "split-speakers").exists():
         items = [

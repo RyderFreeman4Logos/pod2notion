@@ -320,27 +320,62 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
     } else {
         ensure!(r.recover_id.is_none(), "no outstanding ASR request");
     }
-    let t = export(&ep, &dir, id, &r.export)?;
-    let translated;
-    let (local_output, document) = if let Some(lang) = r.edition.translate {
-        translated = edition::generate(&t, &dir, &r.export.output_dir, id, lang, &r.edition)?;
-        (&translated.0, &translated.1)
+    let rev_name = format!("r{number}");
+    let mut result;
+    let document;
+    if let Some(lang) = r.edition.translate
+        && r.no_notion
+        && !r.export.granular
+        && r.export.format.unwrap_or(Format::Md) == Format::Md
+        && dir.join("transcript.original.md").is_file()
+    {
+        let asr_fp = asr::source_fingerprint(&dir, &plan)?;
+        let seg_fp = render::fingerprint(&render::segments(asr::replay(&dir, &plan)?)?)?;
+        let source = edition::SourceProvenance {
+            episode: id,
+            revision: &rev_name,
+            asr_fingerprint: &asr_fp,
+            segments_fingerprint: &seg_fp,
+        };
+        let (local_output, translated_doc) =
+            edition::generate(&source, &dir, &r.export.output_dir, lang, &r.edition)?;
+        let canonical_bytes = fs::read(dir.join("transcript.original.md"))?;
+        atomic(
+            &r.export.output_dir.join(format!("{id}.md")),
+            &canonical_bytes,
+        )?;
+        result = local_output.display().to_string();
+        document = translated_doc;
     } else {
-        (&t.path, &t.output)
-    };
-    let mut result = local_output.display().to_string();
-    if !r.no_notion {
-        match notion::Notion::connect() {
-            Ok(n) => {
-                let target = parent.as_deref().unwrap_or("workspace");
-                save(&dest, &target)?;
-                result = notion::publish(&n, &dir, target, id, &t)?;
+        let t = export(&ep, &dir, id, &r.export)?;
+        let translated;
+        let (local_output, doc_ref) = if let Some(lang) = r.edition.translate {
+            let source = edition::SourceProvenance {
+                episode: id,
+                revision: &rev_name,
+                asr_fingerprint: &t.doc.asr_fingerprint,
+                segments_fingerprint: &t.doc.segments_fingerprint,
+            };
+            translated = edition::generate(&source, &dir, &r.export.output_dir, lang, &r.edition)?;
+            (&translated.0, &translated.1)
+        } else {
+            (&t.path, &t.output)
+        };
+        result = local_output.display().to_string();
+        if !r.no_notion {
+            match notion::Notion::connect() {
+                Ok(n) => {
+                    let target = parent.as_deref().unwrap_or("workspace");
+                    save(&dest, &target)?;
+                    result = notion::publish(&n, &dir, target, id, &t)?;
+                }
+                Err(e) if e.is::<notion::Unavailable>() && parent.is_none() && !r.republish => {
+                    eprintln!("{e}; exported locally")
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) if e.is::<notion::Unavailable>() && parent.is_none() && !r.republish => {
-                eprintln!("{e}; exported locally")
-            }
-            Err(e) => return Err(e),
         }
+        document = doc_ref.clone();
     }
     if cfg.retain_audio == Some(false) {
         let audio: media::Audio = read(&ep.join("audio.json"))?;
