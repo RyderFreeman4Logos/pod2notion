@@ -278,6 +278,7 @@ impl Edition {
             ensure!(
                 self.local_tts
                     && !whole.is_empty()
+                    && !vol.ends_with('.')
                     && whole.len() <= 6
                     && frac.len() <= 2
                     && whole
@@ -659,15 +660,13 @@ pub fn generate(
         asr_fingerprint: canonical_doc.asr_fingerprint.clone(),
         segments_fingerprint: canonical_doc.segments_fingerprint.clone(),
     };
-    ensure_translation_source(&dir, &expected_source)?;
-
     let transcript_path = dir.join("transcript.md");
-    let markdown = if transcript_path.exists() {
+    let cached = if transcript_path.exists() {
         let saved = fs::read_to_string(&transcript_path).with_context(|| {
             format!("reading translated Markdown {}", transcript_path.display())
         })?;
         if render::legacy_translation(&saved, &canonical_doc, lang.code())? {
-            translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
+            None
         } else {
             let parsed = render::parse_translated_markdown(
                 &saved,
@@ -683,14 +682,15 @@ pub fn generate(
                     transcript_path.display()
                 )
             })?;
-            if translated_matches_canonical(&canonical_doc, &parsed) {
-                saved
-            } else {
-                translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
-            }
+            translated_matches_canonical(&canonical_doc, &parsed).then_some(saved)
         }
     } else {
-        translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
+        None
+    };
+    ensure_translation_source(&dir, &expected_source)?;
+    let markdown = match cached {
+        Some(saved) => saved,
+        None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0,
     };
 
     let filename = format!("{}.{}", source.episode, lang.code());
@@ -890,6 +890,7 @@ mod tests {
             upload_date: Some("20261201".into()),
             description: None,
             chapters: None,
+            duration: None,
         };
         let asr_fp = format!("blake3:{}", "1".repeat(64));
         let segs = [

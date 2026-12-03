@@ -33,6 +33,32 @@ printf 200
         assert!(String::from_utf8_lossy(&default.stderr).contains("unrecognized subcommand"));
         return;
     }
+    if cloud || local {
+        use std::os::unix::ffi::OsStringExt;
+        fs::write(
+            &config,
+            if cloud {
+                ""
+            } else {
+                "[telegram]\nmode='local'\nendpoint='http://127.0.0.1:8081'"
+            },
+        )
+        .unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_pod2notion"))
+            .current_dir(tmp.path())
+            .env_clear()
+            .env("HOME", tmp.path())
+            .env("PATH", tmp.path())
+            .env(
+                "POD2NOTION_TELEGRAM_TOKEN",
+                std::ffi::OsString::from_vec(b"42:private_marker\xff".to_vec()),
+            )
+            .args(["--config", "config.toml", "telegram", "check"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private_marker"));
+    }
     if cloud {
         assert!(String::from_utf8_lossy(&default.stdout).contains("50000000"));
         assert_eq!(

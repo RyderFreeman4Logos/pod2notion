@@ -1,4 +1,5 @@
 """Exercise the actual poller, multipart client, checkpoints and codecs against loopback."""
+from datetime import datetime, timedelta, timezone
 import email
 import email.policy
 import json
@@ -21,9 +22,27 @@ TOKEN = "42:fixture"
 ME = 17
 
 
-def update(n, text=URL, user=ME, chat=ME, kind="private"):
-    return dict(update_id=n, message=dict(text=text, chat=dict(type=kind, id=chat),
-                                          **{"from": dict(id=user, is_bot=False)}))
+OWNER = 71
+GROUP = -100017
+OTHER = "https://youtu.be/dQw4w9WgXcQ"
+THIRD = "https://youtu.be/abcdefghijk"
+BOT = "FixtureBot"
+
+
+def update(n, text=URL, user=ME, chat=ME, kind="private", message_id=None):
+    message = {"text": text, "chat": {"type": kind, "id": chat},
+               "from": {"id": user, "is_bot": False, "username": f"user{user}"}}
+    if message_id is not None:
+        message["message_id"] = message_id
+    return {"update_id": n, "message": message}
+
+
+def group(n, text=URL, user=23, chat=GROUP, kind="supergroup"):
+    return update(n, text, user, chat, kind, message_id=1000 + n)
+
+
+def dm(n, text):
+    return update(n, text, OWNER, OWNER, message_id=1000 + n)
 
 
 class Delivery(unittest.TestCase):
@@ -43,6 +62,13 @@ class Delivery(unittest.TestCase):
         self.poll_response = None
         self.media = []
         self.messages = []
+        self.wire = []
+        self.member = lambda chat: "creator"
+        self.delivery_status = lambda method, fields: 200
+        self.description = TOKEN
+        self.retry_after = lambda method: 0 if method == "getUpdates" else 1
+        self.chats = {ME}
+        self.top = ""
         self.reject = []
         self.requests = []
         self.errors = []
@@ -54,6 +80,7 @@ class Delivery(unittest.TestCase):
         self.data = self.root / "data"
         self.state = self.data / "telegram/bots/42"
         self.config = self.root / "config.toml"
+        self.explicit_config = True
         self.env = {k: os.environ[k] for k in ["TMPDIR", "TMP", "TEMP"] if k in os.environ}
         self.env.update(HOME=tmp.name, PATH=str(self.bin), MOCK_ROOT=tmp.name,
                         POD2NOTION_TELEGRAM_TOKEN=TOKEN, NO_PROXY="*", no_proxy="*")
@@ -84,20 +111,31 @@ class Delivery(unittest.TestCase):
                                   p.get_payload(decode=True) for p in msg.iter_parts()}
                     else:
                         fields = json.loads(body or b"{}")
+                    case.wire.append((method, fields))
                     status = 200
                     if method == "getMe":
-                        result = {"id": 42}
+                        result = {"id": 42, "username": BOT}
                     elif method == "getUpdates":
                         case.assertEqual(fields["allowed_updates"], ["message"])
                         if case.poll_response:
                             status, result = case.poll_response(fields["offset"])
                         else:
-                            result = case.updates[:fields["limit"]]
+                            result = [u for u in case.updates if u["update_id"] >= fields["offset"]][:fields["limit"]]
+                    elif method == "getChatMember":
+                        case.assertEqual(fields["user_id"], OWNER)
+                        member = case.member(fields["chat_id"])
+                        if isinstance(member, int):
+                            status, result = member, None
+                        else:
+                            result = {"status": member, "user": {"id": OWNER}}
                     else:
-                        case.assertEqual(int(fields["chat_id"]), ME)
+                        chat = int(fields["chat_id"])
+                        case.assertIn(chat, case.chats)
+                        status = case.delivery_status(method, fields)
                         case.assertIn(fields["protect_content"], [True, b"true"])
                         if method == "sendMessage":
-                            case.messages.append(fields["text"])
+                            if status == 200:
+                                case.messages.append(fields["text"])
                             result = {}
                         else:
                             key = {"sendAudio":"audio", "sendDocument":"document"}[method]
@@ -120,11 +158,11 @@ class Delivery(unittest.TestCase):
                                 if case.interrupt == stage:
                                     case.interrupt = None
                                     os.kill(case.process.pid, signal.SIGKILL)
-                            result = {"chat":{"id": ME}, key:{"file_id": f"fid{len(case.media)}"}}
+                            result = {"chat":{"id": chat}, key:{"file_id": f"fid{len(case.media)}"}}
                     reply = {"ok":True, "result":result}
                     if status != 200:
-                        reply = {"ok":False, "error_code":status, "description":TOKEN,
-                                 "parameters":{"retry_after":0 if method == "getUpdates" else 1}}
+                        reply = {"ok":False, "error_code":status, "description":case.description,
+                                 "parameters":{"retry_after":case.retry_after(method)}}
                     payload = b"proxy limit" if status == 413 else json.dumps(reply).encode()
                     self.send_response(status)
                     self.send_header("Content-Length", str(len(payload)))
@@ -148,7 +186,22 @@ class Delivery(unittest.TestCase):
 import subprocess, sys
 data = sys.stdin.read()
 assert data.startswith('url = "{expected}/bot{TOKEN}/')
-assert all({TOKEN!r} not in s for s in sys.argv)
+# Only static transport switches may appear in the public process arguments.
+args = sys.argv[1:]
+fixed = ["--disable"]
+if {MODE!r} == "local":
+    fixed += ["--noproxy", "*"]
+assert args[:len(fixed)] == fixed
+opts = args[len(fixed):]
+assert opts.pop(0) == "--silent" and opts.pop(0) == "--globoff"
+pairs = dict(zip(opts[::2], opts[1::2], strict=True))
+assert len(opts) == 14
+assert pairs.pop("--max-time") == ("900" if '\\nform = ' in data else "60")
+assert pairs == {{"--proto":"=http,https", "--connect-timeout":"10",
+                 "--max-filesize":"4194304", "--write-out":r"\\n%{{http_code}}",
+                 "--request":"POST", "--config":"-"}}
+assert {TOKEN!r} not in str(args)
+
 raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
     input=data.replace({expected!r},{self.origin!r},1).encode()).returncode)
 """)
@@ -162,12 +215,15 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         return [r for r in self.calls() if r[:3] == ["elevenlabs","speech-to-text","convert"]
                 and "--dry-run" not in r]
 
-    def poll(self, *updates, expected=0, continuous=False):
-        self.updates = list(updates)
-        self.config.write_text(f"[telegram]\nmode='{MODE}'\nallowed_users=[17]\n"
+    def write_config(self):
+        self.config.write_text(self.top + f"[telegram]\nmode='{MODE}'\nallowed_users=[17]\n"
                                f"allowed_chats=[{self.chat_allow}]\nmax_upload_bytes={self.cap}\n"
                                + (f"endpoint='{self.origin}'\n" if MODE == "local" else "")
                                + self.extra)
+
+    def poll(self, *updates, expected=0, continuous=False):
+        self.updates = list(updates)
+        self.write_config()
         args = [] if continuous else ["--once"]
         p = self.call("telegram", "run", *args, expected=expected)
         self.assertEqual(self.errors, [])
@@ -175,10 +231,16 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         return p
 
     def call(self, *args, expected=0):
-        self.process = subprocess.Popen([APP, "--config", self.config, "--data-dir", self.data, *args],
+        flags = ["--config", self.config] if self.explicit_config else []
+        self.process = subprocess.Popen([APP, *flags, "--data-dir", self.data, *args],
                                         cwd=self.root, env=self.env, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
-        stdout, stderr = self.process.communicate(timeout=60)
+        try:
+            stdout, stderr = self.process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate()
+            raise
         p = subprocess.CompletedProcess(args, self.process.returncode, stdout, stderr)
         self.assertEqual(p.returncode, expected, p.stderr)
         return p
@@ -230,27 +292,35 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.assertEqual(len(self.paid()), 1)
 
     def test_resend_after_idle_and_replay_before_cursor_commit(self):
-        self.poll(update(700))
+        self.poll(update(700, message_id=5000))
         cursor = self.state/"offset"
         # A new sequence can even start with the same ID as a completed job.
         saved = json.loads(cursor.read_text())
         saved["received_at"] -= 8*24*3600
         cursor.write_text(json.dumps(saved))
+        offsets = []
         def after_idle(offset):
-            self.assertEqual(offset, 0)
-            return 200, [update(700, "/resend " + URL)]
+            offsets.append(offset)
+            if offset == 0:
+                return 200, [update(700, "/resend " + URL, message_id=5001)]
+            self.assertEqual(offset, 701)
+            self.assertEqual(self.wire[-1][1]["limit"], 1)
+            self.assertEqual(self.wire[-1][1]["timeout"], 0)
+            # The confirming request must not process or acknowledge this reply.
+            return 200, [update(701, "/resend " + URL, message_id=5002)]
         self.poll_response = after_idle
         self.poll()
+        self.assertEqual(offsets, [0, 701])
         self.assertEqual(len(self.media), 8)
         self.assertTrue(all(isinstance(m[2], str) for m in self.media[4:]))
 
         # Restore the cursor from before an accepted command, leaving its durable job untouched.
         before_ack = cursor.read_bytes()
         self.poll_response = None
-        self.poll(update(701, "/resend " + URL))
+        self.poll(update(701, "/resend " + URL, message_id=5002))
         self.assertEqual(len(self.media), 12)
         cursor.write_bytes(before_ack)
-        self.poll(update(701, "/resend " + URL))
+        self.poll(update(701, "/resend " + URL, message_id=5002))
         self.assertEqual(len(self.media), 12)
         self.assertEqual(len(self.paid()), 1)
 
@@ -318,8 +388,12 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.poll(update(4, "/resend " + URL))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(len(self.paid()), 1)
-        self.assertEqual(len(self.media[n:]), n)
-        self.assertTrue(all(isinstance(m[2], str) for m in self.media[n:]))
+        resent = self.media[n:]
+        self.assertEqual([m[0] for m in resent], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        self.assertIsInstance(resent[0][2], bytes)
+        self.assertIn("(1/1)", resent[0][1])
+        self.assertTrue(all(isinstance(m[2], str) for m in resent[1:]))
+        self.assertEqual(self.job()["smaller"], [])
         self.assertEqual(len(list((self.state/"jobs").glob("*.json"))), 1)
 
     def test_stage_failures_unknown_asr_and_retention(self):
@@ -327,8 +401,11 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         (self.root/"lose-asr").touch()
         self.poll(update(1))
         self.assertEqual(self.job()["stage"], "ASR")
+        reservation = self.ledger()
+        self.assertEqual(sum(map(len, reservation.values())), 1)
         self.poll(update(2, "/resume " + URL))
         self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(self.ledger(), reservation)
         ep = next((self.data/"episodes").iterdir())
         self.call("resume", ep.name, "--recover-id", "fixture", "--no-notion")
         (ep/"download/source.m4a").unlink()
@@ -345,6 +422,7 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.assertEqual(len(self.paid()), 1)
 
     def test_killed_after_remote_accept_and_optional_publication(self):
+        self.top = "retain_audio=false\n"
         self.extra = f'notion_parent="page:{"1"*32}"\nmax_queued=1\nmax_jobs=1\n'
         (self.root/"pages").write_text(json.dumps({"1"*32: {"id":"1"*32}}))
         self.interrupt = "Transcript"
@@ -360,7 +438,15 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.assertEqual(self.job()["stage"], "publication")
         self.assertEqual(self.job()["status"], "Failed")
         (self.bin/"ntn").symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        source = next((self.data/"episodes").glob("*/download/source.m4a"))
+        def publication(method, fields):
+            if method == "sendMessage" and fields["text"].startswith("https://notion.so/"):
+                self.assertTrue(source.is_file())
+                self.assertEqual(self.job()["status"], "Pending")
+            return 200
+        self.delivery_status = publication
         result = self.poll(update(2, "/resume " + URL))
+        self.assertFalse(source.exists())
         self.assertEqual(self.job()["status"], "Done", result.stderr)
         self.assertTrue(self.messages[-1].startswith("https://notion.so/"))
         self.assertEqual(len(self.media), 5)
@@ -431,6 +517,435 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.job()["status"], "Failed")
         self.assertEqual(len(self.media), sent)
         self.assertEqual(len(self.paid()), 1)
+
+
+    def groups(self, settings=""):
+        self.extra = f"owner_user_id={OWNER}\nallow_owner_groups=true\n" + settings
+        self.chats.update((OWNER, GROUP))
+
+    def jobs(self):
+        return [json.loads(p.read_text()) for p in (self.state/"jobs").glob("*.json")]
+
+    def ledger(self):
+        path = self.state/"ledger.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def downloads(self):
+        return [r for r in self.calls() if r[0] == "yt-dlp" and "--dump-single-json" not in r]
+
+    def test_group_admission_threading_and_publication_privacy(self):
+        self.groups(f'notion_parent="page:{"1"*32}"\n')
+        denied = {GROUP-1: "administrator", GROUP-2: "member", GROUP-3: 400, GROUP-4: 403}
+        self.member = lambda chat: denied.get(chat, "creator")
+        self.poll(*(group(i, chat=c) for i, c in enumerate(denied, 1)),
+                  group(5, kind="channel"), group(6, f"/pod@AnotherBot {URL}"))
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(self.messages, [])
+        self.assertEqual(self.calls(), [])
+        self.assertEqual([f["chat_id"] for m,f in self.wire if m=="getChatMember"], list(denied))
+        self.poll(group(7, f"/pod@fixturebot\n  {URL}", kind="group"))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+        self.assertFalse(any(r[0] == "ntn" for r in self.calls()))
+        delivered = [(m,f) for m,f in self.wire if m in ("sendAudio","sendDocument","sendMessage")]
+        self.assertTrue(delivered)
+        for _, fields in delivered:
+            self.assertEqual(int(fields["chat_id"]), GROUP)
+            reply = fields.get("reply_parameters")
+            if isinstance(reply, bytes):
+                reply = json.loads(reply)
+            self.assertEqual(reply["message_id"] if reply else int(fields["reply_to_message_id"]), 1007)
+        self.assertFalse(any("notion.so" in text for text in self.messages))
+
+    def test_owner_groups_require_explicit_opt_in(self):
+        self.extra = f"owner_user_id={OWNER}\n"
+        self.poll(group(1))
+        self.assertFalse(self.jobs())
+        self.assertFalse(self.calls())
+        self.assertFalse(self.messages)
+        self.extra = "allow_owner_groups=true\n"
+        failed = self.poll(group(2), expected=1)
+        self.assertIn("owner_user_id", failed.stderr)
+        self.assertFalse(self.jobs())
+
+    def test_budget_edit_before_submission_requotes_measured_audio(self):
+        self.groups("daily_budget_usd=10\nasr_usd_per_hour=3600\n")
+        (self.root/"metadata-duration").write_text("2")
+        def tighten(method, fields):
+            if method == "sendAudio":
+                self.config.write_text(self.config.read_text().replace("daily_budget_usd=10", "daily_budget_usd=0"))
+            return 200
+        self.delivery_status = tighten
+        self.poll(group(1))
+        self.assertEqual(self.job()["status"], "AwaitingOwnerApproval")
+        self.assertEqual(len(self.paid()), 0)
+        self.assertAlmostEqual(self.job()["quoted_usd"], 4, delta=.1)
+        self.assertFalse(any(self.ledger().values()))
+
+    def test_estimate_larger_than_approved_quote_pauses_again(self):
+        self.groups("daily_budget_usd=0\nasr_usd_per_hour=3600\n")
+        (self.root/"metadata-duration").write_text("2")
+        self.poll(group(1))
+        previous = self.job()["ticket"]
+        self.poll(dm(2, "/approve " + previous))
+        current = self.job()
+        self.assertEqual(current["status"], "AwaitingOwnerApproval")
+        self.assertNotEqual(current["ticket"], previous)
+        self.assertAlmostEqual(current["quoted_usd"], 4, delta=.1)
+        self.assertEqual(len(self.paid()), 0)
+        self.poll(dm(3, "/approve " + current["ticket"]))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_group_revoked_before_bill(self):
+        self.groups()
+        checks = []
+        def membership(chat):
+            self.assertEqual(chat, GROUP)
+            # Transfer ownership after the worker has delivered the original, before ASR.
+            after_delivery = any(row[0] == "OriginalAudio" for row in self.media)
+            checks.append(after_delivery)
+            return "member" if after_delivery else "creator"
+        self.member = membership
+        self.poll(group(1))
+        self.assertFalse(checks[0])
+        self.assertTrue(checks[-1])
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.paid(), [])
+        self.assertFalse(any(self.ledger().values()))
+
+    def test_pending_quota_and_metadata_confirmation(self):
+        self.groups()
+        (self.root/"metadata-duration").write_text("10801")
+        self.poll(group(1), group(2, OTHER), group(3, THIRD), group(4, THIRD, user=24))
+        jobs = self.jobs()
+        self.assertCountEqual([j["user"] for j in jobs], [23, 23, 24])
+        self.assertTrue(all(j["status"] == "AwaitingConfirm" for j in jobs))
+        self.assertEqual(self.downloads(), [])
+        self.assertEqual(self.paid(), [])
+        self.assertTrue(any("queue" in text.lower() for text in self.messages))
+        ticket = next(j["ticket"] for j in jobs if j["update"] == 1)
+        prompt = next(s for s in self.messages if f"/confirm {ticket}" in s)
+        self.assertIn(f"/cancel {ticket}", prompt)
+        self.assertIn("$", prompt)
+        self.poll(group(5, f"/confirm {ticket}", user=24))
+        self.assertEqual(self.downloads(), [])
+        self.poll(group(6, f"/confirm {ticket}"))
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(next(j["status"] for j in self.jobs() if j["update"]==1), "Done")
+        another = next(j for j in self.jobs() if j["update"] == 2)
+        self.poll(group(7, "/cancel " + another["ticket"]))
+        self.assertEqual(next(j["stage"] for j in self.jobs() if j["update"]==2), "cancelled")
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_exact_duration_expiry_and_owner_self_request(self):
+        self.groups("confirm_over_secs=2\ndaily_budget_usd=0\n")
+        # Metadata predicts a short episode. The real fixture probes as four seconds.
+        (self.root/"metadata-duration").write_text("1")
+        self.poll(dm(1, URL))
+        self.assertEqual(self.job()["status"], "AwaitingConfirm")
+        self.assertTrue(self.downloads())
+        self.assertFalse(self.paid())
+        path = next((self.state/"jobs").glob("*.json"))
+        job = self.job()
+        self.assertGreater(job["expires"], time.time())
+        old = job["ticket"]
+        job["expires"] = int(time.time()) - 1
+        path.write_text(json.dumps(job))
+        self.poll(dm(2, "/confirm " + old))
+        self.assertEqual(self.job()["stage"], "expired")
+        self.assertFalse(self.paid())
+        self.poll(dm(3, "/resume " + URL))
+        ticket = self.job()["ticket"]
+        self.assertTrue(ticket and ticket != old)
+        self.poll(dm(4, "/confirm " + ticket))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+        self.assertTrue(any(self.ledger().values()))
+
+    def test_owner_approval_identity_and_cache(self):
+        self.groups("daily_budget_usd=0\n")
+        (self.root/"metadata-duration").write_text("14400")
+        self.poll(group(1))
+        job = self.job()
+        self.assertEqual(job["status"], "AwaitingOwnerApproval")
+        ticket = job["ticket"]
+        prompts = {f["chat_id"]: f["text"] for m,f in self.wire if m=="sendMessage"}
+        self.assertIn("budget", prompts[GROUP].lower())
+        for method, fields in self.wire:
+            if method != "sendMessage":
+                continue
+            if fields["chat_id"] == GROUP:
+                self.assertEqual(fields["reply_parameters"]["message_id"], 1001)
+            else:
+                self.assertNotIn("reply_parameters", fields)
+        for value in ("/approve " + ticket, "/reject " + ticket, "YouTube Episode", "user23", "$"):
+            self.assertIn(value, prompts[OWNER])
+        self.assertNotIn("/confirm", prompts[GROUP])
+        cmd = f"/approve {ticket}"
+        anon = group(2, cmd, user=1087968824)
+        anon["message"]["from"].update(is_bot=True, username="GroupAnonymousBot")
+        anon["message"]["sender_chat"] = {"id": GROUP}
+        counts = len(self.messages)
+        self.poll(anon, group(3, cmd), update(4, cmd, user=23, chat=OWNER),
+                  group(5, f"/confirm {ticket}"))
+        self.assertTrue(any("private" in s.lower() or "dm" in s.lower() for s in self.messages[counts:]))
+        self.assertEqual(self.job()["status"], "AwaitingOwnerApproval")
+        self.assertEqual(self.downloads(), [])
+        self.assertEqual(self.paid(), [])
+        self.poll(dm(6, "/reject " + ticket))
+        self.assertEqual(self.job()["stage"], "cancelled")
+        self.assertFalse(any(self.ledger().values()))
+        self.poll(group(7, "/resume " + URL))
+        ticket = self.job()["ticket"]
+        self.poll(dm(8, "/approve " + ticket))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+        ledger = self.ledger()
+        self.assertEqual(sum(len(parts) for parts in ledger.values()), 1)
+        # Same episode, new private requester: neither duration nor budget needs approval.
+        self.poll(update(9))
+        self.assertEqual([j["status"] for j in self.jobs()], ["Done", "Done"])
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(self.ledger(), ledger)
+
+    def test_local_daily_budget_and_durable_ledger(self):
+        self.groups("daily_budget_usd=6\nasr_usd_per_hour=3600\n")
+        utc = datetime.now(timezone.utc)
+        # Force a different date from UTC without changing the host clock.
+        hours = 14 if utc.hour >= 10 else -12
+        self.env["TZ"] = "LCL-14" if hours == 14 else "LCL+12"
+        zone = timezone(timedelta(hours=hours))
+        self.poll(dm(1, URL))
+        ledger = self.ledger()
+        self.assertEqual(len(ledger), 1)
+        day, parts = next(iter(ledger.items()))
+        self.assertIn(day, (utc.astimezone(zone).date().isoformat(), datetime.now(zone).date().isoformat()))
+        self.assertEqual(len(parts), 1)
+        self.assertAlmostEqual(next(iter(parts.values())), 4, delta=.1)
+        self.poll(group(2, OTHER))
+        job = next(j for j in self.jobs() if j["chat"] == GROUP)
+        self.assertEqual(job["status"], "AwaitingOwnerApproval")
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(self.ledger(), ledger)
+        yesterday = (datetime.fromisoformat(day) - timedelta(days=1)).date().isoformat()
+        (self.state/"ledger.json").write_text(json.dumps({yesterday:parts}))
+        self.poll(group(3, THIRD))
+        self.assertEqual(len(self.paid()), 2)
+        ledger = self.ledger()
+        self.assertEqual(ledger[yesterday], parts)
+        self.assertEqual(len(ledger[day]), 1)
+        self.poll(group(4, "/resend " + THIRD))
+        self.assertEqual(self.ledger(), ledger)
+        self.assertEqual(len(self.paid()), 2)
+
+    def test_definitive_asr_rejection_releases_reservation(self):
+        self.groups("asr_usd_per_hour=3600\ndaily_budget_usd=5\n")
+        tools = self.root/"reject-once"
+        tools.mkdir()
+        cli = tools/"elevenlabs"
+        delegate = str(self.bin/"elevenlabs")
+        cli.write_text(f"""#!{sys.executable}
+import os, sys
+from pathlib import Path
+root = Path(os.environ["MOCK_ROOT"])
+if "--dry-run" not in sys.argv and not (root/"rejection-ledger").exists():
+    ledger = next((root/"data/telegram/bots").glob("*/ledger.json"))
+    (root/"rejection-ledger").write_bytes(ledger.read_bytes())
+    print("Error: HTTP 422 invalid request", file=sys.stderr)
+    sys.exit(1)
+os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
+""")
+        cli.chmod(0o700)
+        self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
+        self.poll(group(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        reserved = json.loads((self.root/"rejection-ledger").read_text())
+        self.assertEqual(sum(map(len, reserved.values())), 1)
+        self.assertFalse(any(self.ledger().values()))
+        self.poll(group(2, "/resume " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.ledger(), reserved)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_hot_reload_xdg_keeps_last_valid_policy_in_same_process(self):
+        xdg = self.root/"xdg"
+        self.config = xdg/"pod2notion/config.toml"
+        self.config.parent.mkdir(parents=True)
+        self.env["XDG_CONFIG_HOME"] = str(xdg)
+        self.explicit_config = False
+        self.groups("max_queued=2\n")
+        marker = "private-config-marker"
+        phases = []
+
+        def response(offset):
+            phases.append((self.process.pid, self.wire[-1][1]["limit"]))
+            phase = len(phases)
+            if phase == 1:
+                # Edit while getUpdates is blocked, before this batch is accepted.
+                self.groups("max_queued=1\ndaily_budget_usd=0\n")
+                self.top = 'data_dir="different-root"\n'
+                self.write_config()
+                text = self.config.read_text()
+                if MODE == "cloud":
+                    text = text.replace("mode='cloud'", "mode='local'\nendpoint='http://127.0.0.1:1'")
+                else:
+                    text = text.replace("mode='local'", "mode='cloud'").replace(f"endpoint='{self.origin}'", "")
+                self.config.write_text(text)
+                return 200, [group(1)]
+            if phase == 2:
+                self.assertEqual(self.job()["status"], "AwaitingOwnerApproval")
+                self.config.write_text(f"[telegram]\ndaily_budget_usd='{marker}\n")
+            elif phase == 3:
+                self.groups("max_queued=2\ndaily_budget_usd=nan\n")
+                self.write_config()
+            elif phase == 4:
+                self.config.unlink()
+            elif phase == 5:
+                # A complete valid edit recovers after parse, validation and read errors.
+                self.groups("max_queued=3\n")
+                self.write_config()
+                return 200, [group(25, OTHER)]
+            else:
+                return 503, []
+            # Retained group and owner policy remains observable during each invalid phase.
+            return 200, [dm(phase + 20, "/budget")]
+
+        self.poll_response = response
+        result = self.poll(continuous=True, expected=1)
+        self.assertEqual([n for _,n in phases], [2, 1, 1, 1, 1, 3])
+        self.assertEqual(len({pid for pid,_ in phases}), 1)
+        self.assertEqual(self.requests.count("getMe"), 1)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertCountEqual([j["status"] for j in self.jobs()], ["AwaitingOwnerApproval", "Done"])
+        budget = [f["text"] for m,f in self.wire if m=="sendMessage" and f["chat_id"]==OWNER and "/approve" not in f["text"]]
+        self.assertEqual(len(budget), 3)
+        self.assertTrue(all("$0.00" in text and "$3.00" not in text for text in budget))
+        self.assertFalse((self.root/"different-root").exists())
+        self.assertIn("restart", result.stderr.lower())
+        self.assertIn("reload", result.stderr.lower())
+        self.assertNotIn(marker, result.stderr)
+
+    def test_later_part_413_resume_and_resend_with_new_budget(self):
+        self.cap = 14000
+        def reject_second(method, fields):
+            if method == "sendAudio" and b"OriginalAudio (2/" in fields.get("caption", b""):
+                return 413
+            return 200
+        self.delivery_status = reject_second
+        self.poll(update(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(len(self.media), 1)
+        self.assertIn("OriginalAudio (1/", self.media[0][1])
+        self.assertFalse(self.paid())
+        self.delivery_status = lambda *_: 200
+        self.poll(update(2, "/resume " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        originals = [m[1] for m in self.media if m[0]=="OriginalAudio"]
+        self.assertGreater(len(originals), 1)
+        self.assertEqual(len(set(originals)), len(originals))
+        self.assertEqual(len(self.paid()), 1)
+        # A later-part failure during a resend also needs a clean start at the new budget.
+        def reject_second_again(method, fields):
+            caption = fields.get("caption", "")
+            if isinstance(caption, bytes):
+                caption = caption.decode()
+            return 413 if "OriginalAudio (2/" in caption else 200
+        self.delivery_status = reject_second_again
+        self.poll(update(3, "/resend " + URL))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.cap = 12000
+        self.delivery_status = lambda *_: 200
+        before = len(self.media)
+        self.poll(update(4, "/resend " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        resent = self.media[before:]
+        self.assertIn("OriginalAudio (1/", resent[0][1])
+        self.assertTrue(all(len(m[2]) <= self.cap for m in resent if isinstance(m[2], bytes)))
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_expired_file_id_falls_back_only_on_bad_request(self):
+        self.poll(update(1))
+        def expired(method, fields):
+            if isinstance(fields.get("document"), str):
+                caption = fields["caption"]
+                return 400 if " Transcript " in caption else 403
+            return 200
+        self.delivery_status = expired
+        before = len(self.wire)
+        self.poll(update(2, "/resend " + URL))
+        self.assertEqual(self.job()["status"], "Failed")
+        docs = [f["document"] for m,f in self.wire[before:] if m=="sendDocument"]
+        self.assertEqual([type(d) for d in docs], [str, bytes, str])
+        self.assertIn(b"END OF TRANSCRIPT", docs[1])
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_oversize_document_gives_size_guidance_before_cached_id_fallback(self):
+        self.poll(update(1))
+        self.description = "Bad Request: file is too big"
+        self.reject = [("Transcript", 400)]
+        before = len(self.wire)
+        self.poll(update(2, "/resend " + URL))
+        self.assertEqual(self.job()["stage"], "Transcript upload")
+        self.assertEqual(self.job()["status"], "Failed")
+        docs = [f["document"] for m, f in self.wire[before:] if m == "sendDocument"]
+        self.assertEqual(len(docs), 1)
+        self.assertIsInstance(docs[0], str)
+        guidance = self.messages[-1].lower()
+        self.assertIn("increase", guidance)
+        self.assertIn("/resume", guidance)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_failure_notice_is_retried_without_blocking_queue(self):
+        (self.root/"lose-audio").touch()
+        def unavailable(method, fields):
+            return 503 if method=="sendMessage" and "Failed at" in fields["text"] else 200
+        self.delivery_status = unavailable
+        self.poll(update(1), update(2, OTHER))
+        self.assertCountEqual([j["status"] for j in self.jobs()], ["Failed","Done"])
+        failed = next(j for j in self.jobs() if j["status"]=="Failed")
+        self.assertTrue(failed["notice"])
+        self.assertEqual(self.messages, [])
+        self.assertEqual(len(self.paid()), 2)
+        self.delivery_status = lambda *_: 200
+        self.poll()
+        self.assertEqual(self.messages, [failed["notice"]])
+        self.poll()
+        self.assertEqual(self.messages, [failed["notice"]])
+        self.assertEqual(len(self.paid()), 2)
+
+    def test_consecutive_429_returns_without_final_sleep(self):
+        attempts = []
+        def limited(offset):
+            attempts.append(time.monotonic())
+            return 429, []
+        self.poll_response = limited
+        self.retry_after = lambda _: 0 if len(attempts)==1 else 30
+        self.poll(expected=1)
+        self.assertEqual(len(attempts), 2)
+        self.assertLess(time.monotonic() - attempts[-1], 5)
+        self.assertFalse(self.paid())
+
+    def test_stale_unconfirmed_resend_after_cursor_epoch_change(self):
+        self.poll(update(10, message_id=100))
+        resend = update(11, "/resend " + URL, message_id=101)
+        def fail_ack(offset):
+            if offset == 11:
+                return 200, [resend]
+            self.assertEqual(offset, 12)
+            self.assertEqual(self.wire[-1][1]["limit"], 1)
+            return 503, []
+        self.poll_response = fail_ack
+        self.poll(expected=1)
+        cursor = self.state/"offset"
+        saved = json.loads(cursor.read_text())
+        saved["received_at"] -= 8*24*3600
+        cursor.write_text(json.dumps(saved))
+        self.poll_response = None
+        self.poll(resend)
+        self.assertEqual(len(self.media), 8)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertFalse(any("Already recorded" in s for s in self.messages))
 
 
 if __name__ == "__main__":

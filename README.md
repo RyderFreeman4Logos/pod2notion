@@ -171,10 +171,16 @@ just check
 等价于依次执行：
 
 ```sh
-cargo fmt --check
+cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo deny -L error check
 cargo test --locked
+for feature in telegram-bot telegram-tdlib; do
+  cargo clippy --locked --all-targets --no-default-features --features "$feature" -- -D warnings
+  cargo test --locked --no-default-features --features "$feature" --test telegram
+done
+cargo clippy --locked --all-targets --no-default-features -- -D warnings
+cargo test --locked --no-default-features
 ```
 
 仓库使用 `lefthook.yml` 在 `pre-commit` 与 `pre-push` 自动执行分支保护与上述全部门禁。
@@ -204,7 +210,7 @@ The optional settings in `[telegram.audio]` control the target ratio, codec, cha
 
 ### Run a private delivery bot
 
-Inject the BotFather token into the process environment and configure both numeric allowlists. For a direct conversation the chat ID equals the user's ID. Only a private message from an authorized human in an authorized chat can enqueue work. The default target language is Simplified Chinese.
+Inject the BotFather token into the process environment and configure both numeric allowlists. For a direct conversation the chat ID equals the user's ID. Private messages require both allowlists, or a direct message from the configured owner. The default target language is Simplified Chinese.
 
 ```toml
 [telegram]
@@ -223,8 +229,22 @@ One worker holds a per-bot lock and uses the CLI's episode locks, ASR request re
 
 After more than 24 hours without updates, the next poll starts at the earliest unconfirmed update. Telegram can assign a lower ID after a week of inactivity. The worker keeps existing jobs and send receipts and compares update IDs within each active sequence. Existing numeric cursor files and job records are read automatically. [Telegram update retention and identifiers](https://core.telegram.org/bots/api#getting-updates)
 
-Normal URL resubmission deduplicates canonical variants. After a crash, restart the poller. After a reported failure, fix the indicated stage and send `/resume URL`. For unknown ASR outcomes use the ordinary CLI's `resume EPISODE --recover-id ID --no-notion` with the known provider ID before resuming delivery. The bot never sets the paid retry or retranscription flags. A discarded original is fetched again and must match its saved hash. `retain_audio = false` removes the source after successful processing and delivery.
+Normal URL resubmission deduplicates canonical variants. After a crash, restart the poller. After a reported failure, fix the indicated stage and send `/resume URL`. For unknown ASR outcomes use the ordinary CLI's `resume EPISODE --recover-id ID --recover-only --no-notion` with the known provider ID before resuming delivery. The bot never sets the paid retry or retranscription flags. A discarded original is fetched again and must match its saved hash. `retain_audio = false` removes the source after successful processing and delivery.
 
-`/resend URL` explicitly requests another delivery and reuses recorded Telegram file IDs for matching parts. A crash or lost reply between Telegram accepting a message and the local receipt being saved can duplicate that message. Confirmed parts are skipped on resume. The client waits for Telegram's `retry_after` and retries a rate-limited request once. If the server rejects the first audio part as oversized, the adapter retries preparation from the source with `retry_upload_bytes` (default 80% of the budget). A later-part rejection stops the job; lower the configured budget and explicitly resend to restart the set in order.
+`/resend URL` explicitly requests another delivery and reuses recorded Telegram file IDs for matching parts. A crash or lost reply between Telegram accepting a message and the local receipt being saved can duplicate that message. Confirmed parts are skipped on resume. The client retries a rate-limited request once when Telegram asks it to wait up to five seconds. Longer delays return an error so episode locks can be released. If the server rejects the first audio part as oversized, the adapter retries preparation from the source with `retry_upload_bytes` (default 80% of the budget). For an oversized Markdown document, increase the upload budget or switch to a local server. A later audio part rejection stops the job; lower the configured budget and explicitly resend to restart the set in order.
 
 `max_queued` bounds pending jobs (default 8). `max_jobs` also bounds retained history (default 128). With the worker stopped, archive completed job records outside its jobs directory to accept new episodes once history fills. Archiving removes the corresponding delivery deduplication record. `max_data_bytes` defaults to 20,000,000,000 bytes across the data directory. It gates admission and stage transitions, limits the requested download size, and bounds publication of delivery derivatives. External encoders, provider checkpoints and temporary downloads can consume additional space during a stage. Use a dedicated quota-limited volume for a hard filesystem ceiling. Preserve ASR checkpoints when reclaiming space.
+
+### Owner groups, spending and approvals
+
+Set `telegram.owner_user_id` to your numeric Telegram ID and start a private chat with the bot so it can send you approval requests. Private delivery is the default. Set `allow_owner_groups = true` to accept requests in groups you created. The bot verifies your creator status with Telegram and verifies it again before every new paid ASR submission. Telegram guarantees the membership lookup for other users when the bot is a group administrator. [Bot API membership checks](https://core.telegram.org/bots/api#getchatmember)
+
+In a group, send `/pod URL` or `/pod@YourBot URL`. Bare links work when Telegram delivers ordinary group messages to the bot. Replies are attached to the request. Group Notion publication requires both `group_notion_publish = true` and an explicit private `notion_parent`. With publication enabled, the group receives the resulting link. Each non-owner can have two pending requests by default, including requests waiting for approval.
+
+When a new transcription exceeds three hours, the bot shows the estimated price and asks the requester or owner to send `/confirm ID` or `/cancel ID`. It checks the metadata before download when duration is available and checks the measured audio duration before submission. Fully cached transcripts skip these checks. Tickets expire after one hour.
+
+The daily automatic budget is USD 3 and the default estimate is USD 0.20 per audio hour. Set `daily_budget_usd` and `asr_usd_per_hour` to match your plan. A non-owner request above budget pauses for a single owner `/approve ID` or `/reject ID`, including long episodes. Use your private chat or post under your own identity in the requesting group. Setting the budget to zero requests owner approval for every new non-owner submission. The owner's own requests bypass the budget gate and still count toward spend.
+
+Use `/budget` to view today's estimate. The ledger at `DATA/telegram/bots/BOT_ID/ledger.json` counts submitted parts once per episode and revision, using the host's local date. An unknown provider outcome keeps the estimate reserved. The ledger estimates charges using the configured rate. Your provider invoice determines actual charges.
+
+Edit the usual XDG config or the file passed to `--config` to change limits, admission, translation, publication and delivery settings at the next poll or queue drain. Invalid edits keep the last valid configuration. Changes to `mode`, `endpoint` or `data_dir` take effect after a service restart.

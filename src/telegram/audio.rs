@@ -1,4 +1,5 @@
 //! Prepare and verify playable delivery files without writing to the input artifact.
+use crate::media::audio_input;
 use crate::store::{checked, digest, hash, lock, read, save};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ impl Codec {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Policy {
     auto_compress: bool,
@@ -49,44 +50,59 @@ impl Default for Policy {
     }
 }
 
+impl Policy {
+    pub(super) fn validate(&self) -> Result<()> {
+        let floor = if self.mono {
+            self.min_mono_kbps
+        } else {
+            self.min_stereo_kbps
+        };
+        ensure!(
+            (0.5..=1.).contains(&self.target_size_ratio)
+                && self.min_mono_kbps > 0
+                && (self.mono || self.min_stereo_kbps >= self.min_mono_kbps)
+                && (floor..=512).contains(&self.max_kbps),
+            "invalid audio delivery policy"
+        );
+        Ok(())
+    }
+}
+
 struct Stream {
     duration: f64,
     channels: u64,
     bitrate: f64,
+    copy_rate: f64,
     copy: Option<Codec>,
     playable: bool,
 }
 fn inspect(file: &Path) -> Result<Stream> {
     let out = checked(
-        Command::new("ffprobe")
+        audio_input("ffprobe")
             .args([
                 "-v",
                 "error",
-                "-protocol_whitelist",
-                "file",
-                "-select_streams",
-                "a:0",
                 "-show_entries",
-                "stream=codec_name,channels,bit_rate,duration:format=format_name,duration",
+                "stream=codec_type,codec_name,channels,bit_rate,duration:format=format_name,duration",
                 "-of",
                 "json",
             ])
             .arg(file),
     )?;
     let info: Value = serde_json::from_slice(&out.stdout)?;
-    let stream = &info["streams"][0];
+    let streams = info["streams"]
+        .as_array()
+        .context("missing media streams")?;
+    let stream = streams
+        .iter()
+        .find(|s| s["codec_type"] == "audio")
+        .context("missing audio stream")?;
+    let single = streams.len() == 1;
     let number = |v: &Value| {
         v.as_str()
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v > 0.)
     };
-    let duration = number(&stream["duration"])
-        .or_else(|| number(&info["format"]["duration"]))
-        .context("missing audio duration")?;
-    let channels = stream["channels"]
-        .as_u64()
-        .filter(|n| *n > 0)
-        .context("missing audio channels")?;
     let copy = match stream["codec_name"].as_str() {
         Some("aac") => Some(Codec::Aac),
         Some("mp3") => Some(Codec::Mp3),
@@ -99,28 +115,93 @@ fn inspect(file: &Path) -> Result<Stream> {
         Some(Codec::Mp3) => ext.eq_ignore_ascii_case("mp3") && fmt == "mp3",
         None => false,
     };
+    let mut duration = number(&stream["duration"]);
+    let mut bitrate = number(&stream["bit_rate"]);
+    // Container size and duration include other tracks. Measure only the mapped packets.
+    let mut payload_bytes = None;
+    if (!single || (copy.is_some() && !playable)) && (bitrate.is_none() || duration.is_none()) {
+        let (bytes, seconds) = audio_packets(file)?;
+        duration = duration.or(seconds);
+        payload_bytes = Some(bytes);
+    }
+    let duration = duration
+        .or_else(|| number(&info["format"]["duration"]))
+        .context("missing audio duration")?;
+    if let Some(bytes) = payload_bytes {
+        bitrate = Some(8. * bytes as f64 / duration);
+    }
+    let channels = stream["channels"]
+        .as_u64()
+        .filter(|n| *n > 0)
+        .context("missing audio channels")?;
     Ok(Stream {
         duration,
         channels,
         copy,
-        playable,
-        bitrate: number(&stream["bit_rate"]).unwrap_or(f64::INFINITY),
+        playable: playable && single,
+        bitrate: bitrate.unwrap_or(f64::INFINITY),
+        copy_rate: bitrate.unwrap_or(8. * file.metadata()?.len() as f64 / duration),
     })
 }
 
+fn audio_packets(file: &Path) -> Result<(u64, Option<f64>)> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut child = audio_input("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_packets",
+            "-show_entries",
+            "packet=size,pts_time,duration_time",
+            "-of",
+            "compact=p=0",
+        ])
+        .arg(file)
+        .env_remove("POD2NOTION_TELEGRAM_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut bytes = 0u64;
+    let mut first = None;
+    let mut end = None;
+    let result = (|| -> Result<()> {
+        for line in BufReader::new(child.stdout.take().context("missing ffprobe output")?).lines() {
+            let line = line?;
+            let field = |key: &str| line.split('|').find_map(|s| s.strip_prefix(key));
+            if let Some(size) = field("size=") {
+                bytes = bytes
+                    .checked_add(size.parse()?)
+                    .context("audio size overflow")?;
+                if let Some(t) = field("pts_time=").and_then(|v| v.parse::<f64>().ok()) {
+                    first.get_or_insert(t);
+                    end = Some(
+                        t + field("duration_time=")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .unwrap_or(0.),
+                    );
+                }
+            }
+        }
+        Ok(())
+    })();
+    let status = child.wait()?;
+    result?;
+    ensure!(
+        status.success() && bytes > 0,
+        "could not measure audio packets"
+    );
+    let seconds = first.zip(end).map(|(first, end)| end - first);
+    Ok((bytes, seconds.filter(|s| s.is_finite() && *s > 0.)))
+}
+
 fn ffmpeg(source: &Path) -> Command {
-    let mut c = Command::new("ffmpeg");
-    c.args([
-        "-nostdin",
-        "-v",
-        "error",
-        "-xerror",
-        "-protocol_whitelist",
-        "file",
-        "-i",
-    ])
-    .arg(source)
-    .args(["-map", "0:a:0", "-vn", "-sn", "-dn"]);
+    let mut c = audio_input("ffmpeg");
+    c.args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(source)
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn"]);
     c
 }
 fn decode(file: &Path) -> Result<()> {
@@ -199,16 +280,8 @@ fn cached(dir: &Path, budget: u64) -> Result<Vec<PathBuf>> {
         .collect()
 }
 
-fn publish(
-    paths: &[PathBuf],
-    staging: tempfile::TempDir,
-    dir: &Path,
-    duration: f64,
-    budget: u64,
-    max_new_bytes: u64,
-) -> Result<Vec<PathBuf>> {
+fn verify(paths: &[PathBuf], duration: f64, budget: u64) -> Result<()> {
     let mut total = 0.;
-    let mut hashes = Vec::new();
     for path in paths {
         let s = inspect(path)?;
         ensure!(
@@ -217,13 +290,26 @@ fn publish(
         );
         decode(path)?;
         total += s.duration;
-        hashes.push(digest(path)?);
-        fs::File::open(path)?.sync_all()?;
     }
     ensure!(
         (total - duration).abs() <= 0.15 + 0.08 * paths.len() as f64,
         "delivery duration mismatch ({total} vs {duration})"
     );
+    Ok(())
+}
+
+fn publish(
+    paths: &[PathBuf],
+    staging: tempfile::TempDir,
+    dir: &Path,
+    budget: u64,
+    max_new_bytes: u64,
+) -> Result<Vec<PathBuf>> {
+    let mut hashes = Vec::new();
+    for path in paths {
+        hashes.push(digest(path)?);
+        fs::File::open(path)?.sync_all()?;
+    }
     let ext = paths[0]
         .extension()
         .and_then(|e| e.to_str())
@@ -253,30 +339,36 @@ pub(super) fn prepare(
     policy: &Policy,
     max_new_bytes: u64,
 ) -> Result<Vec<PathBuf>> {
-    ensure!(
-        (0.5..=1.).contains(&policy.target_size_ratio)
-            && policy.min_mono_kbps > 0
-            && policy.min_stereo_kbps >= policy.min_mono_kbps
-            && (policy.min_stereo_kbps..=512).contains(&policy.max_kbps),
-        "invalid audio delivery policy"
-    );
+    policy.validate()?;
     let source = source.canonicalize()?;
     ensure!(source.is_file(), "expected an audio file");
     let size = source.metadata()?.len();
     let key = hash(&serde_json::to_vec(&(
-        "telegram-audio-v1",
+        "telegram-audio-v2",
         digest(&source)?,
         budget,
         policy,
     ))?);
     let entry = root.join(key);
     let _lock = lock(&entry)?;
+    for item in fs::read_dir(&entry)? {
+        let item = item?;
+        if item.file_name() == ".lock" || item.file_name() == "files" {
+            continue;
+        }
+        if item.file_type()?.is_dir() {
+            fs::remove_dir_all(item.path())?;
+        } else {
+            fs::remove_file(item.path())?;
+        }
+    }
     let files = entry.join("files");
     if files.exists() {
         return cached(&files, budget);
     }
     let stream = inspect(&source)?;
-    if size <= budget && stream.playable {
+    let can_copy = !policy.mono || stream.channels == 1;
+    if size <= budget && stream.playable && can_copy {
         decode(&source)?;
         return Ok(vec![source]);
     }
@@ -296,14 +388,15 @@ pub(super) fn prepare(
     let usable = (target - 2048.) * 0.97;
     let initial = (usable * 8. / stream.duration).min(ceiling);
     // Avoid materializing a full-size remux when even the audio stream alone exceeds the cap.
-    if let Some(codec) = stream.copy
-        && (size <= budget || stream.bitrate * stream.duration / 8. <= budget as f64)
+    let copy = stream.copy.filter(|_| can_copy);
+    if let Some(codec) = copy
+        && (size <= budget || stream.copy_rate * stream.duration / 8. <= budget as f64)
     {
         let tmp = tempfile::tempdir_in(&entry)?;
         if let Ok(parts) = convert(&source, tmp.path(), codec, None, None)
-            && parts[0].metadata()?.len() <= budget
+            && verify(&parts, stream.duration, budget).is_ok()
         {
-            return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
+            return publish(&parts, tmp, &files, budget, max_new_bytes);
         }
     }
     ensure!(
@@ -329,7 +422,8 @@ pub(super) fn prepare(
         };
         let bytes = parts[0].metadata()?.len();
         if bytes <= budget {
-            return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
+            verify(&parts, stream.duration, budget)?;
+            return publish(&parts, tmp, &files, budget, max_new_bytes);
         }
         rate *= target / bytes as f64 * 0.96;
     }
@@ -338,17 +432,17 @@ pub(super) fn prepare(
         "upload budget too small for audio container overhead"
     );
     let split_rate = ceiling.min(floor * 1.5);
-    let copy_rate = (8. * size as f64 / stream.duration).max(1.);
+    let copy_rate = stream.copy_rate.max(1.);
     let mut seconds = usable * 8. / split_rate;
     // Prefer packet-copy when it can fit in a bounded number of parts.
-    if let Some(codec) = stream.copy {
+    if let Some(codec) = copy {
         let slice = usable * 8. / copy_rate;
         if (stream.duration / slice).ceil() <= 510. {
             let tmp = tempfile::tempdir_in(&entry)?;
             if let Ok(parts) = convert(&source, tmp.path(), codec, None, Some(slice))
-                && largest(&parts)? <= budget
+                && verify(&parts, stream.duration, budget).is_ok()
             {
-                return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
+                return publish(&parts, tmp, &files, budget, max_new_bytes);
             }
         }
     }
@@ -367,7 +461,8 @@ pub(super) fn prepare(
         )?;
         let bytes = largest(&parts)?;
         if bytes <= budget {
-            return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
+            verify(&parts, stream.duration, budget)?;
+            return publish(&parts, tmp, &files, budget, max_new_bytes);
         }
         seconds *= target / bytes as f64 * 0.9;
     }

@@ -1,0 +1,391 @@
+//! Admission, confirmations, and the last authorization check at the ASR submission boundary.
+use super::{Job, Status, Worker, authorized, json_args, source, unix_seconds, usage};
+use crate::{
+    Artifact, StageEvents, store,
+    telegram::{Config, Rejected, limits},
+};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+impl Worker<'_> {
+    pub(super) fn access(&self, user: i64, chat: i64, live: bool) -> Result<bool> {
+        self.access_with(&self.cfg.telegram, user, chat, live)
+    }
+    fn access_with(&self, cfg: &Config, user: i64, chat: i64, live: bool) -> Result<bool> {
+        if chat >= 0 {
+            return Ok(authorized(cfg, user, chat));
+        }
+        let Some(owner) = cfg
+            .owner_user_id
+            .filter(|_| cfg.allow_owner_groups && user > 0)
+        else {
+            return Ok(false);
+        };
+        let key = (chat, owner);
+        let mut cache = self.ownership.borrow_mut();
+        cache.retain(|_, verified| verified.elapsed() < Duration::from_secs(300));
+        if !live && cache.contains_key(&key) {
+            return Ok(true);
+        }
+        cache.remove(&key);
+        let member = match self.bot.request(
+            "getChatMember",
+            &json_args(json!({"chat_id":chat,"user_id":owner})),
+        ) {
+            Err(e)
+                if e.downcast_ref::<Rejected>()
+                    .is_some_and(|r| matches!(r.0, 400 | 403)) =>
+            {
+                return Ok(false);
+            }
+            other => other?,
+        };
+        let ok = member["status"] == "creator" && member["user"]["id"].as_i64() == Some(owner);
+        if ok && cache.len() < 1024 {
+            cache.insert(key, Instant::now());
+        }
+        Ok(ok)
+    }
+    pub(super) fn accept(&self, update: &Value, id: i64, epoch: u64) -> Result<()> {
+        let msg = &update["message"];
+        let (Some(user), Some(chat), Some(text)) = (
+            msg["from"]["id"].as_i64(),
+            msg["chat"]["id"].as_i64(),
+            msg["text"].as_str(),
+        ) else {
+            return Ok(());
+        };
+        let group =
+            matches!(msg["chat"]["type"].as_str(), Some("group" | "supergroup")) && chat < 0;
+        if !(group || msg["chat"]["type"] == "private" && chat > 0) {
+            return Ok(());
+        }
+        let text = text.trim();
+        let (cmd, raw) = if text.starts_with('/') {
+            let (address, raw) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+            let (cmd, who) = address.split_once('@').unwrap_or((address, ""));
+            if address.contains('@') && (who.is_empty() || !who.eq_ignore_ascii_case(self.username))
+            {
+                return Ok(());
+            }
+            (cmd, raw.trim())
+        } else {
+            ("", text)
+        };
+        let reply = msg["message_id"].as_i64().filter(|_| group);
+        if !msg["sender_chat"].is_null() || msg["from"]["is_bot"] != false {
+            if group
+                && matches!(cmd, "/approve" | "/reject" | "/budget")
+                && msg["from"]["username"] == "GroupAnonymousBot"
+                && self.access(user, chat, false)?
+            {
+                self.bot
+                    .message(chat, "Approve from your private chat with this bot.", reply)?;
+            }
+            return Ok(());
+        }
+        if !self.access(user, chat, false)? {
+            return Ok(());
+        }
+        let cfg = &self.cfg.telegram;
+        let owner = cfg.owner_user_id == Some(user);
+        if cmd == "/budget" {
+            if owner {
+                let spent = limits::spent(&self.dir.with_file_name("ledger.json"))?;
+                self.bot.message(
+                    chat,
+                    &format!(
+                        "Today's estimated ASR spend: ${spent:.2} / ${:.2}",
+                        cfg.daily_budget_usd
+                    ),
+                    reply,
+                )?;
+            }
+            return Ok(());
+        }
+        if matches!(cmd, "/approve" | "/reject" | "/confirm" | "/cancel") {
+            if matches!(cmd, "/approve" | "/reject") && !owner {
+                return Ok(());
+            }
+            for (path, mut job) in self.jobs()? {
+                if !job.waiting() || raw != job.ticket || raw.is_empty() {
+                    continue;
+                }
+                if chat != job.chat && !(owner && chat == user) {
+                    return Ok(());
+                }
+                if user != job.user && !owner {
+                    return Ok(());
+                }
+                if job.expires <= unix_seconds(SystemTime::now())? {
+                    return Ok(());
+                }
+                match (cmd, job.status) {
+                    ("/approve", Status::AwaitingOwnerApproval) if owner => {
+                        job.approved_by = Some(user);
+                        job.confirmed = true;
+                        job.status = Status::Pending;
+                    }
+                    ("/confirm", Status::AwaitingConfirm) => {
+                        job.confirmed = true;
+                        job.status = Status::Pending;
+                    }
+                    ("/cancel", _) | ("/reject", Status::AwaitingOwnerApproval) => {
+                        job.status = Status::Failed;
+                        job.stage = "cancelled".into();
+                        job.approved_by = None;
+                        job.confirmed = false;
+                    }
+                    _ => return Ok(()),
+                }
+                job.ticket.clear();
+                job.owner_notice = None;
+                job.notice = if job.status == Status::Failed {
+                    Some("Request cancelled.".into())
+                } else {
+                    None
+                };
+                return store::save(&path, &job);
+            }
+            return Ok(());
+        }
+        if !matches!(cmd, "" | "/pod" | "/resume" | "/resend") {
+            if !group {
+                self.bot
+                    .message(chat, "Send an episode URL or /pod URL.", reply)?;
+            }
+            return Ok(());
+        }
+        let Ok(url) = source(raw, cfg.restricted_downloader.is_some()) else {
+            if !group || !cmd.is_empty() {
+                self.bot.message(
+                    chat,
+                    "Send a public episode URL supported by this bot.",
+                    reply,
+                )?;
+            }
+            return Ok(());
+        };
+        if group && reply.is_none() {
+            return Ok(());
+        }
+        let path = self.job_path(chat, &url.canonical);
+        let jobs = self.jobs()?;
+        let active = |j: &Job| j.status == Status::Pending || j.waiting();
+        let fingerprint = store::hash(&serde_json::to_vec(update)?);
+        let message_id = msg["message_id"].as_i64();
+        let job = if path.try_exists()? {
+            let mut j: Job = store::read(&path)?;
+            if (epoch == j.epoch && id <= j.update)
+                || j.last_event == fingerprint
+                || message_id
+                    .zip(j.message_id)
+                    .is_some_and(|(new, old)| new <= old)
+            {
+                return Ok(());
+            }
+            if j.user != user && !owner && !cmd.is_empty() {
+                return Ok(());
+            }
+            match (cmd, j.status) {
+                ("/resume", Status::Failed) => {}
+                ("/resend", Status::Done | Status::Failed) => {
+                    j.smaller.clear();
+                    for part in &mut j.sent { part.delivered = false; }
+                }
+                _ => return self.bot.message(chat,
+                    "Already recorded. Use /resume URL after failure or /resend URL for another copy.",
+                    reply,
+                ),
+            }
+            j.update = id;
+            j.epoch = epoch;
+            j.message_id = message_id;
+            j.last_event = fingerprint;
+            j.status = Status::Pending;
+            j.notice = None;
+            j.owner_notice = None;
+            j
+        } else {
+            if !matches!(cmd, "" | "/pod") {
+                return self.bot.message(chat, "Send the episode URL first.", reply);
+            }
+            if jobs.len() >= cfg.max_jobs {
+                return self.bot.message(
+                    chat,
+                    "Job history is full. Ask the operator to archive completed job records.",
+                    reply,
+                );
+            }
+            Job {
+                chat,
+                user,
+                url: url.fetch,
+                update: id,
+                epoch,
+                status: Status::Pending,
+                stage: "download".into(),
+                sent: vec![],
+                smaller: vec![],
+                message_id,
+                last_event: fingerprint,
+                requester: msg["from"]["username"]
+                    .as_str()
+                    .or(msg["from"]["first_name"].as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(80)
+                    .collect(),
+                title: String::new(),
+                ticket: String::new(),
+                expires: 0,
+                confirmed: false,
+                approved_by: None,
+                quoted_usd: 0.0,
+                grant_revision: String::new(),
+                notice: None,
+                owner_notice: None,
+                cleanup_episode: None,
+            }
+        };
+        let n = jobs.iter().filter(|(_, j)| active(j)).count();
+        if n >= cfg.max_queued
+            || !owner
+                && cfg.max_pending_per_user > 0
+                && jobs
+                    .iter()
+                    .filter(|(_, j)| active(j) && j.user == job.user)
+                    .count()
+                    >= cfg.max_pending_per_user
+        {
+            return self
+                .bot
+                .message(chat, "Queue full. Submit the URL again later.", reply);
+        }
+        if usage(self.root)? >= cfg.max_data_bytes {
+            return self.bot.message(
+                chat,
+                "Storage limit reached. Ask the operator to free space.",
+                reply,
+            );
+        }
+        store::save(&path, &job)
+    }
+}
+
+pub(super) struct Delivery<'a, 'b> {
+    pub(super) worker: &'a Worker<'b>,
+    pub(super) job: &'a mut Job,
+    pub(super) path: &'a Path,
+    pub(super) duration: f64,
+    pub(super) remaining: f64,
+}
+impl Delivery<'_, '_> {
+    fn check_cost(
+        &mut self,
+        episode: &str,
+        rev: &str,
+        duration: f64,
+        remaining: f64,
+        cfg: &Config,
+    ) -> Result<()> {
+        let job = &mut self.job;
+        let revision = format!("{episode}/{rev}");
+        if job.grant_revision != revision {
+            job.confirmed = false;
+            job.approved_by = None;
+            job.grant_revision = revision;
+        }
+        let ledger = self.worker.dir.with_file_name("ledger.json");
+        let spent = limits::spent(&ledger)?;
+        let estimate = limits::estimate(remaining, cfg.asr_usd_per_hour)?;
+        // A larger measured input or an edited plan rate can exceed the price shown in the prompt.
+        if estimate > job.quoted_usd + 0.005 {
+            job.approved_by = None;
+            job.confirmed = false;
+        }
+        let over = Some(job.user) != cfg.owner_user_id
+            && !(job.approved_by.is_some() && job.approved_by == cfg.owner_user_id)
+            && (cfg.daily_budget_usd == 0.0 || spent + estimate > cfg.daily_budget_usd);
+        let long =
+            cfg.confirm_over_secs > 0 && duration > cfg.confirm_over_secs as f64 && !job.confirmed;
+        if !over && !long {
+            return Ok(());
+        }
+        if over && cfg.owner_user_id.is_none() {
+            job.stage = "budget (configure owner_user_id)".into();
+            anyhow::bail!("daily budget reached; configure owner_user_id and resume");
+        }
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        job.ticket =
+            store::hash(format!("{}:{}:{rev}:{}", job.chat, job.update, now.as_nanos()).as_bytes())
+                [..12]
+                .into();
+        job.expires = now.as_secs() + 3600;
+        job.quoted_usd = estimate;
+        let ticket = &job.ticket;
+        let detail = format!(
+            "{} — {:.2} hours, estimated ASR ${estimate:.4}.",
+            job.title,
+            duration / 3600.0
+        );
+        if over {
+            job.status = Status::AwaitingOwnerApproval;
+            job.notice = Some(format!(
+                "{detail} Daily budget reached. Awaiting owner approval ({ticket})."
+            ));
+            job.owner_notice = Some(format!(
+                "{detail} Requester {} {}. Today's estimated spend ${spent:.2}. /approve {ticket} or /reject {ticket} (valid for one hour).",
+                job.user, job.requester
+            ));
+        } else {
+            job.status = Status::AwaitingConfirm;
+            job.notice = Some(format!(
+                "{detail} /confirm {ticket} or /cancel {ticket} (valid for one hour)."
+            ));
+        }
+        store::save(self.path, job)?;
+        anyhow::bail!("waiting for Telegram confirmation")
+    }
+}
+impl StageEvents for Delivery<'_, '_> {
+    fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
+        self.worker
+            .deliver(self.job, self.path, ep, rev, kind, file)
+    }
+    fn preflight(&mut self, ep: &str, rev: &str, duration: f64, remaining_secs: f64) -> Result<()> {
+        self.duration = duration;
+        self.remaining = remaining_secs;
+        self.check_cost(ep, rev, duration, remaining_secs, &self.worker.cfg.telegram)
+    }
+    fn bill(&mut self, ep: &str, rev: &str, part: usize, seconds: f64) -> Result<()> {
+        let mut runtime = self.worker.runtime.borrow_mut();
+        runtime.reload();
+        let cfg = &runtime.settings.telegram;
+        ensure!(
+            self.worker
+                .access_with(cfg, self.job.user, self.job.chat, true)?,
+            "paid ASR authorization revoked"
+        );
+        self.check_cost(ep, rev, self.duration, self.remaining.max(seconds), cfg)?;
+        limits::reserve(
+            &self.worker.dir.with_file_name("ledger.json"),
+            ep,
+            rev,
+            part,
+            limits::estimate(seconds, cfg.asr_usd_per_hour)?,
+        )?;
+        self.remaining = (self.remaining - seconds).max(0.0);
+        Ok(())
+    }
+    fn rejected(&mut self, ep: &str, rev: &str, part: usize) -> Result<()> {
+        limits::rejected(
+            &self.worker.dir.with_file_name("ledger.json"),
+            &format!("{ep}/{rev}/{part}"),
+        )
+    }
+}

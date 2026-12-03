@@ -23,6 +23,8 @@ pub struct Metadata {
     pub upload_date: Option<String>,
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Vec<Chapter>>,
 }
 pub fn episode_key(extractor_key: &str, id: &str) -> String {
@@ -84,14 +86,22 @@ pub struct Audio {
     pub duration: f64,
     pub hash: String,
 }
-pub fn probe(path: &Path) -> Result<f64> {
-    probe_with(path, false)
+pub(crate) const AUDIO_FORMAT_WHITELIST: &str =
+    "mov,mp4,m4a,3gp,3g2,mj2,mp3,matroska,webm,ogg,flac,wav,aac,ac3,eac3,aiff,asf,ape,mpc,mpegts";
+
+pub(crate) fn audio_input(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        AUDIO_FORMAT_WHITELIST,
+    ]);
+    cmd
 }
-fn probe_with(path: &Path, restricted: bool) -> Result<f64> {
-    let mut cmd = Command::new("ffprobe");
-    if restricted {
-        cmd.args(["-protocol_whitelist","file","-format_whitelist","mov,mp4,m4a,3gp,3g2,mj2,mp3,matroska,webm,ogg,flac,wav,aac,ac3,eac3,aiff,asf,ape,mpc,mpegts"]);
-    }
+
+pub fn probe(path: &Path) -> Result<f64> {
+    let mut cmd = audio_input("ffprobe");
     let out = checked(
         cmd.args([
             "-v",
@@ -146,10 +156,10 @@ pub fn download(
 ) -> Result<Audio> {
     let receipt = dir.join("audio.json");
     if receipt.exists() {
-        let audio: Audio = read(&receipt)?;
+        let mut audio: Audio = read(&receipt)?;
         if audio.path(dir, limit.is_some())?.exists() {
             if limit.is_some() {
-                probe_with(&dir.join(&audio.file), true)?;
+                audio.duration = probe(&dir.join(&audio.file))?;
             }
             ensure!(
                 digest(&dir.join(&audio.file))? == audio.hash,
@@ -158,17 +168,18 @@ pub fn download(
             return Ok(audio);
         }
     }
-    let staging = dir.join("download");
-    fs::create_dir_all(&staging)?;
+    let destination = dir.join("download");
+    fs::create_dir_all(&destination)?;
     ensure!(
-        limit.is_none() || staging.canonicalize()?.starts_with(dir.canonicalize()?),
+        limit.is_none() || destination.canonicalize()?.starts_with(dir.canonicalize()?),
         "unexpected download directory"
     );
+    let staging = tempfile::tempdir_in(&destination)?;
     let mut cmd = ytdlp(program);
     if let Some(bytes) = limit {
         cmd.args(["--max-filesize", &bytes.to_string()]);
     }
-    let out = checked(cmd.current_dir(&staging).args([
+    let out = checked(cmd.current_dir(staging.path()).args([
         "-x",
         "--audio-format",
         "best",
@@ -194,7 +205,7 @@ pub fn download(
             .is_some_and(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())),
         "unexpected download path"
     );
-    let path = staging.join(file);
+    let path = staging.path().join(file);
     let metadata = fs::symlink_metadata(&path)?;
     ensure!(metadata.is_file(), "expected regular downloaded audio");
     let bytes = metadata.len();
@@ -206,7 +217,7 @@ pub fn download(
     let audio = Audio {
         file: format!("download/{file}"),
         bytes,
-        duration: probe_with(&path, limit.is_some())?,
+        duration: probe(&path)?,
         hash: digest(&path)?,
     };
     if receipt.exists() {
@@ -215,7 +226,32 @@ pub fn download(
             "downloaded source differs from cached audio"
         );
     }
-    save(&receipt, &audio)?;
+    let original = destination.join(file);
+    // Recover a verified original left between publication and receipt creation.
+    let installed = match fs::hard_link(&path, &original) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::symlink_metadata(&original)?.is_file() && digest(&original)? == audio.hash,
+                "existing original differs from download"
+            );
+            false
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let commit = || -> Result<()> {
+        fs::File::open(&original)?.sync_all()?;
+        fs::File::open(&destination)?.sync_all()?;
+        save(&receipt, &audio)
+    };
+    if let Err(e) = commit() {
+        if installed
+            && !read::<Audio>(&receipt).is_ok_and(|a| a.file == audio.file && a.hash == audio.hash)
+        {
+            fs::remove_file(&original)?;
+        }
+        return Err(e);
+    }
     Ok(audio)
 }
 
@@ -269,7 +305,7 @@ pub fn parts(audio: &Audio, source: &Path, vad: bool) -> Result<Vec<Part>> {
     };
     let count = if needs_split || !removed.is_empty() || !provider_format(source) {
         let out = checked(
-            Command::new("ffprobe")
+            audio_input("ffprobe")
                 .args([
                     "-v",
                     "error",
@@ -329,7 +365,7 @@ pub fn parts(audio: &Audio, source: &Path, vad: bool) -> Result<Vec<Part>> {
 // Silence must last eight seconds across all channels. Leave generous margins at both ends.
 fn silences(source: &Path, duration: f64) -> Result<Vec<[f64; 2]>> {
     let out = checked(
-        Command::new("ffmpeg")
+        audio_input("ffmpeg")
             .args(["-nostdin", "-nostats", "-hide_banner", "-i"])
             .arg(source)
             .args([
@@ -385,18 +421,30 @@ pub fn chunk(source: &Path, out: &Path, part: &Part) -> Result<()> {
     }
     let manifest = tmp.path().join("list");
     fs::write(&manifest, list)?;
-    checked(
-        Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-f", "concat", "-i"])
-            .arg(manifest)
-            .args(["-c:a", "flac"])
-            .arg(out),
-    )?;
+    checked(concat_input().arg(manifest).args(["-c:a", "flac"]).arg(out))?;
     Ok(())
 }
+fn concat_input() -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-y",
+        "-protocol_whitelist",
+        "file",
+        "-safe",
+        "1",
+        "-f",
+        "concat",
+        "-i",
+    ]);
+    cmd
+}
+
 fn slice(source: &Path, out: &Path, start: f64, end: f64) -> Result<()> {
     checked(
-        Command::new("ffmpeg")
+        audio_input("ffmpeg")
             .args([
                 "-nostdin",
                 "-v",
@@ -428,6 +476,112 @@ fn slice(source: &Path, out: &Path, start: f64, end: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_media_input_arguments() {
+        for tool in ["ffmpeg", "ffprobe"] {
+            let command = audio_input(tool);
+            let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert_eq!(
+                args,
+                [
+                    "-protocol_whitelist",
+                    "file",
+                    "-format_whitelist",
+                    AUDIO_FORMAT_WHITELIST
+                ]
+            );
+            assert!(
+                AUDIO_FORMAT_WHITELIST
+                    .split(',')
+                    .all(|f| !matches!(f, "hls" | "concat"))
+            );
+        }
+        let command = concat_input();
+        let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.ends_with(&[
+            "-protocol_whitelist",
+            "file",
+            "-safe",
+            "1",
+            "-f",
+            "concat",
+            "-i"
+        ]));
+    }
+
+    #[test]
+    fn rejected_downloads_clean_only_their_staging_directory() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let episode = root.path().join("episode");
+        let dir = episode.join("download");
+        fs::create_dir_all(&dir)?;
+        let fixture = root.path().join("tone.wav");
+        checked(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=duration=0.2",
+                ])
+                .arg(&fixture),
+        )?;
+        let program = root.path().join("download-fixture");
+        fs::write(
+            &program,
+            r#"#!/bin/sh
+set -eu
+cp "${0%/*}/tone.wav" source.wav.part
+test ! -f "${0%/*}/interrupted"
+mv source.wav.part source.wav
+echo '{"id":"1","extractor_key":"Fixture","filepath":"source.wav"}'
+"#,
+        )?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        let meta: Metadata = serde_json::from_value(serde_json::json!({
+            "id":"1", "extractor_key":"Fixture", "title":"Tone", "webpage_url":"fixture"
+        }))?;
+        let fetch = |cap| download(&episode, &meta, Some(cap), Some(&program));
+        let interrupted = root.path().join("interrupted");
+        fs::write(&interrupted, "")?;
+        assert!(fetch(u64::MAX).is_err());
+        fs::remove_file(interrupted)?;
+        assert!(fetch(1).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        let original = dir.join("source.wav");
+        checked(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=880:duration=0.2",
+                ])
+                .arg(&original),
+        )?;
+        let previous = digest(&original)?;
+        assert!(fetch(u64::MAX).is_err());
+        assert_eq!(digest(&original)?, previous);
+        assert!(!episode.join("audio.json").exists());
+        fs::rename(&original, root.path().join("alternate.wav"))?;
+        let audio = fetch(u64::MAX)?;
+        assert_eq!(audio.hash, digest(&fixture)?);
+        fs::remove_file(&original)?;
+        // A retry with different valid media must keep the previous receipt.
+        fs::rename(root.path().join("alternate.wav"), &fixture)?;
+        assert!(fetch(u64::MAX).is_err());
+        assert_eq!(fs::read_dir(&dir)?.count(), 0);
+        assert_eq!(read::<Audio>(&episode.join("audio.json"))?.hash, audio.hash);
+        Ok(())
+    }
+
     #[test]
     fn quiet_speech_survives_and_original_times_are_restored() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -482,6 +636,7 @@ mod tests {
         });
         let legacy: Metadata = serde_json::from_value(base.clone())?;
         assert_eq!(legacy.chapters, None);
+        assert_eq!(legacy.duration, None);
         assert!(serde_json::to_value(&legacy)?.get("chapters").is_none());
 
         let mut with_null = base.clone();
@@ -490,6 +645,7 @@ mod tests {
         assert_eq!(null_chapters.chapters, None);
 
         let mut with_chapters = base;
+        with_chapters["duration"] = serde_json::json!(125.25);
         with_chapters["chapters"] = serde_json::json!([
             {"start_time": 0, "end_time": 42.5, "title": "Intro"},
             {"start_time": 42.5, "title": null}
@@ -512,6 +668,7 @@ mod tests {
         );
         let roundtrip: Metadata = serde_json::from_value(serde_json::to_value(&parsed)?)?;
         assert_eq!(roundtrip.chapters, parsed.chapters);
+        assert_eq!(roundtrip.duration, Some(125.25));
         Ok(())
     }
 }

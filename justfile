@@ -24,6 +24,9 @@ test:
 
 # Default features are covered by test. Exercise each remaining public build.
 feature-matrix:
+    {{_io_prefix}} cargo clippy --all-targets --locked --no-default-features --features telegram-bot -- -D warnings
+    {{_io_prefix}} cargo clippy --all-targets --locked --no-default-features --features telegram-tdlib -- -D warnings
+    {{_io_prefix}} cargo clippy --all-targets --locked --no-default-features -- -D warnings
     {{_io_prefix}} cargo test --locked --no-default-features --features telegram-bot --test telegram
     {{_io_prefix}} cargo test --locked --no-default-features --features telegram-tdlib --test telegram
     {{_io_prefix}} cargo test --locked --no-default-features

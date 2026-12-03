@@ -31,6 +31,80 @@ class Workflow(unittest.TestCase):
     @property
     def episode(self):
         return next((self.root / ".local/share/pod2notion/episodes").iterdir())
+    def test_doctor_checks_credentials_and_schema_without_submission(self):
+        doctor_tool = self.root / "doctor_tool.py"
+        doctor_tool.write_text("""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with (Path(os.environ["MOCK_ROOT"]) / "doctor-calls").open("a") as log:
+    print(json.dumps([tool, *args]), file=log)
+if args in (["--version"], ["-version"]):
+    print("fixture version")
+elif tool == "elevenlabs" and args == ["auth", "status", "--format", "json"]:
+    print(json.dumps({"schemes": [{"logged_in": "MOCK_AUTH" in os.environ}]}))
+elif tool == "elevenlabs" and args == ["speech-to-text", "convert", "--help"]:
+    print("--diarize")
+else:
+    raise SystemExit(f"unexpected {tool} invocation: {args}")
+""")
+        doctor_tool.chmod(0o755)
+        for tool in ["elevenlabs", "yt-dlp", "ffmpeg", "ffprobe"]:
+            (self.bin / tool).unlink()
+            (self.bin / tool).symlink_to(doctor_tool)
+        self.assertIn("credentials missing", self.call("doctor", success=False).stdout)
+        self.env["MOCK_AUTH"] = "1"
+        report = self.call("doctor").stdout
+        for tool in ["elevenlabs", "yt-dlp", "ffmpeg", "ffprobe"]:
+            self.assertIn(f"{tool} available", report)
+        self.assertIn("ElevenLabs credentials present", report)
+        self.assertIn("batch diarization CLI true", report)
+        self.assertIn("Notion authenticated", report)
+        calls = map(json.loads, (self.root / "doctor-calls").read_text().splitlines())
+        self.assertEqual([row[1:] for row in calls if row[0] == "elevenlabs"], [
+            ["--version"], ["auth", "status", "--format", "json"], ["speech-to-text", "convert", "--help"],
+        ] * 2)
+
+    def test_local_tts_voice_volume_and_cache(self):
+        (self.root / "short").touch()
+        for tool in ["hymt", "md2audio"]:
+            (self.bin / tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        args = [URL, "--no-notion", "--translate", "zh", "--audio", "--single-voice"]
+        self.call(*args, "--volume", "1.50", success=False)
+        self.assertIn("volume requires", self.call(*args, "--local-tts", "--volume", "1.", success=False).stderr)
+        self.assertIn("numeric voice ID", self.call(*args, "--local-tts", "--voice", "named", success=False).stderr)
+        for vol in ["1.50", "1.50", "0"]:
+            result = self.call(*args, "--local-tts", "--volume", vol)
+            self.assertEqual((self.root / result.stdout.strip()).read_bytes(), b"fake mp3")
+        calls = [row for row in map(json.loads, (self.root / "calls").read_text().splitlines()) if row[0] == "md2audio"]
+        self.assertEqual([row[row.index("--volume") + 1] for row in calls], ["1.50", "0"])
+        for row in calls:
+            self.assertIn("--local-tts", row)
+            self.assertEqual(row[row.index("--voice") + 1], "0")
+        self.assertEqual(self.count_asr(), 1)
+
+    def test_retain_audio_false_waits_for_publication_and_preserves_replay(self):
+        config = self.root / "config.toml"
+        config.write_text("retain_audio = false\n")
+        (self.root / "short").touch()
+        (self.root / "lose-create").touch()
+        args = ["--config", str(config), URL]
+        self.call(*args, success=False)
+        ep = self.episode
+        receipt = ep / "audio.json"
+        audio = ep / json.loads(receipt.read_text())["file"]
+        self.assertTrue(audio.is_file())
+        self.call(*args)
+        self.assertFalse(audio.exists())
+        self.assertTrue(receipt.is_file())
+        self.env["PATH"] = ""
+        self.assertIn("first line", self.call(*args, "--no-notion", "--stdout").stdout)
+        self.assertEqual(self.count_asr(), 1)
+
     def test_uncertain_writes_and_offline_replay(self):
         for name in ["lose-create","lose-append"]:
             (self.root / name).touch()
@@ -152,6 +226,7 @@ class Workflow(unittest.TestCase):
                 (t / "source.json").unlink()
                 self.call(*args, success=False)
                 self.assertEqual(saved.read_text(), "arbitrary damage\n")
+                self.assertFalse((t / "source.json").exists())
 
     def test_translation_and_audio_resume_by_url(self):
         (self.root/"short").touch()
@@ -226,6 +301,95 @@ class Workflow(unittest.TestCase):
         (self.root/f"{self.episode.name}.en.mp3").unlink()
         target=self.root/self.call(*en,"-o","again").stdout.strip()
         self.assertEqual(target.read_bytes(),b"fake mp3")
+
+    def install_recovery_mock(self):
+        tool = self.bin / "elevenlabs"
+        tool.unlink()
+        tool.write_text("""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(os.environ["MOCK_ROOT"])
+args = sys.argv[1:]
+with (root / "calls").open("a") as log:
+    print(json.dumps(["elevenlabs", *args]), file=log)
+assert args[:2] == ["speech-to-text", "convert"] or args[:3] == ["speech-to-text", "transcripts", "get"]
+if "--dry-run" not in args:
+    print((root / "provider-reply").read_text(), end="")
+""")
+        tool.chmod(0o755)
+        (self.root / "long").touch()
+        self.provider_reply = self.root / "provider-reply"
+        self.provider_reply.write_text(json.dumps({"transcription_id": "fixture"}))
+        self.completed_reply = json.dumps({"text": "hello", "words": [
+            {"text": "hello", "start": 0, "end": 1, "speaker_id": "speaker_0"}
+        ]})
+
+    def test_recover_only_preserves_unknown_bytes_and_stops_after_one_part(self):
+        self.install_recovery_mock()
+        self.call(URL, "--no-notion", success=False)
+        ep = self.episode
+        rev = ep / "r1"
+        part = rev / "part-0000"
+        raw, partial = part / "asr.raw.json", part / "response.partial"
+        request = (part / "request.json").read_bytes()
+        unknown = self.provider_reply.read_bytes()
+        self.assertEqual(partial.read_bytes(), unknown)
+        self.assertFalse(raw.exists())
+        self.assertFalse((part / "blake3.json").exists())
+        self.assertEqual(self.count_asr(), 1)
+        # An older release may already have renamed the unverified reply to the raw filename.
+        partial.rename(raw)
+        status = json.loads(self.call("status", ep.name).stdout)
+        self.assertEqual((status["parts"], status["saved_parts"], status["pending_parts"]), (2, 0, [0]))
+        self.assertIn("unknown ASR outcome", self.call("resume", ep.name, "--no-notion", success=False).stderr)
+        self.assertIn("--recover-id", self.call("resume", ep.name, "--recover-only", success=False).stderr)
+        (ep / "download/source.m4a").unlink()
+        before = (self.root / "calls").read_text()
+        args = ["resume", ep.name, "--recover-only", "--recover-id", "fixture"]
+        self.call(*args, success=False)
+        self.assertEqual(raw.read_bytes(), unknown)
+        self.assertEqual(partial.read_bytes(), unknown)
+        self.provider_reply.write_text(self.completed_reply)
+        self.call(*args)
+        self.assertEqual(raw.read_text(), self.completed_reply)
+        self.assertTrue((part / "blake3.json").is_file())
+        self.assertEqual((part / "request.json").read_bytes(), request)
+        for name in ["asr.raw.json", "response.partial"]:
+            archives = list(part.glob(f"previous-response-*/{name}"))
+            self.assertEqual([f.read_bytes() for f in archives], [unknown])
+        self.assertFalse((rev / "part-0001").exists())
+        self.assertFalse((rev / "transcript.original.md").exists())
+        self.assertFalse((self.root / f"{ep.name}.md").exists())
+        self.assertIn("no outstanding", self.call(*args, success=False).stderr)
+        after = (self.root / "calls").read_text()
+        self.assertEqual(list(map(json.loads, after[len(before):].splitlines())), [
+            ["elevenlabs", "speech-to-text", "transcripts", "get", "--format", "raw", "--transcription-id", "fixture"]
+        ] * 2)
+        self.assertEqual(self.count_asr(), 1)
+
+    def test_regular_recover_id_continues_only_with_matching_plan_duration(self):
+        self.install_recovery_mock()
+        self.call(URL, "--no-notion", success=False)
+        ep = self.episode
+        plan_file = ep / "r1/plan.json"
+        original = plan_file.read_bytes()
+        plan = json.loads(original)
+        plan["duration"] += 1
+        changed = json.dumps(plan)
+        plan_file.write_text(changed)
+        self.provider_reply.write_text(self.completed_reply)
+        args = ["resume", ep.name, "--recover-id", "fixture", "--no-notion"]
+        self.assertIn("restore the verified plan", self.call(*args, success=False).stderr)
+        self.assertEqual(plan_file.read_text(), changed)
+        self.assertEqual(self.count_asr(), 1)
+        plan_file.write_bytes(original)
+        self.call(*args)
+        self.assertEqual(self.count_asr(), 2)
+        self.assertTrue((ep / "r1/part-0001/blake3.json").is_file())
+        self.assertTrue((ep / "r1/transcript.original.md").is_file())
 
     def test_continue_second_part(self):
         (self.root/"long").touch()
