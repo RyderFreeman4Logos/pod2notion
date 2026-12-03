@@ -177,8 +177,16 @@ impl Bot {
 
     // Pass the credential through a pipe. curl diagnostics and API descriptions can echo URLs.
     fn request(&self, method: &str, args: &[String]) -> Result<Value> {
+        self.request_with(method, || Ok(args.to_vec()))
+    }
+
+    fn request_with(
+        &self,
+        method: &str,
+        mut args: impl FnMut() -> Result<Vec<String>>,
+    ) -> Result<Value> {
         for attempt in 0..2 {
-            let (status, reply) = self.post(method, args)?;
+            let (status, reply) = self.post(method, &args()?)?;
             let code = reply["error_code"].as_u64().unwrap_or(status);
             if code == 429 {
                 let delay = reply["parameters"]["retry_after"].as_u64().unwrap_or(1);

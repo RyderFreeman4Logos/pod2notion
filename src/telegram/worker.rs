@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
@@ -28,10 +29,57 @@ struct Job {
     user: i64,
     url: String,
     update: i64,
+    #[serde(default)]
+    epoch: u64,
     status: Status,
     stage: String,
     sent: Vec<Sent>,
     smaller: Vec<Artifact>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Cursor {
+    offset: i64,
+    epoch: u64,
+    received_at: u64,
+}
+
+fn unix_seconds(time: SystemTime) -> Result<u64> {
+    Ok(time.duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+impl Cursor {
+    fn for_poll(path: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Current(Cursor),
+            Legacy(i64),
+        }
+        if !path.try_exists()? {
+            return Ok(Self {
+                epoch: 1,
+                ..Self::default()
+            });
+        }
+        let mut cursor = match store::read(path)? {
+            Saved::Current(c) => c,
+            Saved::Legacy(offset) => Self {
+                offset,
+                epoch: 0,
+                received_at: unix_seconds(path.metadata()?.modified()?)?,
+            },
+        };
+        // Unconfirmed updates expire after 24 hours. IDs can restart lower after a week.
+        if unix_seconds(SystemTime::now())?.saturating_sub(cursor.received_at) > 24 * 60 * 60 {
+            cursor.epoch = cursor
+                .epoch
+                .checked_add(1)
+                .context("Telegram cursor epoch overflow")?;
+            cursor.offset = 0;
+        }
+        Ok(cursor)
+    }
 }
 
 fn authorized(cfg: &Config, user: i64, chat: i64) -> bool {
@@ -187,10 +235,10 @@ impl Worker<'_> {
                 jobs.push((entry.path(), store::read::<Job>(&entry.path())?));
             }
         }
-        jobs.sort_by_key(|(_, j)| j.update);
+        jobs.sort_by_key(|(_, j)| (j.epoch, j.update));
         Ok(jobs)
     }
-    fn accept(&self, update: &Value, id: i64) -> Result<()> {
+    fn accept(&self, update: &Value, id: i64, epoch: u64) -> Result<()> {
         let msg = &update["message"];
         let (Some(user), Some(chat), Some(text)) = (
             msg["from"]["id"].as_i64(),
@@ -220,7 +268,7 @@ impl Worker<'_> {
             .count();
         let job = if path.exists() {
             let mut j: Job = store::read(&path)?;
-            if id <= j.update {
+            if epoch == j.epoch && id <= j.update {
                 return Ok(());
             }
             match (cmd, j.status) {
@@ -232,6 +280,7 @@ impl Worker<'_> {
                     "Already recorded. Use /resume URL after failure or /resend URL for another copy."),
             }
             j.update = id;
+            j.epoch = epoch;
             j.status = Status::Pending;
             j
         } else {
@@ -249,6 +298,7 @@ impl Worker<'_> {
                 user,
                 url: url.fetch,
                 update: id,
+                epoch,
                 status: Status::Pending,
                 stage: "download".into(),
                 sent: vec![],
@@ -501,26 +551,33 @@ pub(super) fn run(root: &Path, settings: &crate::Config, once: bool) -> Result<(
         bot,
         dir,
     };
-    let cursor = state.join("offset");
-    let mut offset: i64 = if cursor.exists() {
-        store::read(&cursor)?
-    } else {
-        0
-    };
+    let path = state.join("offset");
     w.drain()?;
     loop {
-        let args = json_args(
-            json!({"offset":offset,"limit":cfg.max_queued.min(100),"timeout":if once {0} else {30},"allowed_updates":["message"]}),
-        );
-        let updates = w.bot.request("getUpdates", &args)?;
+        let mut cursor = Cursor::default();
+        let updates = w.bot.request_with("getUpdates", || {
+            cursor = Cursor::for_poll(&path)?;
+            Ok(json_args(json!({
+                "offset": cursor.offset,
+                "limit": cfg.max_queued.min(100),
+                "timeout": if once { 0 } else { 30 },
+                "allowed_updates": ["message"]
+            })))
+        })?;
+        let received_at = unix_seconds(SystemTime::now())?;
         for update in updates.as_array().context("invalid Telegram updates")? {
             let id = update["update_id"].as_i64().context("invalid update ID")?;
-            if id < offset {
+            if id < cursor.offset {
                 continue;
             }
-            w.accept(update, id)?;
-            offset = id.checked_add(1).context("update ID overflow")?;
-            store::save(&cursor, &offset)?;
+            // Record this batch before a job can commit ahead of its acknowledgment.
+            if cursor.received_at != received_at {
+                cursor.received_at = received_at;
+                store::save(&path, &cursor)?;
+            }
+            w.accept(update, id, cursor.epoch)?;
+            cursor.offset = id.checked_add(1).context("update ID overflow")?;
+            store::save(&path, &cursor)?;
         }
         w.drain()?;
         if once {

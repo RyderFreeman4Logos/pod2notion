@@ -40,6 +40,7 @@ class Delivery(unittest.TestCase):
             (self.bin/tool).symlink_to(shutil.which(tool))
         (self.bin/"python3").symlink_to(sys.executable)
         self.updates = []
+        self.poll_response = None
         self.media = []
         self.messages = []
         self.reject = []
@@ -88,7 +89,10 @@ class Delivery(unittest.TestCase):
                         result = {"id": 42}
                     elif method == "getUpdates":
                         case.assertEqual(fields["allowed_updates"], ["message"])
-                        result = case.updates[:fields["limit"]]
+                        if case.poll_response:
+                            status, result = case.poll_response(fields["offset"])
+                        else:
+                            result = case.updates[:fields["limit"]]
                     else:
                         case.assertEqual(int(fields["chat_id"]), ME)
                         case.assertIn(fields["protect_content"], [True, b"true"])
@@ -120,7 +124,7 @@ class Delivery(unittest.TestCase):
                     reply = {"ok":True, "result":result}
                     if status != 200:
                         reply = {"ok":False, "error_code":status, "description":TOKEN,
-                                 "parameters":{"retry_after":1}}
+                                 "parameters":{"retry_after":0 if method == "getUpdates" else 1}}
                     payload = b"proxy limit" if status == 413 else json.dumps(reply).encode()
                     self.send_response(status)
                     self.send_header("Content-Length", str(len(payload)))
@@ -158,13 +162,14 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         return [r for r in self.calls() if r[:3] == ["elevenlabs","speech-to-text","convert"]
                 and "--dry-run" not in r]
 
-    def poll(self, *updates, expected=0):
+    def poll(self, *updates, expected=0, continuous=False):
         self.updates = list(updates)
         self.config.write_text(f"[telegram]\nmode='{MODE}'\nallowed_users=[17]\n"
                                f"allowed_chats=[{self.chat_allow}]\nmax_upload_bytes={self.cap}\n"
                                + (f"endpoint='{self.origin}'\n" if MODE == "local" else "")
                                + self.extra)
-        p = self.call("telegram", "run", "--once", expected=expected)
+        args = [] if continuous else ["--once"]
+        p = self.call("telegram", "run", *args, expected=expected)
         self.assertEqual(self.errors, [])
         self.assertNotIn(TOKEN, p.stdout+p.stderr)
         return p
@@ -180,6 +185,74 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
     def job(self):
         return json.loads(next((self.state/"jobs").glob("*.json")).read_text())
+
+    def test_idle_poller_resumes_legacy_job_in_new_update_sequence(self):
+        (self.root/"lose-audio").touch()
+        self.poll(update(900))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(len(self.media), 3)
+        # Start the live loop with the previous release's scalar cursor and untagged job.
+        cursor = self.state/"offset"
+        cursor.write_text("901")
+        job_path = next((self.state/"jobs").glob("*.json"))
+        job = self.job()
+        job.pop("epoch", None)
+        job_path.write_text(json.dumps(job))
+        offsets = []
+        def response(offset):
+            offsets.append(offset)
+            if len(offsets) == 1:
+                idle = time.time() - 8*24*3600
+                os.utime(cursor, (idle, idle))
+                return 200, []
+            if len(offsets) == 2:
+                # A plain duplicate and an unauthorized command must leave the failed job alone.
+                self.assertEqual(self.job()["status"], "Failed")
+                batch = [update(3), update(4, "/resume " + URL, user=99)]
+            elif len(offsets) == 3:
+                self.assertEqual(self.job()["status"], "Failed")
+                batch = [update(5, "/resume " + URL)]
+            elif len(offsets) == 4:
+                # Recheck before a rate-limited HTTP retry too.
+                saved = json.loads(cursor.read_text())
+                saved["received_at"] -= 8*24*3600
+                cursor.write_text(json.dumps(saved))
+                return 429, []
+            else:
+                return 503, []  # end this foreground poller deterministically
+            return 200, [u for u in batch if u["update_id"] >= offset]
+
+        self.poll_response = response
+        self.poll(continuous=True, expected=1)
+        self.assertEqual(offsets, [901, 0, 5, 6, 0])
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([m[0] for m in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_resend_after_idle_and_replay_before_cursor_commit(self):
+        self.poll(update(700))
+        cursor = self.state/"offset"
+        # A new sequence can even start with the same ID as a completed job.
+        saved = json.loads(cursor.read_text())
+        saved["received_at"] -= 8*24*3600
+        cursor.write_text(json.dumps(saved))
+        def after_idle(offset):
+            self.assertEqual(offset, 0)
+            return 200, [update(700, "/resend " + URL)]
+        self.poll_response = after_idle
+        self.poll()
+        self.assertEqual(len(self.media), 8)
+        self.assertTrue(all(isinstance(m[2], str) for m in self.media[4:]))
+
+        # Restore the cursor from before an accepted command, leaving its durable job untouched.
+        before_ack = cursor.read_bytes()
+        self.poll_response = None
+        self.poll(update(701, "/resend " + URL))
+        self.assertEqual(len(self.media), 12)
+        cursor.write_bytes(before_ack)
+        self.poll(update(701, "/resend " + URL))
+        self.assertEqual(len(self.media), 12)
+        self.assertEqual(len(self.paid()), 1)
 
     def test_random_reuse_is_explicit_and_fixed_per_speaker(self):
         (self.root/"short").unlink()
