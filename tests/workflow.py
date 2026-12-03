@@ -960,5 +960,110 @@ class Workflow(unittest.TestCase):
         self.assertEqual(len(calls("hymt")), 3)
         self.assertEqual(len(calls("md2audio")), 2)
 
+    def test_external_process_scope_and_explicit_missing_tool_failures(self):
+        (self.root / "short").touch()
+        fake_cli = Path(__file__).with_name("fake_cli.py").resolve()
+        for tool in ["hymt", "md2audio", "nln"]:
+            (self.bin / tool).symlink_to(fake_cli)
+
+        def all_calls():
+            p = self.root / "calls"
+            return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+        def run_and_audit(*args, success=True, env=None):
+            before = len(all_calls())
+            proc = subprocess.run(
+                [APP, *args],
+                cwd=self.root,
+                env=self.env if env is None else env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode == 0, success, proc.stderr)
+            delta = all_calls()[before:]
+            return proc, delta, {row[0] for row in delta}
+
+        # 1. Ordinary --no-notion ingest with hymt, md2audio, nln, and ntn ALL present in PATH:
+        #    invokes ONLY yt-dlp, ffprobe, and elevenlabs.
+        _, _, tools = run_and_audit(URL, "--no-notion", "-o", "scope-local")
+        self.assertEqual(tools, {"yt-dlp", "ffprobe", "elevenlabs"})
+        self.assertEqual(self.count_asr(), 1)
+        ep = self.episode
+        self.assertTrue((self.root / "scope-local" / f"{ep.name}.md").is_file())
+
+        # 2. Ordinary Notion publish with hymt and md2audio present in PATH:
+        #    invokes ONLY yt-dlp, ffprobe, elevenlabs, and ntn — never hymt or md2audio.
+        (self.bin / "nln").unlink()
+        pub, _, tools = run_and_audit("https://example.org/other", "-o", "scope-notion")
+        self.assertEqual(pub.stdout, "https://notion.so/" + "0" * 32 + "\n")
+        self.assertEqual(tools, {"yt-dlp", "ffprobe", "elevenlabs", "ntn"})
+        self.assertEqual(self.count_asr(), 2)
+
+        # 3. Offline render (md, --granular, srt, vtt) with PATH="" and no model/API env vars:
+        #    invokes 0 external processes and succeeds cleanly.
+        offline_env = {"HOME": self.env["HOME"], "PATH": "", "MOCK_ROOT": self.env["MOCK_ROOT"]}
+        for args, marker in [
+            (("render", ep.name, "--stdout", "-o", "scope-off-md"), "Schema: compact-v2"),
+            (("render", ep.name, "--granular", "--stdout", "-o", "scope-off-grn"), "Schema: granular-v2"),
+            (("render", ep.name, "--format", "srt", "--stdout", "-o", "scope-off-srt"), "speaker_0: first line"),
+            (("render", ep.name, "--format", "vtt", "--stdout", "-o", "scope-off-vtt"), "WEBVTT"),
+        ]:
+            rendered, delta, tools = run_and_audit(*args, env=offline_env)
+            self.assertEqual(delta, [], f"expected 0 external calls for {args}, got {delta}")
+            self.assertEqual(tools, set())
+            self.assertIn(marker, rendered.stdout)
+
+        # 4. --translate zh --no-notion without hymt in PATH:
+        #    fails explicitly mentioning hymt with no silent fallback and 0 extra external calls.
+        (self.bin / "hymt").unlink()
+        missing_hymt, delta, tools = run_and_audit(
+            URL, "--translate", "zh", "--no-notion", "-o", "scope-no-hymt", success=False
+        )
+        self.assertIn("hymt", missing_hymt.stderr)
+        self.assertEqual(delta, [])
+        self.assertEqual(tools, set())
+        self.assertFalse((self.root / "scope-no-hymt" / f"{ep.name}.zh.md").exists())
+        self.assertEqual(self.count_asr(), 2)
+
+        # 5. --translate zh --no-notion with hymt and md2audio present:
+        #    invokes ONLY hymt (0 md2audio, 0 elevenlabs, 0 ntn).
+        (self.bin / "hymt").symlink_to(fake_cli)
+        tr_ok, delta, tools = run_and_audit(URL, "--translate", "zh", "--no-notion", "-o", "scope-tr")
+        self.assertEqual(tools, {"hymt"})
+        self.assertEqual(len(delta), 3)
+        self.assertEqual(self.count_asr(), 2)
+        zh_md_path = self.root / tr_ok.stdout.strip()
+        self.assertTrue(zh_md_path.is_file())
+        saved_zh_md = zh_md_path.read_text()
+        t1_md_path = ep / "r1/translations/zh/t1/transcript.md"
+        self.assertEqual(t1_md_path.read_text(), saved_zh_md)
+
+        # 6. --translate zh --audio --no-notion without md2audio in PATH:
+        #    preserves completed translated Markdown and fails explicitly mentioning md2audio
+        #    with 0 extra hymt or ASR calls.
+        (self.bin / "md2audio").unlink()
+        missing_tts, delta, tools = run_and_audit(
+            URL, "--translate", "zh", "--audio", "--no-notion", "-o", "scope-no-tts", success=False
+        )
+        self.assertIn("md2audio", missing_tts.stderr)
+        self.assertEqual(delta, [])
+        self.assertEqual(tools, set())
+        self.assertEqual(t1_md_path.read_text(), saved_zh_md)
+        self.assertEqual((self.root / "scope-no-tts" / f"{ep.name}.zh.md").read_text(), saved_zh_md)
+        self.assertFalse((self.root / "scope-no-tts" / f"{ep.name}.zh.mp3").exists())
+        self.assertEqual(self.count_asr(), 2)
+
+        # 7. --translate zh --audio --no-notion with md2audio restored:
+        #    invokes ONLY md2audio + ffprobe (0 extra hymt, 0 extra ASR).
+        (self.bin / "md2audio").symlink_to(fake_cli)
+        tts_ok, delta, tools = run_and_audit(
+            URL, "--translate", "zh", "--audio", "--no-notion", "-o", "scope-tts"
+        )
+        self.assertEqual(tools, {"md2audio", "ffprobe"})
+        self.assertEqual([row[0] for row in delta], ["md2audio", "ffprobe"])
+        self.assertEqual(self.count_asr(), 2)
+        mp3_path = self.root / tts_ok.stdout.strip()
+        self.assertEqual(mp3_path.read_bytes(), b"fake mp3")
+
 if __name__ == "__main__":
     unittest.main()
