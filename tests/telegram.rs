@@ -9,6 +9,7 @@ test -z "$POD2NOTION_TELEGRAM_TOKEN" || exit 1
 case "$*" in *dummy*) exit 1;; esac
 /bin/cat >> requests
 if [ -f reject ]; then echo '{"ok":false,"error_code":401,"description":"dummy"}'; else echo '{"ok":true,"result":{"id":42}}'; fi
+printf 200
 "#).unwrap();
     fs::set_permissions(curl, fs::Permissions::from_mode(0o700)).unwrap();
     let config = tmp.path().join("config.toml");
@@ -38,6 +39,11 @@ if [ -f reject ]; then echo '{"ok":false,"error_code":401,"description":"dummy"}
             fs::read_to_string(tmp.path().join("requests")).unwrap(),
             "url = \"https://api.telegram.org/bot42:dummy/getMe\"\n"
         );
+    }
+    if local {
+        let out = run("[telegram]\nmode='local'\nendpoint='http://127.0.0.1:8081'");
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("2000000000"));
     }
     for (mode, ok) in [("cloud", cloud), ("local", local)] {
         let endpoint = if mode == "local" {
@@ -95,6 +101,26 @@ fn real_delivery_media() {
                     "cloud"
                 } else {
                     "local"
+                }
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+#[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+#[test]
+fn private_delivery_workflow() {
+    assert!(
+        Command::new("python3")
+            .args([
+                "tests/telegram_workflow.py",
+                env!("CARGO_BIN_EXE_pod2notion"),
+                if cfg!(feature = "telegram-tdlib") {
+                    "local"
+                } else {
+                    "cloud"
                 }
             ])
             .status()

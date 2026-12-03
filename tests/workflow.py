@@ -19,7 +19,8 @@ class Workflow(unittest.TestCase):
         (self.bin / "python3").symlink_to(sys.executable)
         for name in ["ntn", "elevenlabs", "yt-dlp", "ffprobe","ffmpeg"]:
             (self.bin / name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
-        self.env = {"HOME":tmp.name, "PATH":str(self.bin), "MOCK_ROOT":tmp.name}
+        self.env = {k: os.environ[k] for k in ["TMPDIR","TMP","TEMP"] if k in os.environ}
+        self.env.update(HOME=tmp.name, PATH=str(self.bin), MOCK_ROOT=tmp.name)
     def call(self, *args, success=True):
         p = subprocess.run([APP, *args], cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode==0, success, p.stderr)

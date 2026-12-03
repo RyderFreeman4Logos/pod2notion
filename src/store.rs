@@ -61,6 +61,7 @@ pub fn lock(dir: &Path) -> Result<File> {
 pub fn checked(cmd: &mut Command) -> Result<Output> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     let out = cmd
+        .env_remove("POD2NOTION_TELEGRAM_TOKEN")
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("starting {name}"))?;

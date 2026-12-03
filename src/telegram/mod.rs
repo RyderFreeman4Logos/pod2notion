@@ -1,10 +1,11 @@
 mod audio;
+mod worker;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    io::Write,
+    io::{Read, Write},
     process::{Command, Stdio},
 };
 use url::{Host, Url};
@@ -13,6 +14,12 @@ use url::{Host, Url};
 pub enum Action {
     /// Verify the selected endpoint and print the bot ID and upload budget
     Check,
+    /// Poll private messages and process the durable queue serially
+    Run {
+        /// Drain pending jobs, poll once without waiting, and drain new jobs
+        #[arg(long)]
+        once: bool,
+    },
     /// Prepare and list verified delivery files offline using the selected transport budget
     PrepareAudio { source: std::path::PathBuf },
 }
@@ -24,15 +31,51 @@ enum Mode {
     Local,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    restricted_downloader: Option<std::path::PathBuf>,
+    allowed_users: Vec<i64>,
+    allowed_chats: Vec<i64>,
+    max_queued: usize,
+    max_jobs: usize,
+    max_data_bytes: u64,
+    retry_upload_bytes: Option<u64>,
+    language: crate::edition::Language,
+    voices: Vec<String>,
+    single_voice: bool,
+    local_tts: bool,
+    volume: Option<String>,
+    notion_parent: Option<String>,
     audio: audio::Policy,
     mode: Option<Mode>,
     endpoint: Option<String>,
     max_upload_bytes: Option<u64>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            restricted_downloader: None,
+            allowed_users: vec![],
+            allowed_chats: vec![],
+            max_queued: 8,
+            max_jobs: 128,
+            max_data_bytes: 20_000_000_000,
+            retry_upload_bytes: None,
+            language: Default::default(),
+            voices: vec![],
+            single_voice: false,
+            local_tts: false,
+            volume: None,
+            notion_parent: None,
+            audio: Default::default(),
+            mode: None,
+            endpoint: None,
+            max_upload_bytes: None,
+        }
+    }
+}
 impl Config {
     fn transport(&self) -> Result<(Url, u64)> {
         let mode = self.mode.unwrap_or(if cfg!(feature = "telegram-bot") {
@@ -92,6 +135,15 @@ impl Config {
     }
 }
 
+#[derive(Debug)]
+struct TooLarge;
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram rejected the upload size")
+    }
+}
+impl std::error::Error for TooLarge {}
+
 struct Bot {
     endpoint: Url,
     token: String,
@@ -123,9 +175,48 @@ impl Bot {
 
     // Pass the credential through a pipe. curl diagnostics and API descriptions can echo URLs.
     fn request(&self, method: &str, args: &[String]) -> Result<Value> {
-        let mut child = Command::new("curl")
+        for attempt in 0..2 {
+            let (status, reply) = self.post(method, args)?;
+            let code = reply["error_code"].as_u64().unwrap_or(status);
+            if code == 429 {
+                let delay = reply["parameters"]["retry_after"].as_u64().unwrap_or(1);
+                std::thread::sleep(std::time::Duration::from_secs(delay));
+                ensure!(
+                    attempt == 0,
+                    "Telegram {method} rate limit persisted after retry"
+                );
+                continue;
+            }
+            if code == 413
+                || code == 400
+                    && reply["description"].as_str().is_some_and(|s| {
+                        s.to_ascii_lowercase().contains("too big")
+                            || s.to_ascii_lowercase().contains("too large")
+                    })
+            {
+                return Err(TooLarge.into());
+            }
+            ensure!(
+                (200..300).contains(&status) && reply["ok"] == true,
+                "Telegram {method} rejected (code {code})"
+            );
+            return reply
+                .get("result")
+                .cloned()
+                .context("missing Telegram result");
+        }
+        anyhow::bail!("Telegram retry exhausted")
+    }
+
+    fn post(&self, method: &str, args: &[String]) -> Result<(u64, Value)> {
+        let mut curl = Command::new("curl");
+        curl.arg("--disable");
+        // Keep the loopback token off environment-configured HTTP proxies.
+        if self.endpoint.scheme() == "http" {
+            curl.args(["--noproxy", "*"]);
+        }
+        let mut child = curl
             .args([
-                "--disable",
                 "--silent",
                 "--globoff",
                 "--proto",
@@ -136,6 +227,8 @@ impl Bot {
                 "900",
                 "--max-filesize",
                 "4194304",
+                "--write-out",
+                "\\n%{http_code}",
                 "--request",
                 "POST",
                 "--config",
@@ -155,20 +248,26 @@ impl Bot {
             self.token,
             method
         );
-        let out = child.wait_with_output()?;
+        let mut body = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .context("curl stdout")?
+            .take(4_194_305)
+            .read_to_end(&mut body);
+        let status = child.wait()?;
         written?;
-        ensure!(out.status.success(), "Telegram {method} transport failed");
-        let reply: Value =
-            serde_json::from_slice(&out.stdout).context("invalid Telegram response")?;
-        ensure!(
-            reply["ok"] == true,
-            "Telegram {method} rejected (code {})",
-            reply["error_code"].as_u64().unwrap_or(0)
-        );
-        reply
-            .get("result")
-            .cloned()
-            .context("missing Telegram result")
+        read?;
+        ensure!(body.len() <= 4_194_304, "Telegram response too large");
+        ensure!(status.success(), "Telegram {method} transport failed");
+        let split = body
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .context("missing HTTP status")?;
+        let (body, status) = body.split_at(split);
+        let status = std::str::from_utf8(status)?.trim().parse()?;
+        let value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        Ok((status, value))
     }
 
     fn id(&self) -> Result<i64> {
@@ -178,15 +277,23 @@ impl Bot {
     }
 }
 
-pub fn run(action: Action, cfg: &Config, root: &std::path::Path) -> Result<()> {
+pub fn run(action: Action, settings: &crate::Config, root: &std::path::Path) -> Result<()> {
+    let cfg = &settings.telegram;
     match action {
+        Action::Run { once } => return worker::run(root, settings, once),
         Action::Check => {
             let bot = Bot::connect(cfg)?;
             println!("bot {} | upload budget {} bytes", bot.id()?, bot.budget);
         }
         Action::PrepareAudio { source } => {
             let (_, budget) = cfg.transport()?;
-            for file in audio::prepare(&root.join("telegram/audio"), &source, budget, &cfg.audio)? {
+            for file in audio::prepare(
+                &root.join("telegram/audio"),
+                &source,
+                budget,
+                &cfg.audio,
+                u64::MAX,
+            )? {
                 println!("{}", file.display());
             }
         }

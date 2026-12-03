@@ -74,6 +74,12 @@ enum Action {
 }
 #[derive(Args, Default)]
 struct Run {
+    #[arg(skip)]
+    download_url: Option<String>,
+    #[arg(skip)]
+    downloader: Option<PathBuf>,
+    #[arg(skip)]
+    download_limit: Option<u64>,
     #[command(flatten)]
     edition: edition::Edition,
     #[command(flatten)]
@@ -149,6 +155,9 @@ fn episode(root: &Path, id: &str) -> Result<PathBuf> {
     Ok(ep)
 }
 fn locate(root: &Path, url: &str) -> Result<String> {
+    locate_with(root, url, None)
+}
+fn locate_with(root: &Path, url: &str, downloader: Option<&Path>) -> Result<String> {
     let norm = url_norm::canonicalize_url(url)?;
     let urls_dir = root.join("urls");
     let canonical_alias = urls_dir.join(hash(norm.canonical.as_bytes()));
@@ -180,7 +189,7 @@ fn locate(root: &Path, url: &str) -> Result<String> {
         save(&canonical_alias, known_id)?;
         return Ok(known_id.clone());
     }
-    let m = media::discover(&norm.fetch)?;
+    let m = media::discover(&norm.fetch, downloader)?;
     let id = m.key();
     let ep = root.join("episodes").join(&id);
     let _lock = lock(&ep)?;
@@ -262,23 +271,48 @@ fn export(ep: &Path, rev: &Path, id: &str, options: &Export) -> Result<Transcrip
         output,
     })
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Artifact {
+    OriginalAudio,
+    Transcript,
+    Translation,
+    Speech,
+}
+
+type StageCallback<'a> = dyn FnMut(&str, &str, Artifact, &Path) -> Result<()> + 'a;
+#[derive(Default)]
+struct Stages<'a>(Option<&'a mut StageCallback<'a>>);
+impl Stages<'_> {
+    fn ready(&mut self, episode: &str, rev: &str, kind: Artifact, path: &Path) -> Result<()> {
+        if let Some(callback) = self.0.as_mut() {
+            callback(episode, rev, kind, path)?;
+        }
+        Ok(())
+    }
+}
+
 fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
-    let ep = episode(root, id)?;
-    let _lock = lock(&ep)?;
-    eprintln!("Episode {id}");
-    let meta = read(&ep.join("metadata.json"))?;
+    let output = process_stages(root, id, r, cfg, &mut Stages::default())?;
+    if r.export.stdout {
+        write_stdout(output.as_bytes())
+    } else {
+        writeln!(io::stdout().lock(), "{output}")?;
+        Ok(())
+    }
+}
+fn destination(ep: &Path, r: &Run, cfg: &Config) -> Result<Option<String>> {
     let dest = ep.join("destination.json");
     let mut parent = if dest.exists() {
         Some(read::<String>(&dest)?)
     } else {
         None
     };
-    if !r.no_notion
-        && let Some(s) = r
-            .parent
-            .as_ref()
-            .or(parent.as_ref())
-            .or(cfg.parent.as_ref())
+    if let Some(s) = r
+        .parent
+        .as_ref()
+        .or(parent.as_ref())
+        .or(cfg.parent.as_ref())
     {
         let normalized = notion::canonical_parent(s)?;
         if ep.join("notion/create.json").exists() || ep.join("notion/page.json").exists() {
@@ -290,6 +324,29 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
         save(&dest, &normalized)?;
         parent = Some(normalized);
     }
+    Ok(parent)
+}
+fn process_stages(
+    root: &Path,
+    id: &str,
+    r: &Run,
+    cfg: &Config,
+    stages: &mut Stages<'_>,
+) -> Result<String> {
+    r.edition.validate_backend()?;
+    let ep = episode(root, id)?;
+    let _lock = lock(&ep)?;
+    eprintln!("Episode {id}");
+    let mut meta: media::Metadata = read(&ep.join("metadata.json"))?;
+    if let Some(url) = &r.download_url {
+        meta.webpage_url = url.clone();
+    }
+    let defer_publication = stages.0.is_some();
+    let parent = if r.no_notion || defer_publication {
+        None
+    } else {
+        destination(&ep, r, cfg)?
+    };
     let current = ep.join("revision.json");
     let old = if current.exists() { revision(&ep)? } else { 0 };
     let number = if old == 0 || r.retranscribe {
@@ -317,7 +374,7 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
         );
         p
     } else {
-        let audio = media::download(&ep, &meta)?;
+        let audio = media::download(&ep, &meta, r.download_limit, r.downloader.as_deref())?;
         let settings = Settings {
             vad: r.vad,
             model: r
@@ -342,6 +399,15 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
         p
     };
     save(&current, &number)?;
+    let rev_name = format!("r{number}");
+    if stages.0.is_some() {
+        let audio = media::download(&ep, &meta, r.download_limit, r.downloader.as_deref())?;
+        ensure!(
+            audio.hash == plan.audio_hash,
+            "delivery audio differs from planned ASR input"
+        );
+        stages.ready(id, &rev_name, Artifact::OriginalAudio, &ep.join(audio.file))?;
+    }
     let complete = plan
         .parts
         .iter()
@@ -352,7 +418,7 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
             !dir.join("transcript.original.md").exists(),
             "rendered revision has lost raw ASR data; restore its backup"
         );
-        let audio = media::download(&ep, &meta)?;
+        let audio = media::download(&ep, &meta, r.download_limit, r.downloader.as_deref())?;
         ensure!(
             audio.hash == plan.audio_hash,
             "audio differs from planned ASR input"
@@ -368,11 +434,11 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
     } else {
         ensure!(r.recover_id.is_none(), "no outstanding ASR request");
     }
-    let rev_name = format!("r{number}");
     let mut result;
     let document;
+    let mut for_publication = None;
     if let Some(lang) = r.edition.translate
-        && r.no_notion
+        && (r.no_notion || defer_publication)
         && !r.export.granular
         && r.export.format.unwrap_or(Format::Md) == Format::Md
         && dir.join("transcript.original.md").is_file()
@@ -393,8 +459,14 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
             asr_fingerprint: &asr_fp,
             segments_fingerprint: &seg_fp,
         };
-        let (local_output, translated_doc) =
-            edition::generate(&source, &dir, &r.export.output_dir, lang, &r.edition)?;
+        let (local_output, translated_doc) = edition::generate(
+            &source,
+            &dir,
+            &r.export.output_dir,
+            lang,
+            &r.edition,
+            stages,
+        )?;
         let canonical_bytes = fs::read(dir.join("transcript.original.md"))?;
         atomic(
             &r.export.output_dir.join(format!("{id}.md")),
@@ -412,40 +484,52 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
                 asr_fingerprint: &t.doc.asr_fingerprint,
                 segments_fingerprint: &t.doc.segments_fingerprint,
             };
-            translated = edition::generate(&source, &dir, &r.export.output_dir, lang, &r.edition)?;
+            translated = edition::generate(
+                &source,
+                &dir,
+                &r.export.output_dir,
+                lang,
+                &r.edition,
+                stages,
+            )?;
             (&translated.0, &translated.1)
         } else {
             (&t.path, &t.output)
         };
         result = local_output.display().to_string();
-        if !r.no_notion {
-            match notion::Notion::connect() {
-                Ok(n) => {
-                    let target = parent.as_deref().unwrap_or("workspace");
-                    save(&dest, &target)?;
-                    result = notion::publish(&n, &dir, target, id, &t)?;
-                }
-                Err(e) if e.is::<notion::Unavailable>() && parent.is_none() && !r.republish => {
-                    eprintln!("{e}; exported locally")
-                }
-                Err(e) => return Err(e),
-            }
-        }
         document = doc_ref.clone();
+        for_publication = Some(t);
+    }
+    if !r.no_notion {
+        let parent = if defer_publication {
+            destination(&ep, r, cfg)?
+        } else {
+            parent
+        };
+        let t = match for_publication {
+            Some(t) => t,
+            None => export(&ep, &dir, id, &r.export)?,
+        };
+        match notion::Notion::connect() {
+            Ok(n) => {
+                let target = parent.as_deref().unwrap_or("workspace");
+                save(&ep.join("destination.json"), &target)?;
+                result = notion::publish(&n, &dir, target, id, &t)?;
+            }
+            Err(e) if e.is::<notion::Unavailable>() && parent.is_none() && !r.republish => {
+                eprintln!("{e}; exported locally")
+            }
+            Err(e) => return Err(e),
+        }
     }
     if cfg.retain_audio == Some(false) {
         let audio: media::Audio = read(&ep.join("audio.json"))?;
-        let path = ep.join(audio.file);
+        let path = audio.path(&ep, stages.0.is_some())?;
         if path.is_file() {
             fs::remove_file(path)?;
         }
     }
-    if r.export.stdout {
-        write_stdout(document.as_bytes())
-    } else {
-        writeln!(io::stdout().lock(), "{result}")?;
-        Ok(())
-    }
+    Ok(if r.export.stdout { document } else { result })
 }
 fn run() -> Result<()> {
     let mut args: Vec<_> = env::args_os().collect();
@@ -560,7 +644,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
-        Action::Telegram { action } => telegram::run(action, &cfg.telegram, &root),
+        Action::Telegram { action } => telegram::run(action, &cfg, &root),
         Action::Doctor => {
             let mut ok = true;
             for (name, flag) in [

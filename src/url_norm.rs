@@ -187,6 +187,12 @@ fn extract_youtube_id(url: &Url) -> Option<String> {
     candidate.filter(|id| is_valid_youtube_id(id))
 }
 
+#[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+pub(crate) fn direct_platform_episode(url: &Url) -> bool {
+    extract_youtube_id(url).is_some_and(|id| id.len() == 11)
+        || extract_twitter_status(url).is_some()
+}
+
 fn is_valid_twitter_suffix(rest: &[&str]) -> bool {
     match rest {
         [] => true,

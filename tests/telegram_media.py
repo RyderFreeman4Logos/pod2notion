@@ -22,6 +22,13 @@ def props(path):
     return json.loads(data)["streams"][0]
 
 
+def packets(path):
+    data = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                                    "-show_packets", "-show_entries", "packet=data_hash",
+                                    "-show_data_hash", "sha256", "-of", "json", path])
+    return [packet["data_hash"] for packet in json.loads(data)["packets"]]
+
+
 def digest(file):
     return hashlib.sha256(file.read_bytes()).digest()
 
@@ -58,6 +65,8 @@ class Audio(unittest.TestCase):
                     parts = prepare(source, budget)
                     self.assertEqual(len(parts) > 1, budget == 16000)
                     self.assertEqual(sorted(parts), parts)
+                    if ext == "m4a" and budget == 16000:
+                        self.assertEqual([h for part in parts for h in packets(part)], packets(source))
                     self.assertTrue(all(0 < p.stat().st_size <= budget for p in parts))
                     self.assertTrue(all(props(p)["channels"] == channels for p in parts))
                     self.assertAlmostEqual(sum(float(props(p)["duration"]) for p in parts),
@@ -72,8 +81,7 @@ class Audio(unittest.TestCase):
             ff("-i", root / "test.m4a", "-c:a", "copy", raw)
             remux, = prepare(raw, 200000, "auto_compress=false")
             self.assertEqual(remux.suffix, ".m4a")
-            self.assertEqual(ff("-i", raw, "-f", "s16le", "-"),
-                             ff("-i", remux, "-f", "s16le", "-")[:len(ff("-i", raw, "-f", "s16le", "-"))])
+            self.assertEqual(packets(remux), packets(raw))
             remux.write_bytes(b"bad")
             prepare(raw, 200000, "auto_compress=false", ok=False)
             self.assertFalse(list(root.rglob(".tmp*")))

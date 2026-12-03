@@ -211,6 +211,7 @@ pub fn transcribe(
         let writer = output.as_file().try_clone()?;
         output.persist(&response)?;
         let status = cli
+            .env_remove("POD2NOTION_TELEGRAM_TOKEN")
             .env("ELEVENLABS_RETRIES", "0")
             .env("ELEVENLABS_TELEMETRY", "off")
             .env(

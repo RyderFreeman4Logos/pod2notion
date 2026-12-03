@@ -205,6 +205,7 @@ fn publish(
     dir: &Path,
     duration: f64,
     budget: u64,
+    max_new_bytes: u64,
 ) -> Result<Vec<PathBuf>> {
     let mut total = 0.;
     let mut hashes = Vec::new();
@@ -232,6 +233,14 @@ fn publish(
         &staging.path().join("manifest.json"),
         &Manifest { ext, hashes },
     )?;
+    let mut bytes = 0u64;
+    for file in fs::read_dir(staging.path())? {
+        bytes = bytes.saturating_add(file?.metadata()?.len());
+    }
+    ensure!(
+        bytes <= max_new_bytes,
+        "delivery cache exceeds remaining storage budget"
+    );
     fs::rename(staging.path(), dir)?;
     fs::File::open(dir.parent().context("delivery cache parent")?)?.sync_all()?;
     cached(dir, budget)
@@ -242,6 +251,7 @@ pub(super) fn prepare(
     source: &Path,
     budget: u64,
     policy: &Policy,
+    max_new_bytes: u64,
 ) -> Result<Vec<PathBuf>> {
     ensure!(
         (0.5..=1.).contains(&policy.target_size_ratio)
@@ -293,7 +303,7 @@ pub(super) fn prepare(
         if let Ok(parts) = convert(&source, tmp.path(), codec, None, None)
             && parts[0].metadata()?.len() <= budget
         {
-            return publish(&parts, tmp, &files, stream.duration, budget);
+            return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
         }
     }
     ensure!(
@@ -308,16 +318,18 @@ pub(super) fn prepare(
             break;
         }
         let tmp = tempfile::tempdir_in(&entry)?;
-        let parts = convert(
+        let Ok(parts) = convert(
             &source,
             tmp.path(),
             policy.codec,
             Some((rate, channels)),
             None,
-        )?;
+        ) else {
+            break;
+        };
         let bytes = parts[0].metadata()?.len();
         if bytes <= budget {
-            return publish(&parts, tmp, &files, stream.duration, budget);
+            return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
         }
         rate *= target / bytes as f64 * 0.96;
     }
@@ -336,7 +348,7 @@ pub(super) fn prepare(
             if let Ok(parts) = convert(&source, tmp.path(), codec, None, Some(slice))
                 && largest(&parts)? <= budget
             {
-                return publish(&parts, tmp, &files, stream.duration, budget);
+                return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
             }
         }
     }
@@ -355,7 +367,7 @@ pub(super) fn prepare(
         )?;
         let bytes = largest(&parts)?;
         if bytes <= budget {
-            return publish(&parts, tmp, &files, stream.duration, budget);
+            return publish(&parts, tmp, &files, stream.duration, budget, max_new_bytes);
         }
         seconds *= target / bytes as f64 * 0.9;
     }
