@@ -19,7 +19,8 @@ class Workflow(unittest.TestCase):
         (self.bin / "python3").symlink_to(sys.executable)
         for name in ["ntn", "elevenlabs", "yt-dlp", "ffprobe","ffmpeg"]:
             (self.bin / name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
-        self.env = {"HOME":tmp.name, "PATH":str(self.bin), "MOCK_ROOT":tmp.name}
+        self.env = {k: os.environ[k] for k in ["TMPDIR","TMP","TEMP"] if k in os.environ}
+        self.env.update(HOME=tmp.name, PATH=str(self.bin), MOCK_ROOT=tmp.name)
     def call(self, *args, success=True):
         p = subprocess.run([APP, *args], cwd=self.root, env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode==0, success, p.stderr)
@@ -106,6 +107,51 @@ class Workflow(unittest.TestCase):
         self.assertEqual(other_blocks.read_bytes(),untouched)
         self.assertIn("ASR revision: r2",db.read_text())
         self.assertEqual(self.count_asr(),3)
+
+    def test_interrupted_legacy_markdown_migration(self):
+        (self.root / "short").touch()
+        (self.bin / "hymt").symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        self.call(URL, "--no-notion")
+        rev = self.episode / "r1"
+        original = rev / "transcript.original.md"
+        modern = original.read_text()
+        head = dict(line.strip().split(": ", 1) for line in modern.split("\n\n")[1].splitlines())
+        legacy = "\n".join(line for line in modern.splitlines() if not line.startswith("ASR fingerprint:"))
+        legacy = legacy.replace(f" | ASR fingerprint: {head['ASR fingerprint']}", "")
+        legacy = legacy.replace("compact-v2", "compact-v1").replace("Segments fingerprint:", "Source fingerprint:")
+        legacy = legacy.replace(" | S000", " | speaker\\_0 | S000")
+        old = ("# \\<Talk\\>\n\nhttps://example.org/p · hymt (zh)\n\n"
+               "**S00001 [00:00:00.000] speaker\\_0**\n\nold one\n\n"
+               "**S00002–S00003 [00:00:04.000] speaker\\_1**\n\nold rest\n\n")
+        for marker in (False, True):
+            with self.subTest(matching_marker=marker):
+                t = rev / "translations/zh/t1"
+                t.mkdir(parents=True, exist_ok=True)
+                for f in t.glob("*.json"):
+                    f.unlink()
+                saved = t / "transcript.md"
+                saved.write_text(old)
+                original.write_text(modern if marker else legacy)
+                if marker:
+                    (t / "source.json").write_text(json.dumps({
+                        "asr_fingerprint":head["ASR fingerprint"],
+                        "segments_fingerprint":head["Segments fingerprint"]}))
+                (self.root / "lose-translation").touch()
+                args = (URL, "--translate", "zh", "--no-notion")
+                self.assertIn("incomplete translation", self.call(*args, success=False).stderr)
+                self.assertEqual(saved.read_text(), old)
+                calls = (self.root / "hymt-inputs").read_text().splitlines()
+                self.call(*args)
+                new = (self.root / "hymt-inputs").read_text().splitlines()[len(calls):]
+                self.assertEqual(list(map(json.loads, new)), ["second line", "third line"])
+                self.assertEqual(original.read_text(), modern)
+                self.assertIn("Schema: translated-v1", saved.read_text())
+                self.assertEqual(self.count_asr(), 1)
+                saved.write_text("arbitrary damage\n")
+                self.call(*args, success=False)
+                (t / "source.json").unlink()
+                self.call(*args, success=False)
+                self.assertEqual(saved.read_text(), "arbitrary damage\n")
 
     def test_translation_and_audio_resume_by_url(self):
         (self.root/"short").touch()

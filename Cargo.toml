@@ -6,6 +6,11 @@ rust-version = "1.89"
 publish = false
 description = "Resumable diarized transcription of individual episodes"
 
+[features]
+default = ["telegram-bot", "telegram-tdlib"]
+telegram-bot = []
+telegram-tdlib = []
+
 [dependencies]
 anyhow = "1"
 blake3 = "1"

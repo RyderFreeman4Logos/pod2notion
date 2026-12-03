@@ -4,3 +4,35 @@ model = "scribe_v3"
 # parent = "page:YOUR_PRIVATE_PARENT_UUID"
 # data_dir = "/absolute/path/to/pod2notion-data"
 # retain_audio = false   # Remove source audio after successful export/publication
+
+# Only used by the explicit telegram command. Inject POD2NOTION_TELEGRAM_TOKEN separately.
+# [telegram]
+# mode = "cloud"
+# max_upload_bytes = 50000000
+# For the official --local server:
+# mode = "local"
+# endpoint = "http://127.0.0.1:8081"
+# In [telegram], set both allowlists before running the poller.
+# allowed_users = [123456789]
+# allowed_chats = [123456789]   # private 1:1 chat with the same user
+# language = "zh"               # or "en"
+# voices = ["zh-TW-HsiaoChenNeural"]
+# random_reuse = false         # allow fixed sharing when voices run out; conflicts with single_voice
+# single_voice = false
+# local_tts = false             # true requires single_voice and a numeric voice, default 0
+# volume = "1.50"               # local_tts only
+# notion_parent = "page:YOUR_PRIVATE_PARENT_UUID"
+# max_queued = 8
+# max_jobs = 128                 # includes completed records for deduplication
+# max_data_bytes = 20000000000
+# retry_upload_bytes = 40000000  # must be lower than max_upload_bytes
+# restricted_downloader = "/absolute/path/to/operator-managed-egress-wrapper"
+
+# [telegram.audio]
+# auto_compress = true
+# target_size_ratio = 0.98
+# codec = "aac"          # AAC-LC/M4A or "mp3"
+# mono = false           # Keep stereo during encoding
+# min_mono_kbps = 32
+# min_stereo_kbps = 64
+# max_kbps = 192

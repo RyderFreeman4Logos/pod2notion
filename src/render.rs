@@ -1184,6 +1184,108 @@ fn parse_bold_compact_locator(raw: &str) -> Result<(&str, usize, usize)> {
     let (first_id, last_id) = parse_id_range(range_str)?;
     Ok((ts, first_id, last_id))
 }
+/// Recognize the previous writer's complete compact document before replaying trusted ASR.
+pub(crate) fn legacy_compact(md: &str, episode: &str, revision: &str, fp: &str) -> Result<bool> {
+    if !md
+        .split("\n\n")
+        .nth(1)
+        .is_some_and(|header| header.lines().any(|l| l.trim_end() == "Schema: compact-v1"))
+    {
+        return Ok(false);
+    }
+    let chunks = split_markdown_blocks(md)?;
+    parse_markdown_title(&chunks[0])?;
+    let mut blocks = vec![("paragraph", unescape_header_block(&chunks[1]))];
+    let mut iter = chunks[2..].iter().peekable();
+    if iter.next_if(|s| s.as_str() == "## Chapters").is_some() {
+        blocks.push(("heading_2", "Chapters".into()));
+        while let Some(ch) = iter.next_if(|s| s.as_str() != "## Full transcript") {
+            blocks.push(("paragraph", unescape(ch)));
+        }
+    }
+    ensure!(
+        iter.next().is_some_and(|s| s == "## Full transcript"),
+        "missing legacy transcript heading"
+    );
+    blocks.push(("heading_2", "Full transcript".into()));
+    let tail = iter.next_back().context("missing legacy transcript tail")?;
+    while let Some(loc) = iter.next() {
+        let loc = loc
+            .strip_prefix("**")
+            .and_then(|s| s.strip_suffix("**"))
+            .context("invalid legacy locator")?;
+        let body = iter.next().context("missing legacy transcript body")?;
+        blocks.push((
+            "paragraph",
+            format!("{}\n{}", unescape(loc), unescape(body)),
+        ));
+    }
+    blocks.push(("paragraph", unescape_pipe_record(tail)?));
+    let refs = blocks
+        .iter()
+        .map(|(k, v)| (*k, v.as_str()))
+        .collect::<Vec<_>>();
+    verify_blocks_inner(&refs, episode, revision, None, fp, SchemaVersion::V1)?;
+    Ok(true)
+}
+
+pub(crate) fn legacy_translation(md: &str, doc: &ParsedDocument, lang: &str) -> Result<bool> {
+    let Some((title, rest)) = md.split_once("\n\n") else {
+        return Ok(false);
+    };
+    let Some((byline, body)) = rest.split_once("\n\n") else {
+        return Ok(false);
+    };
+    let Some(source) = byline.strip_suffix(&format!(" · hymt ({lang})")) else {
+        return Ok(false);
+    };
+    parse_markdown_title(title)?;
+    let source = unescape(source);
+    ensure!(
+        source == doc.source
+            || crate::url_norm::canonicalize_url(&source)
+                .is_ok_and(|url| url.canonical == doc.source)
+            || doc
+                .source
+                .split_once('?')
+                .is_some_and(|(bare, _)| bare == source),
+        "legacy translation source mismatch"
+    );
+    let mut next = 1;
+    let mut has_text = false;
+    for block in body.trim_end().split("\n\n").filter(|s| !s.is_empty()) {
+        if let Some(loc) = block.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+            ensure!(next == 1 || has_text, "missing legacy translation body");
+            let (range, rest) = loc
+                .split_once(" [")
+                .context("invalid legacy translation locator")?;
+            let (time, speaker) = rest
+                .split_once(']')
+                .context("invalid legacy translation timestamp")?;
+            let (first, last) = parse_id_range(range)?;
+            ensure!(
+                is_valid_full_time(time)
+                    && (speaker.is_empty() || speaker.starts_with(' '))
+                    && first == next
+                    && last <= doc.segment_count,
+                "invalid legacy translation range"
+            );
+            next = last + 1;
+            has_text = false;
+        } else {
+            ensure!(
+                next > 1 && !block.trim().is_empty(),
+                "invalid legacy translation body"
+            );
+            has_text = true;
+        }
+    }
+    ensure!(
+        next - 1 == doc.segment_count && (has_text || doc.segment_count == 0),
+        "incomplete legacy translation"
+    );
+    Ok(true)
+}
 pub fn parse_canonical_markdown(
     md: &str,
     expected_episode: &str,

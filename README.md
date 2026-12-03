@@ -182,3 +182,49 @@ cargo test --locked
 测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR、Notion、hymt 与 md2audio，覆盖有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏、无外部命令与无模型凭据时的离线重放，以及各模式外部进程白名单（普通转录/Notion 发布不调用 hymt/md2audio，缺少所请求工具时显式报错且不回退）。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
 MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。本期按当前默认分配会在合成前提示音色不足。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
+
+## Telegram transport
+
+Only an explicit `pod2notion telegram` command connects to the Bot API. Create a private bot using BotFather's `/newbot` and inject its token as `POD2NOTION_TELEGRAM_TOKEN` through your service's secret environment. Run `pod2notion telegram check` to verify the bot ID and effective upload budget. Both modes use the system curl executable and stream files with multipart uploads.
+
+| Source build flags | Modes |
+| --- | --- |
+| Default | Hosted (default), local |
+| `--no-default-features --features telegram-bot` | Hosted |
+| `--no-default-features --features telegram-tdlib` | Local, explicit endpoint required |
+| `--no-default-features` | CLI workflows only |
+
+Append these flags to the source install command. Run `just check` for the local feature matrix. The hosted endpoint is https://api.telegram.org and its default budget is 50,000,000 bytes. For local mode configure an existing official `telegram-bot-api --local` server (2,000,000,000 bytes by default). Lower either limit with `max_upload_bytes`. Network errors leave the selected endpoint in effect.
+
+Install and operate the local server separately with your own Telegram application ID and hash. Bind it to loopback, or protect a remote connection with TLS and restricted network access. Multipart works across separate container mounts. Local-mode files still go to Telegram. To move a bot from the hosted API, stop its poller and explicitly call the hosted Bot API's `logOut` method before starting the local server. See the [official deployment and migration instructions](https://github.com/tdlib/telegram-bot-api#usage).
+
+Use `pod2notion telegram prepare-audio SOURCE` to print the ordered playable files offline. It uses the same policy for original downloads and TTS. A fitting MP3 or AAC/M4A keeps its exact bytes. Other compatible streams are remuxed when feasible. The encoder targets 98% of the cap, checks the actual size and adjusts bitrate from measured results (up to three attempts from the source). Stereo is retained by default. Below the quality floor it splits a continuous stream into playable parts, preferring packet copy. Each part is size-checked and decoded, and their combined duration is checked. A very small budget can fail if container overhead or the 512-part limit dominates.
+
+The optional settings in `[telegram.audio]` control the target ratio, codec, channel count and bitrate bounds. Disable `auto_compress` to require unchanged bytes or a lossless remux. Verified derivatives under `DATA/telegram/audio` are keyed by source checksum, policy, budget and encoder-policy version. Original media and TTS stay in their existing locations.
+
+### Run a private delivery bot
+
+Inject the BotFather token into the process environment and configure both numeric allowlists. For a direct conversation the chat ID equals the user's ID. Only a private message from an authorized human in an authorized chat can enqueue work. The default target language is Simplified Chinese.
+
+```toml
+[telegram]
+allowed_users = [123456789]
+allowed_chats = [123456789]
+language = "zh"
+```
+
+Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
+
+By default the bot accepts public HTTPS YouTube video and X status links and passes reconstructed platform URLs to yt-dlp. To support other public yt-dlp sites, set `telegram.restricted_downloader` to an absolute executable path. This operator-managed wrapper must accept the yt-dlp argument vector, enforce public-only egress for its process **and all descendants** (DNS changes, redirects, manifests and media requests included), deny access to local/internal resources, and return the usual discovery/download JSON. Use a restricted network namespace or an enforcing egress proxy with direct network access disabled. Merely forwarding to yt-dlp provides no network isolation. Both discovery and download, including source recovery, invoke this same executable. A missing or failing wrapper stops the job. Only HTTP(S) URLs with public DNS names, default ports and no embedded credentials are admitted in this mode. The bot revalidates the discovered source before downloading. Ordinary CLI ingestion retains its own yt-dlp configuration.
+
+Use `telegram.voices`, `single_voice` and `language` for casting. By default, TTS stops if the voice pool is smaller than the speaker count. Set `telegram.random_reuse = true` to let additional speakers share voices with a fixed assignment per speaker and episode. This setting is mutually exclusive with `single_voice`, including local TTS. For md2audio's local backend set `single_voice = true`, `local_tts = true` and optionally `volume = "1.50"` and one numeric voice ID (default 0). The ordinary CLI also accepts `--single-voice --local-tts --volume 1.50` with `--translate LANG --audio`. Local and Edge syntheses have separate caches. To publish the original transcript after all four deliveries, explicitly set `telegram.notion_parent` to a private page or data source the operator has authorized. The bot sends its verified page URL.
+
+One worker holds a per-bot lock and uses the CLI's episode locks, ASR request records, translation checkpoints and TTS checksums. Keep the data directory private. The bot stores its polling offset and per-chat job/send receipts under `DATA/telegram/bots/BOT_ID`. It acknowledges an update after saving its job.
+
+After more than 24 hours without updates, the next poll starts at the earliest unconfirmed update. Telegram can assign a lower ID after a week of inactivity. The worker keeps existing jobs and send receipts and compares update IDs within each active sequence. Existing numeric cursor files and job records are read automatically. [Telegram update retention and identifiers](https://core.telegram.org/bots/api#getting-updates)
+
+Normal URL resubmission deduplicates canonical variants. After a crash, restart the poller. After a reported failure, fix the indicated stage and send `/resume URL`. For unknown ASR outcomes use the ordinary CLI's `resume EPISODE --recover-id ID --no-notion` with the known provider ID before resuming delivery. The bot never sets the paid retry or retranscription flags. A discarded original is fetched again and must match its saved hash. `retain_audio = false` removes the source after successful processing and delivery.
+
+`/resend URL` explicitly requests another delivery and reuses recorded Telegram file IDs for matching parts. A crash or lost reply between Telegram accepting a message and the local receipt being saved can duplicate that message. Confirmed parts are skipped on resume. The client waits for Telegram's `retry_after` and retries a rate-limited request once. If the server rejects the first audio part as oversized, the adapter retries preparation from the source with `retry_upload_bytes` (default 80% of the budget). A later-part rejection stops the job; lower the configured budget and explicitly resend to restart the set in order.
+
+`max_queued` bounds pending jobs (default 8). `max_jobs` also bounds retained history (default 128). With the worker stopped, archive completed job records outside its jobs directory to accept new episodes once history fills. Archiving removes the corresponding delivery deduplication record. `max_data_bytes` defaults to 20,000,000,000 bytes across the data directory. It gates admission and stage transitions, limits the requested download size, and bounds publication of delivery derivatives. External encoders, provider checkpoints and temporary downloads can consume additional space during a stage. Use a dedicated quota-limited volume for a hard filesystem ceiling. Preserve ASR checkpoints when reclaiming space.

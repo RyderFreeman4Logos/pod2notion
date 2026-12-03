@@ -9,8 +9,10 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, ValueEnum, Deserialize, Serialize, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum Language {
+    #[default]
     Zh,
     En,
 }
@@ -45,6 +47,12 @@ pub struct Edition {
     /// Use one voice for every speaker (the preferred voice or one supplied with --voice)
     #[arg(long, requires = "audio")]
     single_voice: bool,
+    /// Use the md2audio local single-voice backend (numeric voice ID, default 0)
+    #[arg(long, requires = "single_voice")]
+    local_tts: bool,
+    /// Local TTS amplitude multiplier (e.g. 1.50)
+    #[arg(long, requires = "local_tts")]
+    volume: Option<String>,
     /// Start a fresh translation and bypass hymt cache for its unfinished turns
     #[arg(long, requires = "translate")]
     retranslate: bool,
@@ -161,6 +169,7 @@ fn translate_turn(dir: &Path, lang: Language, source: &str, fresh: bool) -> Resu
         cmd.arg("--no-cache");
     }
     let result = cmd
+        .env_remove("POD2NOTION_TELEGRAM_TOKEN")
         .stdin(fs::File::open(input)?)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -225,6 +234,61 @@ fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
 }
 
 impl Edition {
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    pub(crate) fn delivery(
+        lang: Language,
+        voices: &[String],
+        random_reuse: bool,
+        single_voice: bool,
+        local_tts: bool,
+        volume: Option<String>,
+    ) -> Result<Self> {
+        let voice = voices
+            .iter()
+            .map(|v| parse_voice_name(v).map_err(anyhow::Error::msg))
+            .collect::<Result<Vec<_>>>()?;
+        let options = Self {
+            translate: Some(lang),
+            audio: true,
+            voice,
+            random_reuse,
+            single_voice,
+            local_tts,
+            volume,
+            ..Self::default()
+        };
+        options.validate_backend()?;
+        Ok(options)
+    }
+    pub(crate) fn validate_backend(&self) -> Result<()> {
+        ensure!(
+            !(self.random_reuse && self.single_voice),
+            "random_reuse and single_voice are mutually exclusive"
+        );
+        if self.local_tts {
+            ensure!(
+                self.single_voice
+                    && self.voice.len() <= 1
+                    && self.voice.iter().all(|v| v.parse::<u32>().is_ok()),
+                "local TTS requires single_voice and a numeric voice ID"
+            );
+        }
+        if let Some(vol) = &self.volume {
+            let (whole, frac) = vol.split_once('.').unwrap_or((vol, ""));
+            ensure!(
+                self.local_tts
+                    && !whole.is_empty()
+                    && whole.len() <= 6
+                    && frac.len() <= 2
+                    && whole
+                        .bytes()
+                        .chain(frac.bytes())
+                        .all(|b| b.is_ascii_digit()),
+                "volume requires local TTS and a nonnegative decimal (up to two decimal places)"
+            );
+        }
+        Ok(())
+    }
     fn default_pool(&self, dir: &Path, episode: &str, lang: Language) -> Result<Vec<String>> {
         let pin = dir.join("default-voices.json");
         let (catalog, preferred) = lang.voice_catalog();
@@ -292,9 +356,14 @@ impl Edition {
     }
 }
 
-fn audio(dir: &Path, plan: &AudioPlan, force: bool, output: &Path) -> Result<()> {
+fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<()> {
     let root = audio_root(dir, plan)?;
-    let attempt = generation(&root, force)?;
+    let root = if opt.local_tts {
+        root.join(hash(&serde_json::to_vec(&("local", &opt.volume))?))
+    } else {
+        root
+    };
+    let attempt = generation(&root, opt.resynthesize)?;
     let cache = if attempt == 1 {
         root
     } else {
@@ -338,12 +407,19 @@ fn audio(dir: &Path, plan: &AudioPlan, force: bool, output: &Path) -> Result<()>
                     .arg(&script);
             }
         }
+        if opt.local_tts {
+            cmd.arg("--local-tts");
+        }
+        if let Some(vol) = &opt.volume {
+            cmd.args(["--volume", vol]);
+        }
         if attempt > 1 {
             // A fresh cache regenerates the audio and retains checkpoints for interrupted synthesis.
             cmd.env("XDG_CACHE_HOME", cache.canonicalize()?.join("cache"));
         }
         eprintln!("Synthesizing {}", output.display());
         let status = cmd
+            .env_remove("POD2NOTION_TELEGRAM_TOKEN")
             .stdin(Stdio::null())
             .stdout(std::io::stderr())
             .stderr(Stdio::inherit())
@@ -489,7 +565,11 @@ fn build_audio_plan(
     ensure!(!spoken_entries.is_empty(), "no spoken text to synthesize");
 
     if opt.single_voice {
-        let voice = opt.resolve_single_voice(dir, &translated_doc.episode, lang)?;
+        let voice = if opt.local_tts {
+            opt.voice.first().cloned().unwrap_or_else(|| "0".into())
+        } else {
+            opt.resolve_single_voice(dir, &translated_doc.episode, lang)?
+        };
         let mut speech = String::new();
         for (_, spoken) in &spoken_entries {
             speech.push_str(spoken);
@@ -551,6 +631,7 @@ pub fn generate(
     dest: &Path,
     lang: Language,
     opt: &Edition,
+    stages: &mut crate::Stages<'_>,
 ) -> Result<(PathBuf, String)> {
     let canonical_path = rev.join("transcript.original.md");
     let canonical_md = fs::read_to_string(&canonical_path)
@@ -564,6 +645,12 @@ pub fn generate(
     )
     .with_context(|| format!("validating canonical Markdown {}", canonical_path.display()))?;
 
+    stages.ready(
+        source.episode,
+        source.revision,
+        crate::Artifact::Transcript,
+        &canonical_path,
+    )?;
     let root = rev.join("translations").join(lang.code());
     let generation = generation(&root, opt.retranslate)?;
     let dir = root.join(format!("t{generation}"));
@@ -572,31 +659,35 @@ pub fn generate(
         asr_fingerprint: canonical_doc.asr_fingerprint.clone(),
         segments_fingerprint: canonical_doc.segments_fingerprint.clone(),
     };
-    let had_source = ensure_translation_source(&dir, &expected_source)?;
+    ensure_translation_source(&dir, &expected_source)?;
 
     let transcript_path = dir.join("transcript.md");
-    let markdown = if had_source && transcript_path.exists() {
+    let markdown = if transcript_path.exists() {
         let saved = fs::read_to_string(&transcript_path).with_context(|| {
             format!("reading translated Markdown {}", transcript_path.display())
         })?;
-        let parsed = render::parse_translated_markdown(
-            &saved,
-            source.episode,
-            source.revision,
-            &canonical_doc.asr_fingerprint,
-            &canonical_doc.segments_fingerprint,
-            lang.code(),
-        )
-        .with_context(|| {
-            format!(
-                "validating translated Markdown {}",
-                transcript_path.display()
-            )
-        })?;
-        if translated_matches_canonical(&canonical_doc, &parsed) {
-            saved
-        } else {
+        if render::legacy_translation(&saved, &canonical_doc, lang.code())? {
             translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
+        } else {
+            let parsed = render::parse_translated_markdown(
+                &saved,
+                source.episode,
+                source.revision,
+                &canonical_doc.asr_fingerprint,
+                &canonical_doc.segments_fingerprint,
+                lang.code(),
+            )
+            .with_context(|| {
+                format!(
+                    "validating translated Markdown {}",
+                    transcript_path.display()
+                )
+            })?;
+            if translated_matches_canonical(&canonical_doc, &parsed) {
+                saved
+            } else {
+                translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
+            }
         }
     } else {
         translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
@@ -605,6 +696,12 @@ pub fn generate(
     let filename = format!("{}.{}", source.episode, lang.code());
     let path = dest.join(format!("{filename}.md"));
     atomic(&path, markdown.as_bytes())?;
+    stages.ready(
+        source.episode,
+        &format!("{}/t{generation}", source.revision),
+        crate::Artifact::Translation,
+        &transcript_path,
+    )?;
     eprintln!("Translated Markdown: {}", path.display());
     if opt.audio {
         // TTS always consumes the saved, validated translated Markdown from disk.
@@ -627,7 +724,13 @@ pub fn generate(
         })?;
         let plan = build_audio_plan(opt, rev, &dir, &canonical_doc, &translated_doc, lang)?;
         let mp3 = dest.join(format!("{filename}.mp3"));
-        audio(&dir, &plan, opt.resynthesize, &mp3)?;
+        audio(&dir, &plan, opt, &mp3)?;
+        stages.ready(
+            source.episode,
+            &format!("{}/t{generation}", source.revision),
+            crate::Artifact::Speech,
+            &mp3,
+        )?;
         eprintln!("Translated audio: {}", mp3.display());
         return Ok((mp3, saved_translated_md));
     }

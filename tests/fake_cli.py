@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 
+assert "POD2NOTION_TELEGRAM_TOKEN" not in os.environ
 args = sys.argv[1:]
 tool = Path(sys.argv[0]).name
 root = Path(os.environ["MOCK_ROOT"])
@@ -37,7 +38,7 @@ if tool == "hymt":
 if tool == "md2audio":
     assert args and args[0] == "synth", args
     assert "--no-strip" in args, args
-    input_path = Path(args[-1])
+    input_path = Path(args[args.index("-o") + 2])
     assert input_path.is_file(), f"missing md2audio input: {input_path}"
     if "--multi-speaker" in args:
         assert "--speaker-config" in args and "--voice" not in args, args
@@ -48,7 +49,7 @@ if tool == "md2audio":
         assert args[args.index("--voice") + 1], args
     (root/"audio-cache").write_text(os.environ.get("XDG_CACHE_HOME",""))
     target = Path(args[args.index("-o") + 1])
-    target.write_bytes(b"fake mp3")
+    target.write_bytes((root/"tts.mp3").read_bytes() if (root/"tts.mp3").exists() else b"fake mp3")
     fail_once("lose-audio")
     sys.exit(0)
 
@@ -106,7 +107,7 @@ if tool == "yt-dlp":
             {"start_time": 40.0, "end_time": 1400.0, "title": "Chapter Beta *2*"},
         ]
     if "--dump-single-json" not in args:
-        Path("source.m4a").write_bytes(b"sample")
+        Path("source.m4a").write_bytes((root/"input.m4a").read_bytes() if (root/"input.m4a").exists() else b"sample")
         data["filepath"] = str(Path("source.m4a").absolute())
     reply(data)
 if tool == "ffprobe":

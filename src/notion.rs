@@ -49,6 +49,7 @@ impl Notion {
         let mut error = anyhow::Error::new(Unavailable);
         for cli in ["nln", "ntn"] {
             if !Command::new(cli)
+                .env_remove("POD2NOTION_TELEGRAM_TOKEN")
                 .args(["api", "--help"])
                 .output()
                 .is_ok_and(|o| o.status.success())
@@ -75,7 +76,9 @@ impl Notion {
     fn api(&self, method: &str, path: &str, body: Option<&V>, query: &[String]) -> Result<V> {
         for attempt in 0..4 {
             let mut c = Command::new(&self.cli);
-            c.args(["api", path, "-X", method]).args(query);
+            c.env_remove("POD2NOTION_TELEGRAM_TOKEN")
+                .args(["api", path, "-X", method])
+                .args(query);
             if self.file_auth {
                 c.env("NOTION_KEYRING", "0");
             }

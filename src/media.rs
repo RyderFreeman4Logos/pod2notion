@@ -47,10 +47,13 @@ impl Metadata {
         episode_key(&self.extractor_key, &self.id)
     }
 }
-fn ytdlp() -> Command {
-    let mut c = Command::new("yt-dlp");
+fn ytdlp(program: Option<&Path>) -> Command {
+    let mut c = Command::new(program.unwrap_or(Path::new("yt-dlp")));
+    c.env_remove("POD2NOTION_TELEGRAM_TOKEN");
     c.arg("--ignore-config");
-    if let Some(file) = std::env::var_os("POD2NOTION_YTDLP_CONFIG") {
+    if program.is_none()
+        && let Some(file) = std::env::var_os("POD2NOTION_YTDLP_CONFIG")
+    {
         c.arg("--config-locations").arg(file);
     }
     c.args([
@@ -61,10 +64,11 @@ fn ytdlp() -> Command {
     ]);
     c
 }
-pub fn discover(url: &str) -> Result<Metadata> {
+pub fn discover(url: &str, program: Option<&Path>) -> Result<Metadata> {
     let fetch = crate::url_norm::canonicalize_url(url)?.fetch;
     let data: Value = serde_json::from_slice(
-        &checked(ytdlp().args(["--dump-single-json", "--skip-download", "--", &fetch]))?.stdout,
+        &checked(ytdlp(program).args(["--dump-single-json", "--skip-download", "--", &fetch]))?
+            .stdout,
     )?;
     ensure!(
         data["entries"].is_null() && data["is_live"] != true,
@@ -81,19 +85,25 @@ pub struct Audio {
     pub hash: String,
 }
 pub fn probe(path: &Path) -> Result<f64> {
+    probe_with(path, false)
+}
+fn probe_with(path: &Path, restricted: bool) -> Result<f64> {
+    let mut cmd = Command::new("ffprobe");
+    if restricted {
+        cmd.args(["-protocol_whitelist","file","-format_whitelist","mov,mp4,m4a,3gp,3g2,mj2,mp3,matroska,webm,ogg,flac,wav,aac,ac3,eac3,aiff,asf,ape,mpc,mpegts"]);
+    }
     let out = checked(
-        Command::new("ffprobe")
-            .args([
-                "-v",
-                "error",
-                "-select_streams",
-                "a:0",
-                "-show_entries",
-                "stream=index:format=duration",
-                "-of",
-                "json",
-            ])
-            .arg(path),
+        cmd.args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=index:format=duration",
+            "-of",
+            "json",
+        ])
+        .arg(path),
     )?;
     let v: Value = serde_json::from_slice(&out.stdout)?;
     ensure!(v["streams"][0]["index"].is_number(), "no audio stream");
@@ -104,11 +114,43 @@ pub fn probe(path: &Path) -> Result<f64> {
     ensure!(d.is_finite() && d > 0., "invalid media duration");
     Ok(d)
 }
-pub fn download(dir: &Path, meta: &Metadata) -> Result<Audio> {
+impl Audio {
+    pub(crate) fn path(&self, dir: &Path, restricted: bool) -> Result<std::path::PathBuf> {
+        let ext = self
+            .file
+            .strip_prefix("download/source.")
+            .context("invalid cached download path")?;
+        ensure!(
+            !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()),
+            "invalid cached audio extension"
+        );
+        let parent = dir.join("download");
+        if restricted && parent.exists() {
+            ensure!(
+                parent.canonicalize()?.starts_with(dir.canonicalize()?),
+                "unexpected download directory"
+            );
+        }
+        let path = dir.join(&self.file);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            ensure!(meta.is_file(), "expected regular source audio");
+        }
+        Ok(path)
+    }
+}
+pub fn download(
+    dir: &Path,
+    meta: &Metadata,
+    limit: Option<u64>,
+    program: Option<&Path>,
+) -> Result<Audio> {
     let receipt = dir.join("audio.json");
     if receipt.exists() {
         let audio: Audio = read(&receipt)?;
-        if dir.join(&audio.file).exists() {
+        if audio.path(dir, limit.is_some())?.exists() {
+            if limit.is_some() {
+                probe_with(&dir.join(&audio.file), true)?;
+            }
             ensure!(
                 digest(&dir.join(&audio.file))? == audio.hash,
                 "cached audio checksum mismatch"
@@ -118,7 +160,15 @@ pub fn download(dir: &Path, meta: &Metadata) -> Result<Audio> {
     }
     let staging = dir.join("download");
     fs::create_dir_all(&staging)?;
-    let out = checked(ytdlp().current_dir(&staging).args([
+    ensure!(
+        limit.is_none() || staging.canonicalize()?.starts_with(dir.canonicalize()?),
+        "unexpected download directory"
+    );
+    let mut cmd = ytdlp(program);
+    if let Some(bytes) = limit {
+        cmd.args(["--max-filesize", &bytes.to_string()]);
+    }
+    let out = checked(cmd.current_dir(&staging).args([
         "-x",
         "--audio-format",
         "best",
@@ -139,14 +189,24 @@ pub fn download(dir: &Path, meta: &Metadata) -> Result<Audio> {
         .file_name()
         .and_then(|s| s.to_str())
         .context("invalid file name")?;
-    ensure!(file.starts_with("source."), "unexpected download path");
+    ensure!(
+        file.strip_prefix("source.")
+            .is_some_and(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric())),
+        "unexpected download path"
+    );
     let path = staging.join(file);
-    let bytes = path.metadata()?.len();
+    let metadata = fs::symlink_metadata(&path)?;
+    ensure!(metadata.is_file(), "expected regular downloaded audio");
+    let bytes = metadata.len();
+    ensure!(
+        limit.is_none_or(|max| bytes <= max),
+        "download exceeds remaining storage budget"
+    );
     ensure!(bytes > 0, "empty download");
     let audio = Audio {
         file: format!("download/{file}"),
         bytes,
-        duration: probe(&path)?,
+        duration: probe_with(&path, limit.is_some())?,
         hash: digest(&path)?,
     };
     if receipt.exists() {
