@@ -49,6 +49,9 @@ enum Action {
     #[command(hide = true)]
     Resume {
         episode: String,
+        /// Recover one outstanding part without starting another submission or exporting.
+        #[arg(long, requires = "recover_id")]
+        recover_only: bool,
         #[command(flatten)]
         run: Run,
     },
@@ -64,7 +67,7 @@ enum Action {
         episode: String,
     },
     #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
-    /// Check the explicitly selected Telegram Bot API endpoint
+    /// Run the Telegram worker, check its endpoint, or prepare audio for delivery
     Telegram {
         #[command(subcommand)]
         action: telegram::Action,
@@ -123,7 +126,7 @@ struct Export {
     #[arg(long)]
     granular: bool,
 }
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
@@ -280,13 +283,27 @@ enum Artifact {
     Speech,
 }
 
-type StageCallback<'a> = dyn FnMut(&str, &str, Artifact, &Path) -> Result<()> + 'a;
+/// All callbacks run under the episode lock. Returning an error stops the pipeline.
+pub(crate) trait StageEvents {
+    fn ready(&mut self, episode: &str, revision: &str, kind: Artifact, path: &Path) -> Result<()>;
+    /// Estimate approval using episode duration and the audio still requiring new submissions.
+    fn preflight(
+        &mut self,
+        episode: &str,
+        revision: &str,
+        duration: f64,
+        remaining_secs: f64,
+    ) -> Result<()>;
+    /// Authorize and reserve one submission before its durable request intent is written.
+    fn bill(&mut self, episode: &str, revision: &str, part: usize, seconds: f64) -> Result<()>;
+    fn rejected(&mut self, episode: &str, revision: &str, part: usize) -> Result<()>;
+}
 #[derive(Default)]
-struct Stages<'a>(Option<&'a mut StageCallback<'a>>);
+pub(crate) struct Stages<'a>(pub Option<&'a mut dyn StageEvents>);
 impl Stages<'_> {
     fn ready(&mut self, episode: &str, rev: &str, kind: Artifact, path: &Path) -> Result<()> {
         if let Some(callback) = self.0.as_mut() {
-            callback(episode, rev, kind, path)?;
+            callback.ready(episode, rev, kind, path)?;
         }
         Ok(())
     }
@@ -354,14 +371,16 @@ fn process_stages(
     } else {
         old
     };
-    let dir = ep.join(format!("r{number}"));
+    let rev_name = format!("r{number}");
+    let dir = ep.join(&rev_name);
     fs::create_dir_all(&dir)?;
     let plan_path = dir.join("plan.json");
     ensure!(
         old != number || plan_path.exists(),
         "active revision has lost its ASR plan"
     );
-    let plan: Plan = if plan_path.exists() {
+    let had_plan = plan_path.try_exists()?;
+    let plan: Plan = if had_plan {
         let p: Plan = read(&plan_path)?;
         ensure!(
             r.model.as_ref().is_none_or(|s| s == &p.settings.model)
@@ -374,6 +393,12 @@ fn process_stages(
         );
         p
     } else {
+        if let Some(events) = &mut stages.0
+            && r.recover_id.is_none()
+            && let Some(duration) = meta.duration.filter(|d| d.is_finite() && *d > 0.)
+        {
+            events.preflight(id, &rev_name, duration, duration)?;
+        }
         let audio = media::download(&ep, &meta, r.download_limit, r.downloader.as_deref())?;
         let settings = Settings {
             vad: r.vad,
@@ -399,39 +424,59 @@ fn process_stages(
         p
     };
     save(&current, &number)?;
-    let rev_name = format!("r{number}");
-    if stages.0.is_some() {
-        let audio = media::download(&ep, &meta, r.download_limit, r.downloader.as_deref())?;
-        ensure!(
-            audio.hash == plan.audio_hash,
-            "delivery audio differs from planned ASR input"
-        );
-        stages.ready(id, &rev_name, Artifact::OriginalAudio, &ep.join(audio.file))?;
-    }
-    let complete = plan
-        .parts
-        .iter()
-        .enumerate()
-        .all(|(i, _)| dir.join(format!("part-{i:04}/asr.raw.json")).exists());
+    let complete = asr::checkpoints(&dir, &plan)?.0 == plan.parts.len();
     if !complete {
         ensure!(
             !dir.join("transcript.original.md").exists(),
             "rendered revision has lost raw ASR data; restore its backup"
         );
+    }
+    if stages.0.is_some() || !complete {
+        let estimate = if complete {
+            asr::Submissions::default()
+        } else {
+            asr::submissions(&dir, &plan, r)?
+        };
+        let seconds = estimate.seconds;
+        if had_plan
+            && seconds > 0.
+            && let Some(events) = &mut stages.0
+            && let Some(duration) = meta.duration.filter(|d| d.is_finite() && *d > 0.)
+        {
+            let receipt = ep.join("audio.json");
+            if !receipt.try_exists()?
+                || !read::<media::Audio>(&receipt)?
+                    .path(&ep, true)?
+                    .try_exists()?
+            {
+                events.preflight(id, &rev_name, duration, seconds)?;
+            }
+        }
         let audio = media::download(&ep, &meta, r.download_limit, r.downloader.as_deref())?;
         ensure!(
             audio.hash == plan.audio_hash,
             "audio differs from planned ASR input"
         );
-        asr::transcribe(
-            &dir,
-            &ep,
-            &audio,
-            &plan,
-            r.retry_unknown,
-            r.recover_id.as_deref(),
+        if seconds > 0. {
+            ensure!(
+                (plan.duration - audio.duration).abs() <= 0.05,
+                "measured audio duration differs from the ASR plan; restore the verified plan before submitting"
+            );
+            if let Some(events) = &mut stages.0 {
+                events.preflight(id, &rev_name, audio.duration, seconds)?;
+            }
+        }
+        stages.ready(
+            id,
+            &rev_name,
+            Artifact::OriginalAudio,
+            &ep.join(&audio.file),
         )?;
-    } else {
+        if !complete {
+            asr::transcribe(&dir, estimate, &audio, &plan, (id, &rev_name), r, stages)?;
+        }
+    }
+    if complete {
         ensure!(r.recover_id.is_none(), "no outstanding ASR request");
     }
     let mut result;
@@ -522,14 +567,20 @@ fn process_stages(
             Err(e) => return Err(e),
         }
     }
-    if cfg.retain_audio == Some(false) {
-        let audio: media::Audio = read(&ep.join("audio.json"))?;
-        let path = audio.path(&ep, stages.0.is_some())?;
-        if path.is_file() {
-            fs::remove_file(path)?;
-        }
+    if !defer_publication && cfg.retain_audio == Some(false) {
+        remove_source_audio(&ep, false)?;
     }
     Ok(if r.export.stdout { document } else { result })
+}
+
+/// Remove the downloaded file while holding the episode lock, retaining the receipt for replay.
+pub(crate) fn remove_source_audio(ep: &Path, restricted: bool) -> Result<()> {
+    let audio: media::Audio = read(&ep.join("audio.json"))?;
+    let path = audio.path(ep, restricted)?;
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => Ok(result?),
+    }
 }
 fn run() -> Result<()> {
     let mut args: Vec<_> = env::args_os().collect();
@@ -563,7 +614,13 @@ fn run() -> Result<()> {
         .config
         .unwrap_or(xdg("XDG_CONFIG_HOME", ".config")?.join("config.toml"));
     let cfg: Config = match fs::read_to_string(&file) {
-        Ok(s) => toml::from_str(&s)?,
+        Ok(s) => toml::from_str(&s).map_err(|e: toml::de::Error| {
+            anyhow::anyhow!(
+                "invalid configuration in {} at byte {:?}",
+                file.display(),
+                e.span().map(|r| r.start)
+            )
+        })?,
         Err(e) if e.kind() == io::ErrorKind::NotFound && !explicit_config => Config::default(),
         Err(e) => return Err(e.into()),
     };
@@ -587,7 +644,25 @@ fn run() -> Result<()> {
                 Ok(())
             }
         }
-        Action::Resume { episode: id, run } => process(&root, &id, &run, &cfg),
+        Action::Resume {
+            episode: id,
+            run,
+            recover_only,
+        } => {
+            if recover_only {
+                let ep = episode(&root, &id)?;
+                let _lock = lock(&ep)?;
+                let dir = ep.join(format!("r{}", revision(&ep)?));
+                return asr::recover_only(
+                    &dir,
+                    &read(&dir.join("plan.json"))?,
+                    run.recover_id
+                        .as_deref()
+                        .context("--recover-only requires --recover-id")?,
+                );
+            }
+            process(&root, &id, &run, &cfg)
+        }
         Action::Render {
             episode: id,
             export: opts,
@@ -620,21 +695,11 @@ fn run() -> Result<()> {
             if dir.join("plan.json").exists() {
                 let plan: Plan = read(&dir.join("plan.json"))?;
                 state["parts"] = json!(plan.parts.len());
-                state["saved_parts"] = json!(
-                    (0..plan.parts.len())
-                        .filter(|i| dir.join(format!("part-{i:04}/asr.raw.json")).is_file())
-                        .count()
-                );
+                let (saved, pending) = asr::checkpoints(&dir, &plan)?;
+                state["saved_parts"] = json!(saved);
                 state["model"] = json!(plan.settings.model);
                 state["rendered"] = json!(dir.join("transcript.original.md").is_file());
-                state["pending_parts"] = json!(
-                    (0..plan.parts.len())
-                        .filter(|i| {
-                            let p = dir.join(format!("part-{i:04}"));
-                            p.join("request.json").exists() && !p.join("asr.raw.json").exists()
-                        })
-                        .collect::<Vec<_>>()
-                );
+                state["pending_parts"] = json!(pending);
                 let receipt = ep.join("notion/verified.json");
                 if receipt.exists() {
                     state["verified_publication"] = read(&receipt)?;
@@ -644,7 +709,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
-        Action::Telegram { action } => telegram::run(action, &cfg, &root),
+        Action::Telegram { action } => telegram::run(action, &cfg, &root, &file),
         Action::Doctor => {
             let mut ok = true;
             for (name, flag) in [

@@ -89,6 +89,8 @@ if tool == "yt-dlp":
             title="Aliased Episode",
             webpage_url="https://example.org/canonical-slug?ref_src=embed",
         )
+    if (root / "metadata-duration").is_file():
+        data["duration"] = float((root / "metadata-duration").read_text())
     if (root / "chapters").exists():
         data["chapters"] = [
             {"start_time": 0.0, "end_time": 5.0, "title": "Intro <1>"},

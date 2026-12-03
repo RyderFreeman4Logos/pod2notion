@@ -77,6 +77,12 @@ class Audio(unittest.TestCase):
                 self.assertEqual(p.returncode == 0, ok, p.stderr)
                 return list(map(Path, p.stdout.splitlines()))
 
+            # A valid standalone CAF is readable by the host but excluded by the input policy.
+            unsupported = root / "tone.caf"
+            ff("-f", "lavfi", "-i", "sine=duration=0.1", "-c:a", "pcm_s16le", unsupported)
+            self.assertEqual(props(unsupported)["channels"], 1)
+            prepare(unsupported, 50000, ok=False)
+
             for ext, channels, encoder in [("m4a", 1, ["-b:a", "160k"]),
                                            ("mp3", 2, ["-q:a", "0"]),
                                            ("flac", 2, [])]:

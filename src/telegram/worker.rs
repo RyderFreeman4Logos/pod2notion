@@ -1,19 +1,26 @@
 //! Single poller per bot. Commit each job mutation before acknowledging its update.
-use super::{Bot, Config, TooLarge, audio};
+mod control;
+use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
 use anyhow::{Context, Result, ensure};
+use control::Delivery;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use url::Url;
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 enum Status {
     Pending,
+    AwaitingConfirm,
+    AwaitingOwnerApproval,
     Failed,
     Done,
 }
@@ -35,6 +42,32 @@ struct Job {
     stage: String,
     sent: Vec<Sent>,
     smaller: Vec<Artifact>,
+    #[serde(default)]
+    message_id: Option<i64>,
+    #[serde(default)]
+    last_event: String,
+    #[serde(default)]
+    requester: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    ticket: String,
+    #[serde(default)]
+    expires: u64,
+    #[serde(default)]
+    confirmed: bool,
+    #[serde(default)]
+    approved_by: Option<i64>,
+    #[serde(default)]
+    quoted_usd: f64,
+    #[serde(default)]
+    grant_revision: String,
+    #[serde(default)]
+    notice: Option<String>,
+    #[serde(default)]
+    owner_notice: Option<String>,
+    #[serde(default)]
+    cleanup_episode: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -85,8 +118,8 @@ impl Cursor {
 fn authorized(cfg: &Config, user: i64, chat: i64) -> bool {
     user > 0
         && user == chat
-        && cfg.allowed_users.contains(&user)
-        && cfg.allowed_chats.contains(&chat)
+        && (cfg.owner_user_id == Some(user)
+            || (cfg.allowed_users.contains(&user) && cfg.allowed_chats.contains(&chat)))
 }
 
 // Generic sites require the operator-controlled downloader at both network boundaries.
@@ -127,15 +160,24 @@ fn source(raw: &str, restricted: bool) -> Result<url_norm::CanonicalUrl> {
     Ok(url)
 }
 
-fn usage(dir: &Path) -> Result<u64> {
+fn usage(dir: &Path) -> std::io::Result<u64> {
     let mut total = 0u64;
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let ty = entry.file_type()?;
-        if ty.is_dir() {
-            total = total.saturating_add(usage(&entry.path())?);
-        } else if ty.is_file() {
-            total = total.saturating_add(entry.metadata()?.len());
+        let bytes = (|| -> std::io::Result<u64> {
+            let entry = entry?;
+            let ty = entry.file_type()?;
+            if ty.is_file() {
+                return Ok(entry.metadata()?.len());
+            }
+            if ty.is_dir() {
+                return usage(&entry.path());
+            }
+            Ok(0)
+        })();
+        match bytes {
+            Ok(bytes) => total = total.saturating_add(bytes),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(total)
@@ -155,23 +197,41 @@ fn json_args(body: Value) -> Vec<String> {
         body.to_string(),
     ]
 }
+fn reply_parameters(id: i64) -> Value {
+    json!({"message_id":id, "allow_sending_without_reply":true})
+}
+
+impl Job {
+    fn reply(&self) -> Option<i64> {
+        self.message_id.filter(|_| self.chat < 0)
+    }
+    fn waiting(&self) -> bool {
+        matches!(
+            self.status,
+            Status::AwaitingConfirm | Status::AwaitingOwnerApproval
+        )
+    }
+}
+
 impl Bot {
-    fn message(&self, chat: i64, msg: &str) -> Result<()> {
-        self.request(
-            "sendMessage",
-            &json_args(json!({"chat_id":chat,"text":msg,"protect_content":true})),
-        )?;
+    fn message(&self, chat: i64, msg: &str, reply: Option<i64>) -> Result<()> {
+        let mut body = json!({"chat_id":chat,"text":msg,"protect_content":true});
+        if let Some(id) = reply {
+            body["reply_parameters"] = reply_parameters(id);
+        }
+        self.request("sendMessage", &json_args(body))?;
         Ok(())
     }
     fn upload(
         &self,
-        chat: i64,
+        target: (i64, Option<i64>),
         file: &Path,
         audio: bool,
         caption: &str,
         budget: u64,
         reuse: Option<&str>,
     ) -> Result<String> {
+        let (chat, reply) = target;
         let (method, field) = if audio {
             ("sendAudio", "audio")
         } else {
@@ -179,16 +239,17 @@ impl Bot {
         };
         let bytes = fs::symlink_metadata(file)?;
         ensure!(
-            bytes.is_file() && (1..=budget.min(self.budget)).contains(&bytes.len()),
-            "artifact exceeds upload budget or is not a regular file"
+            bytes.is_file() && bytes.len() > 0,
+            "invalid delivery artifact"
         );
-        let args = if let Some(id) = reuse {
-            json_args(json!({"chat_id":chat,field:id,"caption":caption,"protect_content":true}))
-        } else {
+        if bytes.len() > budget.min(self.budget) {
+            return Err(TooLarge.into());
+        }
+        let upload = || -> Result<Value> {
             let path = file.to_str().context("invalid file path")?;
             ensure!(!path.chars().any(char::is_control), "invalid upload path");
             let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
-            vec![
+            let mut args = vec![
                 "--form-string".into(),
                 format!("chat_id={chat}"),
                 "--form-string".into(),
@@ -197,9 +258,28 @@ impl Bot {
                 "protect_content=true".into(),
                 "--form".into(),
                 format!("{field}=@\"{escaped}\""),
-            ]
+            ];
+            if let Some(id) = reply {
+                args.extend([
+                    "--form-string".into(),
+                    format!("reply_parameters={}", reply_parameters(id)),
+                ]);
+            }
+            self.request(method, &args)
         };
-        let msg = self.request(method, &args)?;
+        let msg = if let Some(id) = reuse {
+            let mut body =
+                json!({"chat_id":chat, field:id,"caption":caption,"protect_content":true});
+            if let Some(id) = reply {
+                body["reply_parameters"] = reply_parameters(id);
+            }
+            match self.request(method, &json_args(body)) {
+                Err(e) if e.downcast_ref::<Rejected>().is_some_and(|r| r.0 == 400) => upload()?,
+                other => other?,
+            }
+        } else {
+            upload()?
+        };
         ensure!(
             msg["chat"]["id"].as_i64() == Some(chat),
             "missing delivery chat confirmation"
@@ -215,7 +295,10 @@ impl Bot {
 struct Worker<'a> {
     root: &'a Path,
     cfg: &'a crate::Config,
-    bot: Bot,
+    runtime: &'a RefCell<Runtime>,
+    bot: &'a Bot,
+    username: &'a str,
+    ownership: &'a RefCell<HashMap<(i64, i64), Instant>>,
     dir: PathBuf,
 }
 
@@ -238,87 +321,10 @@ impl Worker<'_> {
         jobs.sort_by_key(|(_, j)| (j.epoch, j.update));
         Ok(jobs)
     }
-    fn accept(&self, update: &Value, id: i64, epoch: u64) -> Result<()> {
-        let msg = &update["message"];
-        let (Some(user), Some(chat), Some(text)) = (
-            msg["from"]["id"].as_i64(),
-            msg["chat"]["id"].as_i64(),
-            msg["text"].as_str(),
-        ) else {
-            return Ok(());
-        };
-        let cfg = &self.cfg.telegram;
-        if msg["chat"]["type"] != "private"
-            || msg["from"]["is_bot"] != false
-            || !authorized(cfg, user, chat)
-        {
-            return Ok(());
-        }
-        let (cmd, raw) = text.trim().split_once(' ').unwrap_or(("", text.trim()));
-        let Ok(url) = source(raw, cfg.restricted_downloader.is_some()) else {
-            return self
-                .bot
-                .message(chat, "Send a public episode URL supported by this bot.");
-        };
-        let path = self.job_path(chat, &url.canonical);
-        let jobs = self.jobs()?;
-        let count = jobs
-            .iter()
-            .filter(|(_, j)| j.status == Status::Pending)
-            .count();
-        let job = if path.exists() {
-            let mut j: Job = store::read(&path)?;
-            if epoch == j.epoch && id <= j.update {
-                return Ok(());
-            }
-            match (cmd, j.status) {
-                ("/resume", Status::Failed) => {}
-                ("/resend", Status::Done | Status::Failed) => {
-                    for part in &mut j.sent { part.delivered = false; }
-                }
-                _ => return self.bot.message(chat,
-                    "Already recorded. Use /resume URL after failure or /resend URL for another copy."),
-            }
-            j.update = id;
-            j.epoch = epoch;
-            j.status = Status::Pending;
-            j
-        } else {
-            if !cmd.is_empty() {
-                return self.bot.message(chat, "Send the episode URL first.");
-            }
-            if jobs.len() >= cfg.max_jobs {
-                return self.bot.message(
-                    chat,
-                    "Job history is full. Ask the operator to archive completed job records.",
-                );
-            }
-            Job {
-                chat,
-                user,
-                url: url.fetch,
-                update: id,
-                epoch,
-                status: Status::Pending,
-                stage: "download".into(),
-                sent: vec![],
-                smaller: vec![],
-            }
-        };
-        if count >= cfg.max_queued {
-            return self
-                .bot
-                .message(chat, "Queue full. Submit the URL again later.");
-        }
-        if usage(self.root)? >= cfg.max_data_bytes {
-            return self.bot.message(
-                chat,
-                "Storage limit reached. Ask the operator to free space.",
-            );
-        }
-        store::save(&path, &job)
+    fn publish(&self, job: &Job) -> bool {
+        self.cfg.telegram.notion_parent.is_some()
+            && (job.chat > 0 || self.cfg.telegram.group_notion_publish)
     }
-
     fn deliver(
         &self,
         job: &mut Job,
@@ -338,7 +344,7 @@ impl Worker<'_> {
             "artifact outside episode"
         );
         let is_audio = matches!(kind, Artifact::OriginalAudio | Artifact::Speech);
-        let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget / 5 * 4);
+        let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
             let smaller = job.smaller.contains(&kind);
             let budget = if smaller { reduced } else { self.bot.budget };
@@ -366,7 +372,7 @@ impl Worker<'_> {
                 }
                 ensure!(!full || stored.is_some(), "job receipt limit reached");
                 let id = self.bot.upload(
-                    job.chat,
+                    (job.chat, job.message_id.filter(|_| job.chat < 0)),
                     part,
                     is_audio,
                     &caption,
@@ -410,13 +416,16 @@ impl Worker<'_> {
             Artifact::OriginalAudio => "ASR",
             Artifact::Transcript => "translation",
             Artifact::Translation => "TTS",
-            Artifact::Speech => "publication",
+            Artifact::Speech if self.publish(job) => "publication",
+            Artifact::Speech => "completion",
         }
         .into();
         store::save(path, job)
     }
     fn process(&self, path: &Path, job: &mut Job) -> Result<()> {
         let cfg = &self.cfg.telegram;
+        job.stage = "download".into();
+        store::save(path, job)?;
         let downloader = cfg.restricted_downloader.as_deref();
         let url = source(&job.url, downloader.is_some())?;
         check_space(self.root, cfg)?;
@@ -430,6 +439,8 @@ impl Worker<'_> {
         ensure!(id == meta.key(), "episode identity mismatch");
         // Older aliases may resolve to a different status ID. Revalidate the recorded download URL.
         let download_url = Some(source(&meta.webpage_url, downloader.is_some())?.fetch);
+        job.title = meta.title.chars().take(256).collect();
+        let publish = self.publish(job);
         let run = Run {
             download_url,
             downloader: cfg.restricted_downloader.clone(),
@@ -447,7 +458,7 @@ impl Worker<'_> {
                 ..Export::default()
             },
             parent: cfg.notion_parent.clone(),
-            no_notion: cfg.notion_parent.is_none(),
+            no_notion: !publish,
             ..Run::default()
         };
         let out = crate::process_stages(
@@ -455,133 +466,194 @@ impl Worker<'_> {
             &id,
             &run,
             self.cfg,
-            &mut Stages(Some(&mut |ep, rev, kind, file| {
-                self.deliver(job, path, ep, rev, kind, file)
+            &mut Stages(Some(&mut Delivery {
+                worker: self,
+                duration: 0.0,
+                remaining: 0.0,
+                job,
+                path,
             })),
         )?;
-        if cfg.notion_parent.is_some() {
-            self.bot.message(job.chat, &out)?;
+        if publish {
+            self.bot.message(job.chat, &out, job.reply())?;
+        }
+        if self.cfg.retain_audio == Some(false) {
+            job.cleanup_episode = Some(id);
         }
         Ok(())
     }
+    fn notices(&self, path: &Path, job: &mut Job) -> Result<()> {
+        if let Some(msg) = &job.notice {
+            match self.bot.message(job.chat, msg, job.reply()) {
+                Ok(()) => {
+                    job.notice = None;
+                    store::save(path, job)?;
+                }
+                Err(err) => eprintln!("Telegram job notice pending: {err:#}"),
+            }
+        }
+        if let (Some(msg), Some(owner)) = (
+            &job.owner_notice,
+            self.runtime.borrow().settings.telegram.owner_user_id,
+        ) {
+            match self.bot.message(owner, msg, None) {
+                Ok(()) => {
+                    job.owner_notice = None;
+                    store::save(path, job)?;
+                }
+                Err(err) => eprintln!("Telegram owner notice pending: {err:#}"),
+            }
+        }
+        Ok(())
+    }
+    fn cleanup(&self, path: &Path, job: &mut Job) -> Result<()> {
+        let Some(id) = &job.cleanup_episode else {
+            return Ok(());
+        };
+        if self.cfg.retain_audio == Some(false) {
+            let ep = crate::episode(self.root, id)?;
+            let Ok(_lock) = store::lock(&ep) else {
+                return Ok(());
+            };
+            if let Err(e) = crate::remove_source_audio(&ep, true) {
+                eprintln!("Source cleanup pending: {e:#}");
+                return Ok(());
+            }
+        }
+        job.cleanup_episode = None;
+        store::save(path, job)
+    }
     fn drain(&self) -> Result<()> {
+        super::limits::reconcile(&self.dir.with_file_name("ledger.json"), self.root)?;
         for (path, mut job) in self.jobs()? {
-            if job.status != Status::Pending {
+            if job.status == Status::Done {
+                self.cleanup(&path, &mut job)?;
                 continue;
             }
-            if !authorized(&self.cfg.telegram, job.user, job.chat) {
+            if job.status == Status::Failed && job.notice.is_none() && job.owner_notice.is_none() {
+                continue;
+            }
+            if !self.access(job.user, job.chat, false)? {
                 job.status = Status::Failed;
+                job.stage = "authorization".into();
+                job.notice = None;
+                job.owner_notice = None;
+                job.confirmed = false;
+                job.approved_by = None;
                 store::save(&path, &job)?;
                 continue;
             }
-            match self.process(&path, &mut job) {
-                Ok(()) => {
-                    job.status = Status::Done;
-                    store::save(&path, &job)?;
-                }
-                Err(e) => {
-                    eprintln!("Telegram job failed at {}: {e:#}", job.stage);
-                    job.status = Status::Failed;
-                    store::save(&path, &job)?;
-                    let guidance = if e.is::<TooLarge>() {
-                        "Ask the operator to lower the upload budget, then send /resend URL."
-                    } else {
-                        "Check the operator log, then send /resume URL. Unknown ASR outcomes need operator recovery."
-                    };
-                    self.bot
-                        .message(job.chat, &format!("Failed at {}. {guidance}", job.stage))?;
+            if job.waiting() && job.expires <= unix_seconds(SystemTime::now())? {
+                job.status = Status::Failed;
+                job.ticket.clear();
+                job.owner_notice = None;
+                job.stage = "expired".into();
+                job.approved_by = None;
+                job.confirmed = false;
+                job.notice = Some("Approval expired. Send /resume URL to request again.".into());
+                store::save(&path, &job)?;
+            }
+            if job.status == Status::Pending {
+                match self.process(&path, &mut job) {
+                    Ok(()) => {
+                        job.status = Status::Done;
+                        job.stage = "done".into();
+                        store::save(&path, &job)?;
+                        self.cleanup(&path, &mut job)?;
+                    }
+                    Err(_) if job.waiting() => {}
+                    Err(e) => {
+                        eprintln!("Telegram job failed at {}: {e:#}", job.stage);
+                        job.status = Status::Failed;
+                        let guidance = if e.is::<TooLarge>() {
+                            if matches!(
+                                job.stage.as_str(),
+                                "Transcript upload" | "Translation upload"
+                            ) {
+                                "Increase the document upload budget or use the local Bot API, then send /resume URL."
+                            } else {
+                                "Ask the operator to lower the upload budget, then send /resend URL."
+                            }
+                        } else {
+                            "Check the operator log, then send /resume URL. Unknown ASR outcomes require operator recovery with --recover-id ID --recover-only."
+                        };
+                        job.notice = Some(format!("Failed at {}. {guidance}", job.stage));
+                        store::save(&path, &job)?;
+                    }
                 }
             }
+            self.notices(&path, &mut job)?;
         }
         Ok(())
     }
 }
 
-pub(super) fn run(root: &Path, settings: &crate::Config, once: bool) -> Result<()> {
-    let cfg = &settings.telegram;
-    ensure!(
-        !cfg.allowed_users.is_empty() && !cfg.allowed_chats.is_empty(),
-        "configure allowed_users and allowed_chats"
-    );
-    ensure!(
-        (1..=128).contains(&cfg.max_queued)
-            && (cfg.max_queued..=4096).contains(&cfg.max_jobs)
-            && cfg.max_data_bytes > 0,
-        "invalid queue or storage limit"
-    );
-    Edition::delivery(
-        cfg.language,
-        &cfg.voices,
-        cfg.random_reuse,
-        cfg.single_voice,
-        cfg.local_tts,
-        cfg.volume.clone(),
-    )?;
-    if let Some(p) = &cfg.notion_parent {
-        ensure!(
-            crate::notion::canonical_parent(p)? != "workspace",
-            "configure an explicit private Notion parent"
-        );
-    }
-    if let Some(program) = &cfg.restricted_downloader {
-        use std::os::unix::fs::PermissionsExt;
-        ensure!(
-            program.is_absolute()
-                && program
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0),
-            "restricted_downloader must be an existing absolute executable"
-        );
-    }
-    let bot = Bot::connect(cfg)?;
-    if let Some(b) = cfg.retry_upload_bytes {
-        ensure!(
-            b > 0 && b < bot.budget,
-            "retry_upload_bytes must be below max_upload_bytes"
-        );
-    }
-    let state = root.join("telegram/bots").join(bot.id()?.to_string());
+pub(super) fn run(root: &Path, settings: &crate::Config, once: bool, file: &Path) -> Result<()> {
+    let runtime = RefCell::new(Runtime::new(settings, file)?);
+    let mut bot = Bot::connect(&runtime.borrow().settings.telegram)?;
+    let (id, username) = bot.identity()?;
+    let state = root.join("telegram/bots").join(id.to_string());
     let _lock = store::lock(&state)?;
     let root = root.canonicalize()?;
     let dir = state.canonicalize()?.join("jobs");
     fs::create_dir_all(&dir)?;
-    let w = Worker {
-        root: &root,
-        cfg: settings,
-        bot,
-        dir,
-    };
     let path = state.join("offset");
-    w.drain()?;
+    let ownership = RefCell::new(HashMap::new());
+    let mut done = false;
     loop {
+        runtime.borrow_mut().reload();
+        let cfg = runtime.borrow().settings.clone();
+        bot.budget = cfg.telegram.transport()?.1;
+        let w = Worker {
+            root: &root,
+            cfg: &cfg,
+            runtime: &runtime,
+            bot: &bot,
+            dir: dir.clone(),
+            username: &username,
+            ownership: &ownership,
+        };
+        w.drain()?;
+        if done {
+            break;
+        }
         let mut cursor = Cursor::default();
-        let updates = w.bot.request_with("getUpdates", || {
-            cursor = Cursor::for_poll(&path)?;
-            Ok(json_args(json!({
-                "offset": cursor.offset,
-                "limit": cfg.max_queued.min(100),
-                "timeout": if once { 0 } else { 30 },
-                "allowed_updates": ["message"]
-            })))
+        let updates=bot.request_with("getUpdates",||{
+            cursor=Cursor::for_poll(&path)?;
+            Ok(json_args(json!({"offset":cursor.offset,"limit":cfg.telegram.max_queued.min(100),"timeout":if once {0} else {30},"allowed_updates":["message"]})))
         })?;
+        // A config edit during a long poll takes effect before accepting its returned messages.
+        runtime.borrow_mut().reload();
+        let cfg = runtime.borrow().settings.clone();
+        bot.budget = cfg.telegram.transport()?.1;
+        let w = Worker {
+            root: &root,
+            cfg: &cfg,
+            runtime: &runtime,
+            bot: &bot,
+            dir: dir.clone(),
+            username: &username,
+            ownership: &ownership,
+        };
         let received_at = unix_seconds(SystemTime::now())?;
         for update in updates.as_array().context("invalid Telegram updates")? {
             let id = update["update_id"].as_i64().context("invalid update ID")?;
             if id < cursor.offset {
                 continue;
             }
-            // Record this batch before a job can commit ahead of its acknowledgment.
             if cursor.received_at != received_at {
                 cursor.received_at = received_at;
                 store::save(&path, &cursor)?;
             }
             w.accept(update, id, cursor.epoch)?;
-            cursor.offset = id.checked_add(1).context("update ID overflow")?;
+            cursor.offset = id.checked_add(1).context("Telegram update ID overflow")?;
             store::save(&path, &cursor)?;
         }
-        w.drain()?;
-        if once {
-            return Ok(());
+        if once && !updates.as_array().is_none_or(Vec::is_empty) {
+            // Confirm only the durable batch. Any returned later update stays unconfirmed.
+            bot.request("getUpdates",&json_args(json!({"offset":cursor.offset,"limit":1,"timeout":0,"allowed_updates":["message"]})))?;
         }
+        done = once;
     }
+    Ok(())
 }

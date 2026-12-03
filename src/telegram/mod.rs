@@ -1,4 +1,6 @@
 mod audio;
+mod limits;
+mod runtime;
 mod worker;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -6,6 +8,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     io::{Read, Write},
+    path::Path,
     process::{Command, Stdio},
 };
 use url::{Host, Url};
@@ -14,7 +17,7 @@ use url::{Host, Url};
 pub enum Action {
     /// Verify the selected endpoint and print the bot ID and upload budget
     Check,
-    /// Poll private messages and process the durable queue serially
+    /// Poll authorized chats and process saved requests in order
     Run {
         /// Drain pending jobs, poll once without waiting, and drain new jobs
         #[arg(long)]
@@ -24,17 +27,24 @@ pub enum Action {
     PrepareAudio { source: std::path::PathBuf },
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Mode {
     Cloud,
     Local,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     restricted_downloader: Option<std::path::PathBuf>,
+    owner_user_id: Option<i64>,
+    allow_owner_groups: bool,
+    group_notion_publish: bool,
+    max_pending_per_user: usize,
+    confirm_over_secs: u64,
+    daily_budget_usd: f64,
+    asr_usd_per_hour: f64,
     allowed_users: Vec<i64>,
     allowed_chats: Vec<i64>,
     max_queued: usize,
@@ -58,6 +68,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             restricted_downloader: None,
+            owner_user_id: None,
+            allow_owner_groups: false,
+            group_notion_publish: false,
+            max_pending_per_user: 2,
+            confirm_over_secs: 10_800,
+            daily_budget_usd: 3.0,
+            asr_usd_per_hour: 0.20,
             allowed_users: vec![],
             allowed_chats: vec![],
             max_queued: 8,
@@ -146,6 +163,15 @@ impl std::fmt::Display for TooLarge {
 }
 impl std::error::Error for TooLarge {}
 
+#[derive(Debug)]
+pub(super) struct Rejected(pub u64);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Telegram rejected the request (code {})", self.0)
+    }
+}
+impl std::error::Error for Rejected {}
+
 struct Bot {
     endpoint: Url,
     token: String,
@@ -155,8 +181,10 @@ struct Bot {
 impl Bot {
     fn connect(cfg: &Config) -> Result<Self> {
         let (endpoint, budget) = cfg.transport()?;
-        let token =
-            std::env::var("POD2NOTION_TELEGRAM_TOKEN").context("set POD2NOTION_TELEGRAM_TOKEN")?;
+        let token = std::env::var_os("POD2NOTION_TELEGRAM_TOKEN")
+            .context("set POD2NOTION_TELEGRAM_TOKEN")?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid bot token"))?;
         ensure!(
             token
                 .split_once(':')
@@ -188,23 +216,36 @@ impl Bot {
         for attempt in 0..2 {
             let (status, reply) = self.post(method, &args()?)?;
             let code = reply["error_code"].as_u64().unwrap_or(status);
-            if code == 429 {
-                let delay = reply["parameters"]["retry_after"].as_u64().unwrap_or(1);
-                std::thread::sleep(std::time::Duration::from_secs(delay));
+            if status == 413
+                || code == 413
+                || (status == 400 || code == 400)
+                    && reply["description"].as_str().is_some_and(|s| {
+                        let description = s.to_ascii_lowercase();
+                        description.contains("too big") || description.contains("too large")
+                    })
+            {
+                return Err(TooLarge.into());
+            }
+            let rejection = if (200..300).contains(&status) {
+                code
+            } else {
+                status
+            };
+            if matches!(rejection, 400 | 403) {
+                return Err(Rejected(rejection).into());
+            }
+            if status == 429 || code == 429 {
                 ensure!(
                     attempt == 0,
                     "Telegram {method} rate limit persisted after retry"
                 );
+                let delay = reply["parameters"]["retry_after"].as_u64().unwrap_or(1);
+                ensure!(
+                    delay <= 5,
+                    "Telegram {method} retry delay exceeds five seconds"
+                );
+                std::thread::sleep(std::time::Duration::from_secs(delay));
                 continue;
-            }
-            if code == 413
-                || code == 400
-                    && reply["description"].as_str().is_some_and(|s| {
-                        s.to_ascii_lowercase().contains("too big")
-                            || s.to_ascii_lowercase().contains("too large")
-                    })
-            {
-                return Err(TooLarge.into());
             }
             ensure!(
                 (200..300).contains(&status) && reply["ok"] == true,
@@ -219,6 +260,36 @@ impl Bot {
     }
 
     fn post(&self, method: &str, args: &[String]) -> Result<(u64, Value)> {
+        ensure!(
+            !method.is_empty() && method.bytes().all(|b| b.is_ascii_alphabetic()),
+            "invalid Telegram method"
+        );
+        let mut config = format!("url = \"{}bot{}/{}\"\n", self.endpoint, self.token, method);
+        let mut max_time = "60";
+        let (pairs, remainder) = args.as_chunks::<2>();
+        for pair in pairs {
+            let value = &pair[1];
+            let option = match pair[0].as_str() {
+                "--header" if value == "Content-Type: application/json" => "header",
+                "--data-binary" if value.starts_with('{') => "data-binary",
+                "--form-string" => "form-string",
+                "--form" => {
+                    max_time = "900";
+                    "form"
+                }
+                _ => anyhow::bail!("invalid Telegram request option"),
+            };
+            ensure!(
+                !value.chars().any(char::is_control),
+                "invalid control character in Telegram request"
+            );
+            let quoted = value.replace('\\', "\\\\").replace('"', "\\\"");
+            config.push_str(&format!("{option} = \"{quoted}\"\n"));
+        }
+        ensure!(
+            remainder.is_empty(),
+            "missing Telegram request option value"
+        );
         let mut curl = Command::new("curl");
         curl.arg("--disable");
         // Keep the loopback token off environment-configured HTTP proxies.
@@ -234,7 +305,7 @@ impl Bot {
                 "--connect-timeout",
                 "10",
                 "--max-time",
-                "900",
+                max_time,
                 "--max-filesize",
                 "4194304",
                 "--write-out",
@@ -244,20 +315,17 @@ impl Bot {
                 "--config",
                 "-",
             ])
-            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env_remove("POD2NOTION_TELEGRAM_TOKEN")
             .spawn()
             .context("starting curl for Telegram")?;
-        let written = writeln!(
-            child.stdin.take().context("curl stdin")?,
-            "url = \"{}bot{}/{}\"",
-            self.endpoint,
-            self.token,
-            method
-        );
+        let written = child
+            .stdin
+            .take()
+            .context("curl stdin")?
+            .write_all(config.as_bytes());
         let mut body = Vec::new();
         let read = child
             .stdout
@@ -280,17 +348,21 @@ impl Bot {
         Ok((status, value))
     }
 
+    fn identity(&self) -> Result<(i64, String)> {
+        let me = self.request("getMe", &[])?;
+        let id = me["id"].as_i64().context("missing bot ID")?;
+        Ok((id, me["username"].as_str().unwrap_or_default().to_owned()))
+    }
+
     fn id(&self) -> Result<i64> {
-        self.request("getMe", &[])?["id"]
-            .as_i64()
-            .context("missing bot ID")
+        Ok(self.identity()?.0)
     }
 }
 
-pub fn run(action: Action, settings: &crate::Config, root: &std::path::Path) -> Result<()> {
+pub fn run(action: Action, settings: &crate::Config, root: &Path, file: &Path) -> Result<()> {
     let cfg = &settings.telegram;
     match action {
-        Action::Run { once } => return worker::run(root, settings, once),
+        Action::Run { once } => return worker::run(root, settings, once, file),
         Action::Check => {
             let bot = Bot::connect(cfg)?;
             println!("bot {} | upload budget {} bytes", bot.id()?, bot.budget);
