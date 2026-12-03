@@ -591,5 +591,72 @@ class Workflow(unittest.TestCase):
             extract_header_field(compact_b, "Segments fingerprint"),
         )
 
+    def test_native_chapters_align_compact_paragraphs_and_preserve_parity(self):
+        (self.root / "chapters-same-speaker").touch()
+        def plain(block):
+            return "".join(r["plain_text"] for r in block[block["type"]]["rich_text"])
+
+        url = self.call(URL).stdout
+        self.assertEqual(url, "https://notion.so/" + "0" * 32 + "\n")
+        self.assertEqual(self.count_asr(), 1)
+        ep = self.episode
+
+        blocks = json.loads((self.root / "blocks").read_text())
+        readback = json.loads((ep / "notion/blocks.json").read_text())
+        self.assertEqual(blocks, readback)
+        self.assertEqual(
+            plain(blocks[2]),
+            "- 00:00:00 Opening (S00001–S00002)\n"
+            "- 00:00:05 Deep Dive (S00003–S00004)\n"
+            "- 00:00:14 Closing (S00006)",
+        )
+        # Transcript blocks start after header, Chapters heading, Chapters body, Full transcript heading.
+        transcript_blocks = [plain(b) for b in blocks[4:-1]]
+        self.assertEqual(
+            transcript_blocks,
+            [
+                "00:00:00 | S00001–S00002\nFirst opening line. Second opening line.",
+                "00:00:05 | S00003–S00004\nDeep dive starts. Deep dive continues.",
+                "00:00:11 | S00005\nInterlude in chapter gap.",
+                "00:00:14 | S00006\nClosing remarks.",
+            ],
+        )
+
+        # Markdown parity with Notion locators and chapter index.
+        md_with_chapters = (self.root / f"{ep.name}.md").read_text()
+        for expected in [
+            "**00:00:00 | S00001–S00002**",
+            "**00:00:05 | S00003–S00004**",
+            "**00:00:11 | S00005**",
+            "**00:00:14 | S00006**",
+        ]:
+            self.assertIn(expected, md_with_chapters)
+
+        # Offline replay without chapters merges the same-speaker span into 1 block while keeping
+        # segments.json, SRT/VTT, ASR fingerprint, and Segments fingerprint byte-identical.
+        self.env["PATH"] = ""
+        segs_with = (ep / "r1/segments.json").read_bytes()
+        srt_with = self.call("render", ep.name, "--format", "srt", "--stdout", "-o", "sub1").stdout
+        vtt_with = self.call("render", ep.name, "--format", "vtt", "--stdout", "-o", "sub1").stdout
+        asr_fp_with = next(l for l in md_with_chapters.splitlines() if l.startswith("ASR fingerprint: "))
+        seg_fp_with = next(l for l in md_with_chapters.splitlines() if l.startswith("Segments fingerprint: "))
+
+        meta_path = ep / "metadata.json"
+        meta = json.loads(meta_path.read_text())
+        meta.pop("chapters")
+        meta_path.write_text(json.dumps(meta))
+
+        md_without = self.call("render", ep.name, "--stdout", "-o", "no-ch").stdout
+        srt_without = self.call("render", ep.name, "--format", "srt", "--stdout", "-o", "sub2").stdout
+        vtt_without = self.call("render", ep.name, "--format", "vtt", "--stdout", "-o", "sub2").stdout
+        self.assertEqual((ep / "r1/segments.json").read_bytes(), segs_with)
+        self.assertEqual(srt_without, srt_with)
+        self.assertEqual(vtt_without, vtt_with)
+        self.assertIn(asr_fp_with, md_without)
+        self.assertIn(seg_fp_with, md_without)
+        self.assertIn("**00:00:00 | S00001–S00006**", md_without)
+        self.assertNotIn("## Chapters", md_without)
+        self.assertEqual(self.count_asr(), 1)
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@
 
 ## 项目架构与设计边界
 
-> 以下是项目的目标架构（[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）。现有版本已实现主要下载、转录、渲染、翻译、音频合成与发布流程；以 Markdown 为阶段接口、取消公开说话人标注等调整尚待实现。下方使用说明描述当前版本的实际行为。
+> 以下是项目的目标架构（[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）。当前版本已实现下载、转录、无说话人标注的规范渲染与发布（[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)）、不可变 ASR 指纹与派生段指纹分离（[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)）、原生章节对齐的紧凑段落（[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)）以及翻译与音频合成；以 Markdown 为阶段接口（[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）等后续调整尚待实现。下方使用说明描述当前版本的实际行为。
 
 pod2notion 是一个用 Rust 实现的、可断点续跑的媒体转录与转换工具。它遵循简单、可组合、可重放的设计原则，将专业任务委托给用户已经配置好的独立 CLI，不负责理解、评价或改写节目内容。
 
@@ -91,34 +91,9 @@ pod2notion render "$episode" --format srt -o ./output
 pod2notion render "$episode" --format vtt --stdout -o ./output
 ```
 
-Markdown 与 Notion 默认采用紧凑段落视图（`compact-v1`）：在不改动原始 `segments.json` 与字幕段号的前提下，按确定性规则无损合并相邻的同说话人段落（遇到说话人变化、分片说话人前缀变化、非连续段号、时间回退或 ≥ 2.5 秒停顿时切分；句末标点后达到 700 字符软切分，达到 1500 字符硬切分，超长单段仍完整保留）。跨段拼接采用 CJK 感知空白规范化：相邻 CJK 汉字、假名或全角标点之间不插入空格，其余边界使用单个 ASCII 空格。每段保留 `HH:MM:SS | 说话人 | S00001–S00012`（单段为 `S00001`）定位头。传入 `--granular` 可在 `ingest`、`resume` 或 `render` 时输出旧版逐段视图（`granular-v1`）；无论是否传入 `--granular`，节目目录下的 `rN/transcript.original.md` 始终保存规范的紧凑视图，`-o/--output-dir`、`--stdout` 与本次 Notion 发布则按请求的视图生成。
+Markdown 与 Notion 默认采用无说话人标注的紧凑段落视图（`compact-v2`）：在不改动原始 `asr.raw.json`、`segments.json` 与字幕段号的前提下，按确定性规则无损合并相邻段落（遇到内部原生说话人 ID 变化、分片说话人前缀变化、原生章节边界、非连续段号、时间回退或 ≥ 2.5 秒停顿时切分；句末标点后达到 700 字符软切分，达到 1500 字符硬切分，超长单段仍完整保留）。跨段拼接采用 CJK 感知空白规范化：相邻 CJK 汉字、假名或全角标点之间不插入空格，其余边界使用单个 ASCII 空格。每段定位头仅保留时间与段号范围，格式为 `HH:MM:SS | S00001–S00012`（单段为 `HH:MM:SS | S00001`），不输出任何说话人姓名、角色或匿名 ID。传入 `--granular` 可在 `ingest`、`resume` 或 `render` 时输出无说话人标注的逐段视图（`granular-v2`，定位头为 `S00001 [HH:MM:SS.mmm]`）；无论是否传入 `--granular`，节目目录下的 `rN/transcript.original.md` 始终保存规范的 `compact-v2` 视图，`-o/--output-dir`、`--stdout` 与本次 Notion 发布则按请求的视图生成。SRT/VTT 字幕继续保留原生说话人 ID 与逐段时间戳。旧版的 `speakers.toml` / `--speakers` 说话人映射机制已下线；目录中已有的用户 `speakers.toml` 文件会被直接忽略（不会删除，也不会阻断转录或重放）。
 
-当 yt-dlp 提供结构化原生章节（`chapters`）时，章节会保存在 `metadata.json`，Markdown 与 Notion 会在来源信息与 `Full transcript` 之间自动插入 `Chapters` 索引（格式为 `- HH:MM:SS 标题 (S00001–S00005)`，Notion 侧按 1500 字符紧凑合块）；没有原生章节时不输出该节，也不会从简介文本猜测章节。
-
-### 说话人映射（可选）
-
-如果需要把模型给出的 `speaker_0`、`speaker_2` 等原始标签展示为已核实姓名/角色，或把同一人的多个分段 ID 合并为同一 TTS 音色，可在节目版本目录放置 `rN/speakers.toml`（自动加载），或在 `ingest`、`resume`、`render` 及 URL 快捷命令中传入 `--speakers PATH`（优先于自动加载）：
-
-```toml
-episode = "Youtube-5iSl7R6DtaE-be30ee9e0051"
-revision = "r1"
-
-[speakers.speaker_0]
-name = "John Greer"
-role = "host"                 # 可选
-voice = "zh-CN-YunxiNeural"   # 可选 Edge 音色短名
-evidence = "Introduces himself in S00006"  # 可选说明
-
-[[overrides]]
-speaker = "speaker_6"
-start_segment = 363
-end_segment = 364
-name = "Audience Q1"
-role = "audience"             # 可选
-voice = "zh-TW-HsiaoYuNeural" # 可选
-```
-
-映射严格绑定 `episode` 与 `revision`（例如 `--retranscribe` 生成 `r2` 后会拒绝旧的 `r1` 映射），且拒绝未知字段、空条目、名称/角色中的换行或 `|`、重叠的同说话人段号范围以及同一 `name` 的冲突 `voice`。启用映射后，`segments.json`、SRT/VTT 原始说话人 ID 和 `Source fingerprint` 保持不变；Markdown、Notion 与译文在标签中保留原始 ID（如 `John Greer (host; speaker_0)`，多片前缀 `part2-speaker_0` 原样保留且不跨分片猜测），页首来源信息增加 `Speaker mapping: blake3:...`。紧凑段落绝不跨原始说话人合并，但会在 `[[overrides]]` 边界自动切分；未提供映射时输出与此前逐字节一致。
+当 yt-dlp 提供结构化原生章节（`chapters`）时，章节会保存在 `metadata.json`，Markdown 与 Notion 会在来源信息与 `Full transcript` 之间自动插入 `Chapters` 索引（格式为 `- HH:MM:SS 标题 (S00001–S00005)`，Notion 侧按 1500 字符紧凑合块）；没有原生章节时不输出该节，也不会从简介文本猜测章节。章节按段起始时间确定性映射到既有段号（不拆分或重编号原始段落，并对完全重复条目去重、将重叠区间截断至下一章节起点），紧凑段落会严格在映射后的章节起止边界切分（含章节间空隙），确保任一原生章节都可以按完整段落块读取而不跨章溢出。
 
 `render` 只读取本地元数据、请求计划及原始 ASR 响应，校验 BLAKE3，然后重新生成文件。移除派生的 Markdown、字幕或 segments.json 后也可重放。它无需账号、网络、源音频或任何外部程序。`--stdout` 输出所选格式的纯正文。生成目录中同名导出会被替换，人工修改请另存。
 
@@ -131,9 +106,9 @@ pod2notion "$url" --translate zh --audio --random-reuse --no-notion -o ./output
 pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 ```
 
-`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。译文保存为 `ID.zh.md` 或 `ID.en.md`，用原片时间和段号范围标记每次说话。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
+`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。译文交给当前 hymt 配置的后端，音频由 md2audio 的 Edge TTS 合成。译文保存为 `ID.zh.md` 或 `ID.en.md`，采用无说话人定位头（`**S00001–S00005 [00:00:02.540]**`）标记每次说话的段号范围与原片时间。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
 
-默认给每个说话人 ID 分配一个独占音色，同一 ID 的所有发言和断点续跑都沿用这个音色。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。原文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`）的纯事件轮次仍完整保留在译文 Markdown 中，但不会写入 TTS 对话稿，也不计入说话人音色名额。若提供了 `speakers.toml`，映射到同一 `name` 的多个原始说话人 ID（如 `speaker_0` 与 `speaker_2`）自动共享一个音色名额（仅写 `role` 而不写 `name` 不会合并）；显式指定的 `voice` 会直接生效（同 `name` 条目自动继承）且不占用默认/CLI 音色池，未指定 `voice` 的说话人优先从剩余可用音色池分配；仅有整说话人映射而无 `[[overrides]]` 时会完全复用已缓存的 `hymt` 译文。
+默认根据内部匿名 ASR 说话人 ID 为每位说话人分配一个独占音色，同一 ID 的所有发言和断点续跑都沿用这个音色，且说话人 ID 不会写入译文或朗读正文。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。原文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`）的纯事件轮次仍完整保留在译文 Markdown 中，但不会写入 TTS 对话稿，也不计入说话人音色名额。
 
 说话人多于候选音色时，程序保存译文，在启动 md2audio 前报错退出。即使已有旧版共享音色的 MP3，也会先检查本次分配。可以重复传入 `--voice` 指定一组足够大的候选音色，或选用以下一种方式。
 
@@ -164,7 +139,7 @@ pod2notion "$url" --translate zh --audio --single-voice --voice zh-TW-HsiaoChenN
 
 - 每个节目按 extractor 和稳定媒体 ID 归档到 `episodes/ID/`。原始 URL 单独建立本地索引。备份整个数据目录可保留重放和恢复能力。
 - `metadata.json` 保存来源信息（含可选的 yt-dlp 原生 `chapters`），`audio.json` 记录下载音频的大小、时长和校验和。默认保留音频。配置 `retain_audio = false` 会在成功后删除节目缓存中的音频，重放仍可使用原始 ASR。
-- `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json`、`transcript.original.md` 以及 SRT/VTT 字幕均为可重建产物，且 `segments.json` 与字幕保留原始细粒度段号和词级时间轴。Markdown 与 Notion 的文首来源信息和文末结束标记都会写入基于规范 `segments.json` 计算的 `Source fingerprint: blake3:...`。每个节目使用独占文件锁。
+- `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json`、`transcript.original.md` 以及 SRT/VTT 字幕均为可重建产物，且 `segments.json` 与字幕保留原始细粒度段号和词级时间轴。Markdown 与 Notion 的文首来源信息和文末结束标记同时写入两个指纹：`ASR fingerprint: blake3:...`（基于 `plan.json` 与各分片 `asr.raw.json` 顺序 BLAKE3 校验和计算的不可变来源指纹，可区分不同数据目录或重跑中同为 `r1` 的不同原始转录结果）和 `Segments fingerprint: blake3:...`（基于规范 `segments.json` 计算的派生分段指纹）；切换 `--granular` 与默认紧凑视图不会改变这两个指纹，也不会触发新的 ASR 调用。每个节目使用独占文件锁。
 - 重跑原 URL 会跳过已完成的分片。未知收费状态会停止。若在 ElevenLabs 侧找到了对应转录 ID，使用 `pod2notion URL --recover-id TRANSCRIPTION_ID` 取回第一个待确认分片。核对该 ID 确实属于此段音频。如果必须再次提交，`--retry-unknown` 明确允许该请求再次收费。明确的 4xx 拒绝会保留记录，修正原因后可以恢复。
 - `--retranscribe` 发起新的收费转录并保留旧版本。使用 `render ID --revision 1` 可重放旧版本。编辑之前导出的文件请先另存。单个请求能容纳时尽量整集提交，过长或过大时按原时间切分并独立检查点。跨分片的说话人标有分片号，边界处的同一人需要人工确认。
 - 默认保留所有停顿。`--vad` 启用保守的静音检测，仅裁剪所有声道连续至少 8 秒、低于 −120 dB 的区间，两端各保留 1.5 秒。保留区间写入请求计划，导出的字幕映射回原片时间轴。有底噪的节目可能几乎没有节省。
@@ -178,9 +153,9 @@ pod2notion ingest URL --parent page:UUID
 pod2notion URL --parent data-source:UUID
 ```
 
-`POD2NOTION_PARENT` 和 TOML 的 `parent` 也可指定目的地。恢复时复用已记录的目的地。每个节目绑定一页，默认发布紧凑段落视图（`compact-v1`），加 `--granular` 可发布旧版逐段视图（`granular-v1`）。页首为结构化来源信息块（含 `Episode`、`ASR revision`、`Schema`、`Segments` 与 `Source fingerprint`），页尾为单行完整性标记块 `END OF TRANSCRIPT | Episode: ... | Revision: ... | Schema: ... | Segments: ... | Source fingerprint: blake3:...`。重跑会以本地稿覆盖该页标题和全部正文，包括修复改写的段落、移除多出的块和补齐缺少的段落。把此前已发布的旧版逐段 Notion 页面迁移为默认紧凑视图时，直接重跑原 URL（或 `resume` / `--republish`）即可复用本地缓存的 ASR（不产生新的转录费用），原地改写保留块并删除多余旧块，页面 URL 保持不变。请将要保留的手工笔记放在另一页。相同内容直接校验。发布前保存意图，发布后分页读回，逐块比较类型、顺序和完整文本，并校验起止块及段号连续覆盖。若创建应答丢失，会按标题与父级查找页面；追加应答丢失时检查已存在的内容。当远端状态仍不确定时会停下，可稍后再次恢复。`--republish` 要求在同一页完成同步，`--retranscribe` 会创建新的本地 ASR 版本并覆盖同一 Notion 页。
+`POD2NOTION_PARENT` 和 TOML 的 `parent` 也可指定目的地。恢复时复用已记录的目的地。每个节目绑定一页，默认发布无说话人标注的紧凑段落视图（`compact-v2`），加 `--granular` 可发布无说话人标注的逐段视图（`granular-v2`）。页首为结构化来源信息块（含 `Episode`、`ASR revision`、`ASR fingerprint`、`Schema`、`Segments` 与 `Segments fingerprint`），页尾为单行完整性标记块 `END OF TRANSCRIPT | Episode: ... | Revision: ... | ASR fingerprint: blake3:... | Schema: ... | Segments: ... | Segments fingerprint: blake3:...`。重跑会以本地稿覆盖该页标题和全部正文，包括修复改写的段落、移除多出的块和补齐缺少的段落。把此前已发布的旧版带说话人标注的 `compact-v1` / `granular-v1` Notion 页面迁移为 `compact-v2` 时，直接重跑原 URL（或 `resume` / `--republish`）即可复用本地缓存的 ASR（不产生新的转录费用），原地改写保留块并删除多余旧块，页面 URL 保持不变。请将要保留的手工笔记放在另一页。相同内容直接校验。发布前保存意图，发布后分页读回，逐块比较类型、顺序和完整文本，并校验起止块及段号连续覆盖。若创建应答丢失，会按标题与父级查找页面；追加应答丢失时检查已存在的内容。当远端状态仍不确定时会停下，可稍后再次恢复。`--republish` 要求在同一页完成同步，`--retranscribe` 会创建新的本地 ASR 版本并覆盖同一 Notion 页。
 
-阅读代理可以直接读取页面，但不能仅凭页首与页尾判断全文完整。完整核对步骤如下：先检查页首来源块的 `Episode`、`ASR revision`、`Schema`、`Segments` 与 `Source fingerprint`；若 Markdown 视图截断或缺少正文块，通过 `ntn api v1/blocks/PAGE_ID/children` 的 `next_cursor` 分页（后续请求加 `start_cursor==CURSOR`）拉取全部子块；逐块解析定位范围（`compact-v1` 为 `S00001–S00012` 或 `S00001`，`granular-v1` 为 `S00001`），确认从 `S00001` 到总段数顺序连续覆盖，无缺段、重复、重叠或乱序；最后确认末块为 `END OF TRANSCRIPT | ...` 且其中的 `Episode`、`Revision`、`Schema`、`Segments`、`Source fingerprint` 与页首完全一致。站点地址和访问凭据由相应 CLI 管理。音频和 ASR 参数发送给 ElevenLabs，Notion 接收来源信息和原始语言转录稿。访问控制遵从所选父级。处理私有节目可加 `--no-notion`。
+阅读代理可以直接读取页面，但不能仅凭页首与页尾判断全文完整。完整核对步骤如下：先检查页首来源块的 `Episode`、`ASR revision`、`ASR fingerprint`、`Schema`、`Segments` 与 `Segments fingerprint`；若 Markdown 视图截断或缺少正文块，通过 `ntn api v1/blocks/PAGE_ID/children` 的 `next_cursor` 分页（后续请求加 `start_cursor==CURSOR`）拉取全部子块；逐块解析无说话人定位头（`compact-v2` 为 `HH:MM:SS | S00001–S00012` 或 `HH:MM:SS | S00001`，`granular-v2` 为 `S00001 [HH:MM:SS.mmm]`），确认从 `S00001` 到总段数顺序连续覆盖，无缺段、重复、重叠或乱序；最后确认末块为 `END OF TRANSCRIPT | ...` 且其中的 `Episode`、`Revision`、`ASR fingerprint`、`Schema`、`Segments`、`Segments fingerprint` 与页首完全一致。站点地址和访问凭据由相应 CLI 管理。音频和 ASR 参数发送给 ElevenLabs，Notion 接收来源信息和原始语言转录稿。访问控制遵从所选父级。处理私有节目可加 `--no-notion`。
 
 ## 自己的 agent 与 md2audio
 

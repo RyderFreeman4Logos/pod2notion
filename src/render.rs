@@ -1,8 +1,8 @@
-use crate::media::{Chapter, Metadata};
+use crate::media::Metadata;
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PAUSE_SPLIT_SECS: f64 = 2.5;
 const SOFT_SPLIT_CHARS: usize = 700;
@@ -190,7 +190,7 @@ fn ends_with_sentence_punctuation(s: &str) -> bool {
         .next_back()
         .is_some_and(|c| matches!(c, '.' | '?' | '!' | '。' | '？' | '！' | '…'))
 }
-pub fn paragraphs(segs: &[Segment]) -> Vec<Paragraph> {
+pub fn paragraphs(segs: &[Segment], chapter_boundaries: &BTreeSet<usize>) -> Vec<Paragraph> {
     let mut out = Vec::new();
     let mut current: Option<(Paragraph, usize, &Segment)> = None;
     for seg in segs {
@@ -199,6 +199,7 @@ pub fn paragraphs(segs: &[Segment]) -> Vec<Paragraph> {
         let split = if let Some((p, chars, prev)) = &current {
             let sep = usize::from(needs_space(&p.text, next));
             prev.speaker != seg.speaker
+                || chapter_boundaries.contains(&seg.id)
                 || seg.id != prev.id + 1
                 || seg.start < prev.start
                 || seg.start - prev.end >= PAUSE_SPLIT_SECS
@@ -315,8 +316,8 @@ struct ChapterEntry {
     title: String,
     range: Option<(usize, usize)>,
 }
-fn chapter_entries(chapters: Option<&[Chapter]>, segs: &[Segment]) -> Vec<ChapterEntry> {
-    let Some(raw) = chapters else {
+fn chapter_entries(meta: &Metadata, duration: f64, segs: &[Segment]) -> Vec<ChapterEntry> {
+    let Some(raw) = meta.chapters.as_deref() else {
         return Vec::new();
     };
     let mut valid: Vec<(f64, Option<f64>, String)> = raw
@@ -334,19 +335,44 @@ fn chapter_entries(chapters: Option<&[Chapter]>, segs: &[Segment]) -> Vec<Chapte
             } else {
                 c.start_time
             };
-            Some((start_time, c.end_time, title))
+            let end_time = c
+                .end_time
+                .filter(|end| end.is_finite() && *end > start_time);
+            Some((start_time, end_time, title))
         })
         .collect();
     valid.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let last_idx = valid.len().saturating_sub(1);
-    valid
+    let mut deduped: Vec<(f64, Option<f64>, String)> = Vec::with_capacity(valid.len());
+    for entry in valid {
+        if let Some(prev) = deduped.last_mut()
+            && prev.0 == entry.0
+            && prev.2 == entry.2
+        {
+            prev.1 = match (prev.1, entry.1) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            continue;
+        }
+        deduped.push(entry);
+    }
+    let last_idx = deduped.len().saturating_sub(1);
+    deduped
         .iter()
         .enumerate()
         .map(|(i, (lo, end_time, title))| {
             let is_last = i == last_idx;
-            let hi = match end_time {
-                Some(end) if end.is_finite() && *end > *lo => *end,
-                _ => valid.get(i + 1).map_or(f64::INFINITY, |next| next.0),
+            let hi = match deduped.get(i + 1) {
+                Some(next) => match end_time {
+                    Some(end) => end.min(next.0),
+                    None => next.0,
+                },
+                None => match end_time {
+                    Some(end) if duration.is_finite() && *end >= duration => f64::INFINITY,
+                    Some(end) => *end,
+                    None => f64::INFINITY,
+                },
             };
             let mut range: Option<(usize, usize)> = None;
             for s in segs {
@@ -366,6 +392,18 @@ fn chapter_entries(chapters: Option<&[Chapter]>, segs: &[Segment]) -> Vec<Chapte
             }
         })
         .collect()
+}
+fn chapter_boundaries(chapters: &[ChapterEntry], seg_count: usize) -> BTreeSet<usize> {
+    let mut boundaries = BTreeSet::new();
+    for ch in chapters {
+        if let Some((first, last)) = ch.range {
+            boundaries.insert(first);
+            if last < seg_count {
+                boundaries.insert(last + 1);
+            }
+        }
+    }
+    boundaries
 }
 pub fn document(
     meta: &Metadata,
@@ -395,7 +433,8 @@ pub fn document(
         "END OF TRANSCRIPT | Episode: {episode} | Revision: {revision} | ASR fingerprint: {asr_fp} | Schema: {} | Segments: {summary} | Segments fingerprint: {seg_fp}",
         view.schema(),
     );
-    let chapters = chapter_entries(meta.chapters.as_deref(), segs);
+    let chapters = chapter_entries(meta, info.duration, segs);
+    let chapter_breaks = chapter_boundaries(&chapters, segs.len());
     let mut blocks = vec![("paragraph", header.clone())];
     let mut markdown = format!(
         "# {}\n\n{}\n\n",
@@ -445,7 +484,7 @@ pub fn document(
     markdown.push_str("## Full transcript\n\n");
     match view {
         View::Compact => {
-            for p in paragraphs(segs) {
+            for p in paragraphs(segs, &chapter_breaks) {
                 let ts = short_time(p.start);
                 let range = id_range(p.first_id, p.last_id);
                 blocks.push(("paragraph", format!("{ts} | {range}\n{}", p.text)));
@@ -1031,6 +1070,7 @@ pub fn export_format(fmt: Format, doc: &Document, segs: &[Segment]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::Chapter;
 
     fn seg(id: usize, start: f64, end: f64, speaker: Option<&str>, text: &str) -> Segment {
         Segment {
@@ -1105,7 +1145,8 @@ mod tests {
 
     #[test]
     fn english_cjk_mixed_joining_and_lossless_coverage() -> Result<()> {
-        assert!(paragraphs(&[]).is_empty());
+        let none = BTreeSet::new();
+        assert!(paragraphs(&[], &none).is_empty());
 
         let english = vec![
             seg(1, 0.0, 2.0, Some("speaker_0"), "Hello there,"),
@@ -1113,7 +1154,7 @@ mod tests {
             seg(3, 4.5, 5.1, Some("speaker_1"), "Thanks!"),
             seg(4, 5.4, 7.0, Some("speaker_0"), "Let's dive in."),
         ];
-        let ep = paragraphs(&english);
+        let ep = paragraphs(&english, &none);
         assert_lossless_coverage(&english, &ep);
         assert_eq!(ep.len(), 3);
         assert_eq!(ep[0].first_id, 1);
@@ -1133,7 +1174,7 @@ mod tests {
             seg(3, 4.2, 6.0, Some("speaker_0"), "模型对齐。"),
             seg(4, 6.2, 8.0, Some("speaker_0"), "好的！"),
         ];
-        let zp = paragraphs(&zh);
+        let zp = paragraphs(&zh, &none);
         assert_lossless_coverage(&zh, &zp);
         assert_eq!(zp.len(), 1);
         assert_eq!(zp[0].text, "你好，今天我们聊模型对齐。好的！");
@@ -1144,7 +1185,7 @@ mod tests {
             seg(2, 2.2, 4.0, Some("speaker_0"), "今日は"),
             seg(3, 4.3, 6.0, Some("speaker_0"), "カタカナと漢字。"),
         ];
-        let jp = paragraphs(&ja);
+        let jp = paragraphs(&ja, &none);
         assert_lossless_coverage(&ja, &jp);
         assert_eq!(jp.len(), 1);
         assert_eq!(jp[0].text, "こんにちは。今日はカタカナと漢字。");
@@ -1158,7 +1199,7 @@ mod tests {
             seg(5, 4.6, 5.5, Some("speaker_0"), "工具。"),
             seg(6, 5.6, 6.5, Some("speaker_0"), "非常快。"),
         ];
-        let mp = paragraphs(&mixed);
+        let mp = paragraphs(&mixed, &none);
         assert_lossless_coverage(&mixed, &mp);
         assert_eq!(mp.len(), 1);
         assert_eq!(mp[0].text, "我用了 Rust 来写 CLI 工具。非常快。");
@@ -1195,13 +1236,14 @@ mod tests {
 
     #[test]
     fn split_boundaries_pauses_speakers_ids_times_and_sizes() -> Result<()> {
+        let none = BTreeSet::new();
         // Pause boundary: 2.49s merges, 2.5s splits.
         let pauses = vec![
             seg(1, 0.0, 1.0, Some("s0"), "One."),
             seg(2, 3.49, 4.0, Some("s0"), "Two."),
             seg(3, 6.5, 7.0, Some("s0"), "Three."),
         ];
-        let pp = paragraphs(&pauses);
+        let pp = paragraphs(&pauses, &none);
         assert_lossless_coverage(&pauses, &pp);
         assert_eq!(pp.len(), 2);
         assert_eq!((pp[0].first_id, pp[0].last_id), (1, 2));
@@ -1214,7 +1256,7 @@ mod tests {
             seg(3, 2.2, 3.0, Some("speaker_0"), "Named."),
             seg(4, 3.2, 4.0, None, "Anon three."),
         ];
-        let up = paragraphs(&unknown);
+        let up = paragraphs(&unknown, &none);
         assert_lossless_coverage(&unknown, &up);
         assert_eq!(up.len(), 3);
         assert_eq!((up[0].first_id, up[0].last_id), (1, 2));
@@ -1231,7 +1273,7 @@ mod tests {
             seg(1, 0.0, 2.0, Some("part1-speaker_0"), "End of part one."),
             seg(2, 2.1, 4.0, Some("part2-speaker_0"), "Start of part two."),
         ];
-        let mp = paragraphs(&multipart);
+        let mp = paragraphs(&multipart, &none);
         assert_lossless_coverage(&multipart, &mp);
         assert_eq!(mp.len(), 2);
         let mdoc = document(&meta(), &prov(), View::Compact, &multipart)?;
@@ -1254,12 +1296,12 @@ mod tests {
             seg(1, 0.0, 1.0, Some("s0"), "A"),
             seg(3, 1.1, 2.0, Some("s0"), "B"),
         ];
-        assert_eq!(paragraphs(&non_contig).len(), 2);
+        assert_eq!(paragraphs(&non_contig, &none).len(), 2);
         let backwards = vec![
             seg(1, 5.0, 6.0, Some("s0"), "A"),
             seg(2, 4.5, 6.5, Some("s0"), "B"),
         ];
-        assert_eq!(paragraphs(&backwards).len(), 2);
+        assert_eq!(paragraphs(&backwards, &none).len(), 2);
 
         // Soft split at >= 700 chars with closing quotes/brackets after sentence punctuation.
         let s700 = format!("{}。」", "汉".repeat(698));
@@ -1268,7 +1310,7 @@ mod tests {
             seg(1, 0.0, 5.0, Some("s0"), &s700),
             seg(2, 5.1, 6.0, Some("s0"), "下一句。"),
         ];
-        let sp = paragraphs(&soft);
+        let sp = paragraphs(&soft, &none);
         assert_lossless_coverage(&soft, &sp);
         assert_eq!(sp.len(), 2);
 
@@ -1280,7 +1322,7 @@ mod tests {
         }
         let oversized = "b".repeat(1700);
         long.push(seg(6, 5.5, 6.5, Some("s0"), &oversized));
-        let lp = paragraphs(&long);
+        let lp = paragraphs(&long, &none);
         assert_lossless_coverage(&long, &lp);
         // 400 + 1 + 400 + 1 + 400 = 1202 <= 1500, adding 4th would be 1603 > 1500.
         assert_eq!((lp[0].first_id, lp[0].last_id), (1, 3));
@@ -1792,7 +1834,7 @@ mod tests {
             seg(3, 2.2, 3.0, Some("speaker_1"), "Glad to be here."),
             seg(4, 3.2, 4.0, None, "Audience reaction."),
         ];
-        let paras = paragraphs(&fragmented);
+        let paras = paragraphs(&fragmented, &BTreeSet::new());
         assert_lossless_coverage(&fragmented, &paras);
         assert_eq!(paras.len(), 4);
 
@@ -2042,6 +2084,217 @@ mod tests {
         let alt_doc = document(&meta(), &alt_prov, View::Compact, &alt_segs)?;
         assert_ne!(alt_doc.asr_fingerprint, compact.asr_fingerprint);
         assert_ne!(alt_doc.segments_fingerprint, compact.segments_fingerprint);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_paragraphs_align_with_native_chapter_boundaries() -> Result<()> {
+        let ep = "Example-ep1-1234567890ab";
+
+        // 1. Chapter start inside a previously mergeable same-speaker span yields 2 contiguous paragraphs.
+        let span = [
+            seg(1, 0.0, 1.8, Some("speaker_0"), "Opening remark."),
+            seg(2, 2.0, 3.8, Some("speaker_0"), "Still opening."),
+            seg(3, 4.0, 5.8, Some("speaker_0"), "Main topic starts."),
+            seg(4, 6.0, 7.8, Some("speaker_0"), "Main topic continues."),
+        ];
+        let no_chap_doc = document(&meta(), &prov(), View::Compact, &span)?;
+        assert_eq!(no_chap_doc.blocks.len(), 4);
+        assert_eq!(
+            no_chap_doc.blocks[2].1,
+            "00:00:00 | S00001–S00004\nOpening remark. Still opening. Main topic starts. Main topic continues."
+        );
+
+        let mut split_meta = meta();
+        split_meta.chapters = Some(vec![
+            Chapter {
+                start_time: 0.0,
+                end_time: Some(4.0),
+                title: Some("Intro".into()),
+            },
+            Chapter {
+                start_time: 4.0,
+                end_time: Some(60.5),
+                title: Some("Main Topic".into()),
+            },
+        ]);
+        let split_doc = document(&split_meta, &prov(), View::Compact, &span)?;
+        // Fingerprints and SRT/VTT stay identical to the no-chapter baseline.
+        assert_eq!(split_doc.asr_fingerprint, no_chap_doc.asr_fingerprint);
+        assert_eq!(
+            split_doc.segments_fingerprint,
+            no_chap_doc.segments_fingerprint
+        );
+        assert_eq!(
+            export_format(Format::Srt, &split_doc, &span),
+            export_format(Format::Srt, &no_chap_doc, &span)
+        );
+        assert_eq!(
+            export_format(Format::Vtt, &split_doc, &span),
+            export_format(Format::Vtt, &no_chap_doc, &span)
+        );
+
+        // Chapters index and compact blocks share exact aligned ranges in both Notion blocks and Markdown.
+        assert_eq!(
+            split_doc.blocks[2].1,
+            "- 00:00:00 Intro (S00001–S00002)\n- 00:00:04 Main Topic (S00003–S00004)"
+        );
+        assert_eq!(
+            split_doc.blocks[4].1,
+            "00:00:00 | S00001–S00002\nOpening remark. Still opening."
+        );
+        assert_eq!(
+            split_doc.blocks[5].1,
+            "00:00:04 | S00003–S00004\nMain topic starts. Main topic continues."
+        );
+        assert!(split_doc.markdown.contains("**00:00:00 | S00001–S00002**"));
+        assert!(split_doc.markdown.contains("**00:00:04 | S00003–S00004**"));
+        let split_paras = paragraphs(
+            &span,
+            &chapter_boundaries(&chapter_entries(&split_meta, 60.5, &span), span.len()),
+        );
+        assert_lossless_coverage(&span, &split_paras);
+        let refs: Vec<(&str, &str)> = split_doc
+            .blocks
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        assert_eq!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &split_doc.asr_fingerprint,
+                &split_doc.segments_fingerprint,
+            )?,
+            4
+        );
+
+        // 2. Chapter boundary falling inside a segment does not split/renumber canonical segments.
+        let subseg = [
+            seg(1, 0.0, 2.0, Some("speaker_0"), "Alpha."),
+            seg(2, 2.2, 6.0, Some("speaker_0"), "Spans five seconds."),
+            seg(3, 6.2, 8.0, Some("speaker_0"), "After boundary."),
+            seg(4, 8.2, 10.0, Some("speaker_0"), "Ending."),
+        ];
+        let mut sub_meta = meta();
+        sub_meta.chapters = Some(vec![
+            Chapter {
+                start_time: 0.0,
+                end_time: Some(5.0),
+                title: Some("Part 1".into()),
+            },
+            Chapter {
+                start_time: 5.0,
+                end_time: None,
+                title: Some("Part 2".into()),
+            },
+        ]);
+        let sub_chapters = chapter_entries(&sub_meta, 60.5, &subseg);
+        assert_eq!(sub_chapters[0].range, Some((1, 2)));
+        assert_eq!(sub_chapters[1].range, Some((3, 4)));
+        let sub_paras = paragraphs(&subseg, &chapter_boundaries(&sub_chapters, subseg.len()));
+        assert_lossless_coverage(&subseg, &sub_paras);
+        assert_eq!(sub_paras.len(), 2);
+        assert_eq!((sub_paras[0].first_id, sub_paras[0].last_id), (1, 2));
+        assert_eq!((sub_paras[1].first_id, sub_paras[1].last_id), (3, 4));
+
+        // 3. Leading, middle, and trailing gaps between chapters never merge backward/forward into chapters.
+        let gapped = [
+            seg(1, 0.0, 1.0, Some("s0"), "Cold open."),
+            seg(2, 2.0, 3.0, Some("s0"), "Ch1 A."),
+            seg(3, 3.2, 4.0, Some("s0"), "Ch1 B."),
+            seg(4, 5.2, 6.0, Some("s0"), "Gap interlude."),
+            seg(5, 7.0, 8.0, Some("s0"), "Ch2."),
+            seg(6, 9.2, 10.0, Some("s0"), "Postscript."),
+        ];
+        let mut gap_meta = meta();
+        gap_meta.chapters = Some(vec![
+            Chapter {
+                start_time: 2.0,
+                end_time: Some(5.0),
+                title: Some("Chapter 1".into()),
+            },
+            Chapter {
+                start_time: 7.0,
+                end_time: Some(9.0),
+                title: Some("Chapter 2".into()),
+            },
+        ]);
+        let gap_chapters = chapter_entries(&gap_meta, 60.5, &gapped);
+        assert_eq!(gap_chapters[0].range, Some((2, 3)));
+        assert_eq!(gap_chapters[1].range, Some((5, 5)));
+        let gap_paras = paragraphs(&gapped, &chapter_boundaries(&gap_chapters, gapped.len()));
+        assert_lossless_coverage(&gapped, &gap_paras);
+        let gap_ranges: Vec<(usize, usize)> =
+            gap_paras.iter().map(|p| (p.first_id, p.last_id)).collect();
+        assert_eq!(gap_ranges, vec![(1, 1), (2, 3), (4, 4), (5, 5), (6, 6)]);
+
+        // 4. Overlapping and duplicate chapters normalize deterministically without overlapping ranges.
+        let overlap_segs = [
+            seg(1, 0.0, 1.5, Some("s0"), "One."),
+            seg(2, 2.0, 3.5, Some("s0"), "Two."),
+            seg(3, 4.0, 5.5, Some("s0"), "Three."),
+            seg(4, 6.0, 7.5, Some("s0"), "Four."),
+            seg(5, 10.02, 11.0, Some("s0"), "EOF rounding."),
+        ];
+        let mut ov_meta = meta();
+        ov_meta.chapters = Some(vec![
+            Chapter {
+                start_time: 0.0,
+                end_time: Some(6.0), // overlaps chapter at 4.0 -> clamped to 4.0
+                title: Some("Intro".into()),
+            },
+            Chapter {
+                start_time: 0.0,
+                end_time: Some(6.0), // exact duplicate -> deduplicated
+                title: Some("Intro".into()),
+            },
+            Chapter {
+                start_time: 4.0,
+                end_time: Some(8.0), // same start_time as next -> clamped to empty
+                title: Some("Core".into()),
+            },
+            Chapter {
+                start_time: 4.0,
+                end_time: Some(10.0), // final chapter reaching duration EOF (10.0) captures 10.02
+                title: Some("Core Final".into()),
+            },
+        ]);
+        let mut eof_prov = prov();
+        eof_prov.duration = 10.0;
+        let ov_chapters = chapter_entries(&ov_meta, eof_prov.duration, &overlap_segs);
+        assert_eq!(ov_chapters.len(), 3);
+        assert_eq!(ov_chapters[0].title, "Intro");
+        assert_eq!(ov_chapters[0].range, Some((1, 2)));
+        assert_eq!(ov_chapters[1].title, "Core");
+        assert_eq!(ov_chapters[1].range, None);
+        assert_eq!(ov_chapters[2].title, "Core Final");
+        assert_eq!(ov_chapters[2].range, Some((3, 5)));
+        let ov_paras = paragraphs(
+            &overlap_segs,
+            &chapter_boundaries(&ov_chapters, overlap_segs.len()),
+        );
+        assert_lossless_coverage(&overlap_segs, &ov_paras);
+        let ov_ranges: Vec<(usize, usize)> =
+            ov_paras.iter().map(|p| (p.first_id, p.last_id)).collect();
+        assert_eq!(ov_ranges, vec![(1, 2), (3, 4), (5, 5)]); // seg 5 also splits on >=2.5s pause (10.02 - 7.5)
+        let ov_doc = document(&ov_meta, &eof_prov, View::Compact, &overlap_segs)?;
+        let refs: Vec<(&str, &str)> = ov_doc
+            .blocks
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        assert_eq!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &ov_doc.asr_fingerprint,
+                &ov_doc.segments_fingerprint,
+            )?,
+            5
+        );
         Ok(())
     }
 }

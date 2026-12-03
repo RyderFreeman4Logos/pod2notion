@@ -49,6 +49,12 @@ if tool == "yt-dlp":
             {"start_time": 5.0, "end_time": 12.0, "title": "Main Discussion"},
             {"start_time": 20.0, "end_time": 30.0, "title": "Silent Outro"},
         ]
+    if (root / "chapters-same-speaker").exists():
+        data["chapters"] = [
+            {"start_time": 0.0, "end_time": 5.0, "title": "Opening"},
+            {"start_time": 5.0, "end_time": 11.0, "title": "Deep Dive"},
+            {"start_time": 14.0, "end_time": 1400.0, "title": "Closing"},
+        ]
     if "--dump-single-json" not in args:
         Path("source.m4a").write_bytes(b"sample")
         data["filepath"] = str(Path("source.m4a").absolute())
@@ -64,6 +70,19 @@ if tool == "elevenlabs":
     if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
         fail_once("lose-second")
     fail_once("lose-asr")
+    if (root / "chapters-same-speaker").exists():
+        items = [
+            ("First opening line.", 0.0, 1.0),
+            ("Second opening line.", 2.6, 3.6),
+            ("Deep dive starts.", 5.2, 6.2),
+            ("Deep dive continues.", 7.8, 8.8),
+            ("Interlude in chapter gap.", 11.2, 12.2),
+            ("Closing remarks.", 14.2, 15.2),
+        ]
+        words = []
+        for text, start, end in items:
+            words.extend([dict(text=text, start=start, end=end, speaker_id="speaker_0"), dict(text=" ")])
+        reply(dict(words=words, text="".join(w["text"] for w in words)))
     if (root / "short").exists():
         lines = ["first line", "second line", "third line"]
         words = [dict(text=line, start=i*4,end=i*4+3,speaker_id=f"speaker_{i%2}")
