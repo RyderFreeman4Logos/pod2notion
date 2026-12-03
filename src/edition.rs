@@ -572,31 +572,35 @@ pub fn generate(
         asr_fingerprint: canonical_doc.asr_fingerprint.clone(),
         segments_fingerprint: canonical_doc.segments_fingerprint.clone(),
     };
-    let had_source = ensure_translation_source(&dir, &expected_source)?;
+    ensure_translation_source(&dir, &expected_source)?;
 
     let transcript_path = dir.join("transcript.md");
-    let markdown = if had_source && transcript_path.exists() {
+    let markdown = if transcript_path.exists() {
         let saved = fs::read_to_string(&transcript_path).with_context(|| {
             format!("reading translated Markdown {}", transcript_path.display())
         })?;
-        let parsed = render::parse_translated_markdown(
-            &saved,
-            source.episode,
-            source.revision,
-            &canonical_doc.asr_fingerprint,
-            &canonical_doc.segments_fingerprint,
-            lang.code(),
-        )
-        .with_context(|| {
-            format!(
-                "validating translated Markdown {}",
-                transcript_path.display()
-            )
-        })?;
-        if translated_matches_canonical(&canonical_doc, &parsed) {
-            saved
-        } else {
+        if render::legacy_translation(&saved, &canonical_doc, lang.code())? {
             translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
+        } else {
+            let parsed = render::parse_translated_markdown(
+                &saved,
+                source.episode,
+                source.revision,
+                &canonical_doc.asr_fingerprint,
+                &canonical_doc.segments_fingerprint,
+                lang.code(),
+            )
+            .with_context(|| {
+                format!(
+                    "validating translated Markdown {}",
+                    transcript_path.display()
+                )
+            })?;
+            if translated_matches_canonical(&canonical_doc, &parsed) {
+                saved
+            } else {
+                translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0
+            }
         }
     } else {
         translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0

@@ -379,6 +379,14 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
     {
         let asr_fp = asr::source_fingerprint(&dir, &plan)?;
         let seg_fp = render::fingerprint(&render::segments(asr::replay(&dir, &plan)?)?)?;
+        if render::legacy_compact(
+            &fs::read_to_string(dir.join("transcript.original.md"))?,
+            id,
+            &rev_name,
+            &seg_fp,
+        )? {
+            export(&ep, &dir, id, &r.export)?;
+        }
         let source = edition::SourceProvenance {
             episode: id,
             revision: &rev_name,
