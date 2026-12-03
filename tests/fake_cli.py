@@ -53,9 +53,41 @@ if tool == "md2audio":
     sys.exit(0)
 
 if tool == "yt-dlp":
+    url = args[-1]
     data = dict(extractor_key="Example", id="id/1", title="<Talk>", webpage_url="https://example.org/p")
-    if args[-1].endswith("/other"):
-        data.update(id="2",webpage_url=args[-1])
+    if url.endswith("/other"):
+        data.update(id="2", webpage_url=url)
+    elif url.startswith("https://www.youtube.com/watch?v="):
+        vid = url.split("v=", 1)[1].split("&", 1)[0]
+        data.update(
+            extractor_key="Youtube",
+            id=vid,
+            title="YouTube Episode",
+            webpage_url=f"https://www.youtube.com/watch?v={vid}",
+        )
+    elif url.startswith("https://x.com/") and "/status/" in url:
+        status_id = url.split("/status/", 1)[1].split("/", 1)[0].split("?", 1)[0]
+        data.update(
+            extractor_key="Twitter",
+            id=status_id,
+            title="Twitter Episode",
+            webpage_url=url,
+        )
+    elif url.startswith("https://example.org/podcast?"):
+        query_id = url.split("?", 1)[1]
+        data.update(
+            extractor_key="Generic",
+            id=f"pod-{query_id}",
+            title="Podcast Episode",
+            webpage_url=url,
+        )
+    elif url == "https://example.org/short-alias" or url.startswith("https://example.org/canonical-slug"):
+        data.update(
+            extractor_key="Generic",
+            id="canonical-slug",
+            title="Aliased Episode",
+            webpage_url="https://example.org/canonical-slug?ref_src=embed",
+        )
     if (root / "chapters").exists():
         data["chapters"] = [
             {"start_time": 0.0, "end_time": 5.0, "title": "Intro <1>"},

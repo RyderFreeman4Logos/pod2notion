@@ -4,7 +4,7 @@
 
 ## 项目架构与设计边界
 
-> 以下为当前版本的架构与设计边界（[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)）：下载、转录、无说话人标注的规范渲染与发布、不可变 ASR 指纹与派生段指纹分离、原生章节对齐的紧凑段落、以经过校验的 Markdown 作为翻译（`hymt`）与音频合成（`md2audio`）的阶段接口，以及仅按模式启动受控外部 CLI（不内置通用文本 LLM 编排）的职责边界均已实现。下方使用说明描述当前版本的实际行为。
+> 以下为当前版本的架构与设计边界（[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)、[#16](https://github.com/RyderFreeman4Logos/pod2notion/issues/16)）：下载、离线 URL 规范化与跨变体缓存复用、转录、无说话人标注的规范渲染与发布、不可变 ASR 指纹与派生段指纹分离、原生章节对齐的紧凑段落、以经过校验的 Markdown 作为翻译（`hymt`）与音频合成（`md2audio`）的阶段接口，以及仅按模式启动受控外部 CLI（不内置通用文本 LLM 编排）的职责边界均已实现。下方使用说明描述当前版本的实际行为。
 
 pod2notion 是一个用 Rust 实现的、可断点续跑的媒体转录与转换工具。它遵循简单、可组合、可重放的设计原则，将专业任务委托给用户已经配置好的独立 CLI，不负责理解、评价或改写节目内容。
 
@@ -32,7 +32,7 @@ flowchart TD
 - **成本与职责边界**：正常流程不调用通用文本 LLM，不引入 LLM 凭据、提示词模板、Agent 运行时、自动纠错、摘要、说话人身份推断、语义章节生成或通用模型服务。翻译与 TTS 直接使用本机已配置的 hymt、md2audio CLI；本机调用 CLI 不等于其后端一定离线（例如 Edge TTS 会联网请求）；所请求的工具不可用或失败时显式报错退出，绝不静默回退到通用文本 LLM。未安装 hymt / md2audio 时，普通转录与 Notion 发布不受影响。外部 Agent 是产物的消费者，而不是生产流程的必需阶段。
 - **独立重放与缓存**：各阶段保存产物及必要的校验信息，后续阶段从已完成的上游产物恢复；改变导出格式或重新发布不得隐式触发收费 ASR。优先复用现有检查点机制，不引入新的工作流引擎、数据库或多余的中间格式。
 
-相关实现任务：[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)（取消公开说话人标注）、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)（职责边界）、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)（来源与保真度）、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)（原生章节边界）、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)（Markdown 阶段接口）。
+相关实现任务：[#10](https://github.com/RyderFreeman4Logos/pod2notion/issues/10)（取消公开说话人标注）、[#11](https://github.com/RyderFreeman4Logos/pod2notion/issues/11)（职责边界）、[#12](https://github.com/RyderFreeman4Logos/pod2notion/issues/12)（来源与保真度）、[#13](https://github.com/RyderFreeman4Logos/pod2notion/issues/13)（原生章节边界）、[#14](https://github.com/RyderFreeman4Logos/pod2notion/issues/14)（Markdown 阶段接口）、[#16](https://github.com/RyderFreeman4Logos/pod2notion/issues/16)（URL 规范化与离线 ASR 缓存复用）。
 
 ## 安装
 
@@ -137,7 +137,7 @@ pod2notion "$url" --translate zh --audio --single-voice --voice zh-TW-HsiaoChenN
 
 默认数据目录为 `$XDG_DATA_HOME/pod2notion`，回退到 `~/.local/share/pod2notion`。可用 `--data-dir` 或 `POD2NOTION_DATA_DIR` 修改。将 config.example.toml 按需复制到 `~/.config/pod2notion/config.toml`（支持 XDG_CONFIG_HOME 和 `--config`）。
 
-- 每个节目按 extractor 和稳定媒体 ID 归档到 `episodes/ID/`。原始 URL 单独建立本地索引。备份整个数据目录可保留重放和恢复能力。
+- 每个节目按 extractor 和稳定媒体 ID 归档到 `episodes/ID/`。输入 URL 在查询本地索引或调用 `yt-dlp` 前先离线规范化（基于 `url` 与 `url-sanitize-core`）：剥离常见追踪、分享与播放偏移参数（如 `utm_*`、`fbclid`、`gclid`、`si`、`t`、`feature`、`pp`、`s`、`ref_src`、`ref_url`）、解包常见跳转链接、去掉 `#fragment` 与默认端口，并对通用 URL 的其余有效查询参数（如 `?id=42&episode=7`）按确定性顺序排序；YouTube 各等价链接（`www.youtube.com`、`m.youtube.com`、`music.youtube.com`、`youtube-nocookie.com`、`youtu.be`、`/shorts/`、`/live/`、`/embed/`、`/v/`）统一规范为 `https://www.youtube.com/watch?v=<ID>`，X/Twitter 推文链接（`x.com`、`twitter.com`、`mobile.twitter.com`、`fxtwitter.com`、`vxtwitter.com`、`fixupx.com`、`fixvx.com`、`/i/status/`、`/i/web/status/` 及尾部 `/video/1`、`/photo/1`、`/analytics`）统一规范为 `https://x.com/i/status/<ID>`。`urls/` 按规范 URL 哈希建立索引，同时兼容旧版原始 URL 别名（命中时自动回填规范别名）、写入发现后的 `metadata.webpage_url` 规范别名，并在已有 `episodes/Youtube-...` 或 `episodes/Twitter-...` 本地缓存时直接按已知媒体 ID 离线命中，确保同一节目的任意等价 URL 都以 0 次额外 `yt-dlp` 与 0 次额外付费 ElevenLabs ASR 复用本地缓存。备份整个数据目录可保留重放和恢复能力。
 - `metadata.json` 保存来源信息（含可选的 yt-dlp 原生 `chapters`），`audio.json` 记录下载音频的大小、时长和校验和。默认保留音频。配置 `retain_audio = false` 会在成功后删除节目缓存中的音频，重放仍可使用原始 ASR。
 - `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json`、`transcript.original.md` 以及 SRT/VTT 字幕均为可重建产物，且 `segments.json` 与字幕保留原始细粒度段号和词级时间轴。Markdown 与 Notion 的文首来源信息和文末结束标记同时写入两个指纹：`ASR fingerprint: blake3:...`（基于 `plan.json` 与各分片 `asr.raw.json` 顺序 BLAKE3 校验和计算的不可变来源指纹，可区分不同数据目录或重跑中同为 `r1` 的不同原始转录结果）和 `Segments fingerprint: blake3:...`（基于规范 `segments.json` 计算的派生分段指纹）；切换 `--granular` 与默认紧凑视图不会改变这两个指纹，也不会触发新的 ASR 调用。每个节目使用独占文件锁。
 - 重跑原 URL 会跳过已完成的分片。未知收费状态会停止。若在 ElevenLabs 侧找到了对应转录 ID，使用 `pod2notion URL --recover-id TRANSCRIPTION_ID` 取回第一个待确认分片。核对该 ID 确实属于此段音频。如果必须再次提交，`--retry-unknown` 明确允许该请求再次收费。明确的 4xx 拒绝会保留记录，修正原因后可以恢复。
