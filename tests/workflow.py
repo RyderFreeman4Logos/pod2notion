@@ -342,11 +342,15 @@ class Workflow(unittest.TestCase):
 
         zh_md = (self.root / f"{ep.name}.zh.md").read_text()
         for marker in [
-            "**S00001 [00:00:00.000]**",
-            "**S00002 [00:00:04.000]**",
-            "**S00003 [00:00:07.000]**",
-            "**S00004 [00:00:11.000]**",
+            "Schema: translated-v1",
+            "Language: zh",
+            "Translator: hymt",
+            "**00:00:00 | S00001**",
+            "**00:00:04 | S00002**",
+            "**00:00:07 | S00003**",
+            "**00:00:11 | S00004**",
             "indistinct background chatter",
+            "END OF TRANSCRIPT | Episode:",
         ]:
             self.assertIn(marker, zh_md)
         for leaked in ["speaker_0", "speaker_1", "speaker_2", r"speaker\_2", "Unattributed"]:
@@ -484,8 +488,10 @@ class Workflow(unittest.TestCase):
 
         # Translated Markdown is speaker-free; TTS uses 4 anonymous Voice slots with zero leaked metadata.
         zh_md = (self.root / f"{ep.name}.zh.md").read_text()
-        self.assertIn("**S00001 [00:00:00.000]**", zh_md)
-        self.assertIn("**S00004–S00007 [00:00:09.000]**", zh_md)
+        self.assertIn("Schema: translated-v1", zh_md)
+        self.assertIn("**00:00:00 | S00001**", zh_md)
+        self.assertIn("**00:00:09 | S00004–S00007**", zh_md)
+        self.assertIn("END OF TRANSCRIPT | Episode:", zh_md)
         for leaked in ["John Greer", "speaker_0", "speaker_1", "speaker_2", "speaker_6", "Unattributed"]:
             self.assertNotIn(leaked, zh_md)
 

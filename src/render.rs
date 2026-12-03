@@ -1311,6 +1311,296 @@ pub fn parse_canonical_markdown(
         entries,
     })
 }
+pub fn render_translated_markdown(
+    source_doc: &ParsedDocument,
+    lang: &str,
+    translator: &str,
+    translated_entries: &[ParsedEntry],
+) -> Result<String> {
+    ensure!(
+        is_valid_fingerprint(&source_doc.asr_fingerprint),
+        "invalid ASR fingerprint in source document"
+    );
+    ensure!(
+        is_valid_fingerprint(&source_doc.segments_fingerprint),
+        "invalid segments fingerprint in source document"
+    );
+    ensure!(!lang.is_empty(), "empty translation language");
+    ensure!(translator == "hymt", "unsupported translator {translator}");
+    let title = single_line(&source_doc.title);
+    let source = single_line(&source_doc.source);
+    let episode = single_line(&source_doc.episode);
+    let publisher = single_line(&source_doc.publisher);
+    let published = single_line(&source_doc.published);
+    let duration = single_line(&source_doc.duration);
+    let asr = single_line(&source_doc.asr);
+    let revision = single_line(&source_doc.revision);
+    let lang = single_line(lang);
+    let summary = segments_summary(source_doc.segment_count);
+    let header = format!(
+        "Source: {source}\nEpisode: {episode}\nPublisher: {publisher}\nPublished: {published}\nDuration: {duration}\nASR: {asr}\nASR revision: {revision}\nASR fingerprint: {}\nSegments fingerprint: {}\nLanguage: {lang}\nTranslator: {translator}\nSchema: translated-v1\nSegments: {summary}",
+        source_doc.asr_fingerprint, source_doc.segments_fingerprint,
+    );
+    let mut markdown = format!(
+        "# {}\n\n{}\n\n## Full transcript\n\n",
+        escape(&title),
+        header.lines().map(escape).collect::<Vec<_>>().join("  \n"),
+    );
+    for (idx, entry) in translated_entries.iter().enumerate() {
+        ensure!(
+            !entry.text.contains('\r') && !entry.text.contains("\n\n"),
+            "translated entry {} contains invalid line breaks",
+            idx + 1
+        );
+        ensure!(
+            !entry.text.trim().is_empty(),
+            "translated entry {} has empty body",
+            idx + 1
+        );
+        let range = id_range(entry.first_id, entry.last_id);
+        markdown.push_str(&format!(
+            "**{} | {range}**\n\n{}\n\n",
+            entry.start,
+            escape(&entry.text)
+        ));
+    }
+    markdown.push_str(&format!(
+        "END OF TRANSCRIPT | Episode: {} | Revision: {} | Language: {} | Schema: translated-v1 | Segments: {summary} | ASR fingerprint: {} | Segments fingerprint: {}\n",
+        escape(&episode),
+        escape(&revision),
+        escape(&lang),
+        source_doc.asr_fingerprint,
+        source_doc.segments_fingerprint,
+    ));
+    let parsed = parse_translated_markdown(
+        &markdown,
+        &episode,
+        &revision,
+        &source_doc.asr_fingerprint,
+        &source_doc.segments_fingerprint,
+        &lang,
+    )?;
+    ensure!(
+        parsed.entries == translated_entries,
+        "translated Markdown round-trip entry mismatch"
+    );
+    Ok(markdown)
+}
+pub fn parse_translated_markdown(
+    md: &str,
+    expected_episode: &str,
+    expected_revision: &str,
+    expected_asr_fp: &str,
+    expected_segments_fp: &str,
+    expected_lang: &str,
+) -> Result<ParsedDocument> {
+    ensure!(
+        is_valid_fingerprint(expected_asr_fp),
+        "invalid expected ASR fingerprint"
+    );
+    ensure!(
+        is_valid_fingerprint(expected_segments_fp),
+        "invalid expected segments fingerprint"
+    );
+    ensure!(!expected_lang.is_empty(), "empty expected language");
+
+    let chunks = split_markdown_blocks(md)?;
+    ensure!(
+        chunks.len() >= 4,
+        "incomplete translated Markdown: expected title, header, heading, and terminal marker"
+    );
+    let title = parse_markdown_title(&chunks[0])?;
+    let header_plain = unescape_header_block(&chunks[1]);
+    let fields = parse_header_fields(&header_plain)?;
+    let field = |name: &str| -> Result<&str> {
+        fields
+            .get(name)
+            .copied()
+            .with_context(|| format!("missing translated provenance header field {name}"))
+    };
+    ensure!(
+        field("Schema")? == "translated-v1",
+        "unexpected Schema in translated Markdown header: {}",
+        field("Schema")?
+    );
+    let source = field("Source")?;
+    ensure!(!source.is_empty(), "empty Source in translated header");
+    ensure!(
+        field("Episode")? == expected_episode,
+        "translated header episode mismatch"
+    );
+    let publisher = field("Publisher")?;
+    let published = field("Published")?;
+    let duration = field("Duration")?;
+    ensure!(
+        is_valid_full_time(duration),
+        "invalid Duration in translated header"
+    );
+    let asr = field("ASR")?;
+    ensure!(
+        asr.starts_with("ElevenLabs / "),
+        "invalid ASR in translated header"
+    );
+    ensure!(
+        field("ASR revision")? == expected_revision,
+        "translated header revision mismatch"
+    );
+    let header_asr_fp = field("ASR fingerprint")?;
+    ensure!(
+        is_valid_fingerprint(header_asr_fp) && header_asr_fp == expected_asr_fp,
+        "translated header ASR fingerprint mismatch"
+    );
+    let header_seg_fp = field("Segments fingerprint")?;
+    ensure!(
+        is_valid_fingerprint(header_seg_fp) && header_seg_fp == expected_segments_fp,
+        "translated header segments fingerprint mismatch"
+    );
+    ensure!(
+        field("Language")? == expected_lang,
+        "translated header language mismatch"
+    );
+    ensure!(
+        field("Translator")? == "hymt",
+        "unexpected Translator in translated header"
+    );
+    let expected_count = parse_segments_summary(field("Segments")?)?;
+    ensure!(
+        fields.len() == 13,
+        "unexpected provenance header fields in translated Markdown"
+    );
+
+    ensure!(
+        chunks[2] == "## Full transcript",
+        "missing '## Full transcript' heading in translated Markdown"
+    );
+
+    let last_idx = chunks.len() - 1;
+    let tail_plain = unescape_pipe_record(&chunks[last_idx])?;
+    let tail_parts: Vec<_> = tail_plain.split(" | ").collect();
+    ensure!(
+        tail_parts.len() == 8 && tail_parts[0] == "END OF TRANSCRIPT",
+        "missing or malformed END OF TRANSCRIPT marker in translated Markdown"
+    );
+    ensure!(
+        tail_parts[1].strip_prefix("Episode: ") == Some(expected_episode),
+        "translated terminal marker episode mismatch"
+    );
+    ensure!(
+        tail_parts[2].strip_prefix("Revision: ") == Some(expected_revision),
+        "translated terminal marker revision mismatch"
+    );
+    ensure!(
+        tail_parts[3].strip_prefix("Language: ") == Some(expected_lang),
+        "translated terminal marker language mismatch"
+    );
+    ensure!(
+        tail_parts[4] == "Schema: translated-v1",
+        "translated terminal marker schema mismatch"
+    );
+    let tail_count = parse_segments_summary(
+        tail_parts[5]
+            .strip_prefix("Segments: ")
+            .context("missing Segments in translated terminal marker")?,
+    )?;
+    ensure!(
+        tail_count == expected_count,
+        "translated terminal marker segment count differs from header"
+    );
+    let tail_asr_fp = tail_parts[6]
+        .strip_prefix("ASR fingerprint: ")
+        .context("missing ASR fingerprint in translated terminal marker")?;
+    ensure!(
+        is_valid_fingerprint(tail_asr_fp) && tail_asr_fp == expected_asr_fp,
+        "translated terminal marker ASR fingerprint mismatch"
+    );
+    let tail_seg_fp = tail_parts[7]
+        .strip_prefix("Segments fingerprint: ")
+        .context("missing Segments fingerprint in translated terminal marker")?;
+    ensure!(
+        is_valid_fingerprint(tail_seg_fp) && tail_seg_fp == expected_segments_fp,
+        "translated terminal marker segments fingerprint mismatch"
+    );
+
+    let (entry_pairs, remainder) = chunks[3..last_idx].as_chunks::<2>();
+    ensure!(
+        remainder.is_empty(),
+        "unpaired locator/body entries in translated Markdown"
+    );
+    if expected_count == 0 {
+        ensure!(
+            entry_pairs.is_empty(),
+            "unexpected transcript entries for empty translated episode"
+        );
+        return Ok(ParsedDocument {
+            title,
+            source: source.to_owned(),
+            episode: expected_episode.to_owned(),
+            publisher: publisher.to_owned(),
+            published: published.to_owned(),
+            duration: duration.to_owned(),
+            asr: asr.to_owned(),
+            revision: expected_revision.to_owned(),
+            asr_fingerprint: expected_asr_fp.to_owned(),
+            segments_fingerprint: expected_segments_fp.to_owned(),
+            segment_count: 0,
+            entries: Vec::new(),
+        });
+    }
+
+    let mut entries = Vec::with_capacity(entry_pairs.len());
+    let mut next_id = 1usize;
+    for (idx, [raw_loc, raw_body]) in entry_pairs.iter().enumerate() {
+        let (ts, first_id, last_id) = parse_bold_compact_locator(raw_loc)
+            .with_context(|| format!("invalid locator in translated Markdown entry {}", idx + 1))?;
+        ensure!(
+            parse_bold_compact_locator(raw_body).is_err(),
+            "missing body text before next locator in translated Markdown entry {}",
+            idx + 1
+        );
+        let text = unescape(raw_body);
+        ensure!(
+            !text.trim().is_empty(),
+            "empty body text in translated Markdown entry {}",
+            idx + 1
+        );
+        ensure!(
+            first_id == next_id,
+            "expected segment S{next_id:05} in translated entry {}, found S{first_id:05}",
+            idx + 1
+        );
+        ensure!(
+            last_id <= expected_count,
+            "segment S{last_id:05} exceeds declared count {expected_count} in translated Markdown"
+        );
+        next_id = last_id + 1;
+        entries.push(ParsedEntry {
+            start: ts.to_owned(),
+            first_id,
+            last_id,
+            text,
+        });
+    }
+    let covered = next_id - 1;
+    ensure!(
+        covered == expected_count,
+        "incomplete translated Markdown: covered {covered} of {expected_count} segments"
+    );
+
+    Ok(ParsedDocument {
+        title,
+        source: source.to_owned(),
+        episode: expected_episode.to_owned(),
+        publisher: publisher.to_owned(),
+        published: published.to_owned(),
+        duration: duration.to_owned(),
+        asr: asr.to_owned(),
+        revision: expected_revision.to_owned(),
+        asr_fingerprint: expected_asr_fp.to_owned(),
+        segments_fingerprint: expected_segments_fp.to_owned(),
+        segment_count: covered,
+        entries,
+    })
+}
 pub fn export_format(fmt: Format, doc: &Document, segs: &[Segment]) -> String {
     if fmt == Format::Md {
         return doc.markdown.clone();
@@ -2810,6 +3100,207 @@ mod tests {
                 "END OF TRANSCRIPT | Episode:",
                 r"END OF TRANSCRIPT \| Episode:"
             ))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn render_and_parse_translated_markdown_roundtrip_and_rejections() -> Result<()> {
+        let ep = "Example-ep_1-1234567890ab";
+        let mut m = meta();
+        m.title = r#"<Talk> *Special* _Title_"#.into();
+        m.uploader = Some("Host_Name".into());
+        m.chapters = Some(vec![Chapter {
+            start_time: 0.0,
+            end_time: None,
+            title: Some("Chapter One".into()),
+        }]);
+        let segs = vec![
+            seg(1, 0.0, 1.0, Some("speaker_0"), "Don't do it."),
+            seg(2, 1.2, 2.0, Some("speaker_0"), "[laughing]"),
+            seg(3, 2.5, 3.5, Some("speaker_1"), "Second turn."),
+        ];
+        let mut p = prov();
+        p.episode = ep;
+        let canonical = document(&m, &p, View::Compact, &segs)?;
+        let src_doc = parse_canonical_markdown(
+            &canonical.markdown,
+            ep,
+            "r1",
+            &canonical.asr_fingerprint,
+            &canonical.segments_fingerprint,
+        )?;
+        let translated_entries = vec![
+            ParsedEntry {
+                start: src_doc.entries[0].start.clone(),
+                first_id: src_doc.entries[0].first_id,
+                last_id: src_doc.entries[0].last_id,
+                text: "“不要这样做。” [笑声] *保留* `标记` <1> | ~ \\".into(),
+            },
+            ParsedEntry {
+                start: src_doc.entries[1].start.clone(),
+                first_id: src_doc.entries[1].first_id,
+                last_id: src_doc.entries[1].last_id,
+                text: "第二段。".into(),
+            },
+        ];
+
+        let translated_md =
+            render_translated_markdown(&src_doc, "zh", "hymt", &translated_entries)?;
+        assert!(translated_md.contains("Schema: translated-v1"));
+        assert!(translated_md.contains("Language: zh"));
+        assert!(translated_md.contains("Translator: hymt"));
+        assert!(!translated_md.contains("## Chapters"));
+        assert!(!translated_md.contains("speaker_0"));
+        assert!(!translated_md.contains("speaker_1"));
+
+        let parsed = parse_translated_markdown(
+            &translated_md,
+            ep,
+            "r1",
+            &canonical.asr_fingerprint,
+            &canonical.segments_fingerprint,
+            "zh",
+        )?;
+        assert_eq!(parsed.title, m.title);
+        assert_eq!(parsed.episode, ep);
+        assert_eq!(parsed.segment_count, 3);
+        assert_eq!(parsed.entries, translated_entries);
+
+        // Formatting-only header line breaks and extra blank lines parse identically.
+        let reformatted = translated_md
+            .replace("  \n", "\n")
+            .replace("## Full transcript\n\n", "\n## Full transcript\n\n\n");
+        assert_eq!(
+            parse_translated_markdown(
+                &reformatted,
+                ep,
+                "r1",
+                &canonical.asr_fingerprint,
+                &canonical.segments_fingerprint,
+                "zh",
+            )?,
+            parsed
+        );
+
+        // Empty episode translates and parses cleanly.
+        let empty = document(&meta(), &p, View::Compact, &[])?;
+        let empty_src = parse_canonical_markdown(
+            &empty.markdown,
+            ep,
+            "r1",
+            &empty.asr_fingerprint,
+            &empty.segments_fingerprint,
+        )?;
+        let empty_tr = render_translated_markdown(&empty_src, "en", "hymt", &[])?;
+        let empty_parsed = parse_translated_markdown(
+            &empty_tr,
+            ep,
+            "r1",
+            &empty.asr_fingerprint,
+            &empty.segments_fingerprint,
+            "en",
+        )?;
+        assert_eq!(empty_parsed.segment_count, 0);
+        assert!(empty_parsed.entries.is_empty());
+
+        let check = |md: &str| {
+            parse_translated_markdown(
+                md,
+                ep,
+                "r1",
+                &canonical.asr_fingerprint,
+                &canonical.segments_fingerprint,
+                "zh",
+            )
+        };
+
+        // Reject wrong schema, canonical Markdown, wrong language, wrong translator, extra field, chapters.
+        assert!(check(&canonical.markdown).is_err());
+        assert!(
+            parse_translated_markdown(
+                &translated_md,
+                ep,
+                "r1",
+                &canonical.asr_fingerprint,
+                &canonical.segments_fingerprint,
+                "en",
+            )
+            .is_err()
+        );
+        assert!(check(&translated_md.replace("Language: zh", "Language: en")).is_err());
+        assert!(check(&translated_md.replace("Translator: hymt", "Translator: llm")).is_err());
+        assert!(
+            check(&translated_md.replace(
+                "Schema: translated-v1",
+                "Schema: translated-v1  \nSpeaker mapping: blake3:0000000000000000000000000000000000000000000000000000000000000000"
+            ))
+            .is_err()
+        );
+        assert!(
+            check(&translated_md.replace(
+                "## Full transcript\n\n",
+                "## Chapters\n\n- 00:00:00 Intro (S00001–S00002)\n\n## Full transcript\n\n"
+            ))
+            .is_err()
+        );
+
+        // Reject speaker leak, legacy locator, missing entry, overlap, missing/empty body, bad fingerprints, bad tail.
+        assert!(
+            check(&translated_md.replace(
+                "**00:00:00 | S00001–S00002**",
+                "**00:00:00 | speaker_0 | S00001–S00002**"
+            ))
+            .is_err()
+        );
+        assert!(
+            check(&translated_md.replace(
+                "**00:00:00 | S00001–S00002**",
+                "**S00001–S00002 [00:00:00.000]**"
+            ))
+            .is_err()
+        );
+        assert!(
+            check(&translated_md.replace("**00:00:02 | S00003**\n\n第二段。\n\n", "")).is_err()
+        );
+        assert!(
+            check(&translated_md.replace("**00:00:02 | S00003**", "**00:00:02 | S00002–S00003**"))
+                .is_err()
+        );
+        assert!(check(&translated_md.replace("第二段。", "   ")).is_err());
+        assert!(check(&translated_md.replace("\n\n第二段。", "")).is_err());
+        assert!(check(translated_md.split("\nEND OF TRANSCRIPT").next().unwrap()).is_err());
+        assert!(check(&format!("{translated_md}\nstray\n")).is_err());
+        assert!(check(&translated_md.replace('\n', "\r\n")).is_err());
+        assert!(
+            check(&translated_md.replace(
+                "END OF TRANSCRIPT | Episode:",
+                r"END OF TRANSCRIPT \| Episode:"
+            ))
+            .is_err()
+        );
+        let other_fp = format!("blake3:{}", "0".repeat(64));
+        assert!(
+            parse_translated_markdown(
+                &translated_md,
+                ep,
+                "r1",
+                &other_fp,
+                &canonical.segments_fingerprint,
+                "zh",
+            )
+            .is_err()
+        );
+        assert!(
+            parse_translated_markdown(
+                &translated_md,
+                ep,
+                "r1",
+                &canonical.asr_fingerprint,
+                &other_fp,
+                "zh",
+            )
             .is_err()
         );
         Ok(())
