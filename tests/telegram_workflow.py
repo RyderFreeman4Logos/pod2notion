@@ -181,6 +181,37 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
     def job(self):
         return json.loads(next((self.state/"jobs").glob("*.json")).read_text())
 
+    def test_random_reuse_is_explicit_and_fixed_per_speaker(self):
+        (self.root/"short").unlink()
+        (self.root/"split-speakers").touch()
+        voices = ["zh-CN-YunyangNeural", "zh-TW-HsiaoChenNeural"]
+        self.extra = f"voices={json.dumps(voices)}\n"
+        failed = self.poll(update(1))
+        self.assertIn("4 speakers, 2 distinct voices", failed.stderr)
+        self.assertEqual(self.job()["stage"], "TTS")
+        self.assertFalse(any(row[0] == "md2audio" for row in self.calls()))
+
+        self.extra += "random_reuse=true\n"
+        (self.root/"lose-audio").touch()
+        self.poll(update(2, "/resume " + URL))
+        def cast():
+            call = [row for row in self.calls() if row[0] == "md2audio"][-1]
+            return Path(call[call.index("--speaker-config") + 1]).read_text()
+        first = cast()
+        self.assertEqual(first.count("voice = "), 4)
+        for voice in voices:
+            self.assertIn(f'voice = "{voice}"', first)
+        self.poll(update(3, "/resume " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(cast(), first)
+        self.assertEqual(len(self.paid()), 1)
+
+        before = list(self.requests)
+        for local in ("false", "true"):
+            self.extra = f"random_reuse=true\nsingle_voice=true\nlocal_tts={local}\n"
+            self.assertIn("random_reuse", self.poll(expected=1).stderr)
+        self.assertEqual(self.requests, before)
+
     def test_incremental_resume_and_resend(self):
         self.reject = [("OriginalAudio", 413), ("Translation", 429), ("Speech", 403)]
         self.extra = 'retry_upload_bytes=14000\nsingle_voice=true\nlocal_tts=true\nvolume="1.50"\n'

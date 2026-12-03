@@ -387,6 +387,7 @@ impl Worker<'_> {
             edition: Edition::delivery(
                 cfg.language,
                 &cfg.voices,
+                cfg.random_reuse,
                 cfg.single_voice,
                 cfg.local_tts,
                 cfg.volume.clone(),
@@ -461,6 +462,7 @@ pub(super) fn run(root: &Path, settings: &crate::Config, once: bool) -> Result<(
     Edition::delivery(
         cfg.language,
         &cfg.voices,
+        cfg.random_reuse,
         cfg.single_voice,
         cfg.local_tts,
         cfg.volume.clone(),

@@ -238,6 +238,7 @@ impl Edition {
     pub(crate) fn delivery(
         lang: Language,
         voices: &[String],
+        random_reuse: bool,
         single_voice: bool,
         local_tts: bool,
         volume: Option<String>,
@@ -250,6 +251,7 @@ impl Edition {
             translate: Some(lang),
             audio: true,
             voice,
+            random_reuse,
             single_voice,
             local_tts,
             volume,
@@ -259,6 +261,10 @@ impl Edition {
         Ok(options)
     }
     pub(crate) fn validate_backend(&self) -> Result<()> {
+        ensure!(
+            !(self.random_reuse && self.single_voice),
+            "random_reuse and single_voice are mutually exclusive"
+        );
         if self.local_tts {
             ensure!(
                 self.single_voice

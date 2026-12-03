@@ -17,6 +17,7 @@ model = "scribe_v3"
 # allowed_chats = [123456789]   # private 1:1 chat with the same user
 # language = "zh"               # or "en"
 # voices = ["zh-TW-HsiaoChenNeural"]
+# random_reuse = false         # allow fixed sharing when voices run out; conflicts with single_voice
 # single_voice = false
 # local_tts = false             # true requires single_voice and a numeric voice, default 0
 # volume = "1.50"               # local_tts only
