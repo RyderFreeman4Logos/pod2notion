@@ -45,15 +45,15 @@ class Workflow(unittest.TestCase):
         header_text="".join(r["plain_text"] for r in blocks[0]["paragraph"]["rich_text"])
         tail_text="".join(r["plain_text"] for r in blocks[-1]["paragraph"]["rich_text"])
         self.assertIn("ASR fingerprint: blake3:",header_text)
-        self.assertIn("Schema: compact-v1",header_text)
+        self.assertIn("Schema: compact-v2",header_text)
         self.assertIn("Segments: 130 (S00001–S00130)",header_text)
         self.assertIn("Segments fingerprint: blake3:",header_text)
         asr_fp=next(l.split(": ",1)[1] for l in header_text.splitlines() if l.startswith("ASR fingerprint: "))
         seg_fp=next(l.split(": ",1)[1] for l in header_text.splitlines() if l.startswith("Segments fingerprint: "))
         self.assertNotEqual(asr_fp,seg_fp)
-        self.assertEqual(tail_text,f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | ASR fingerprint: {asr_fp} | Schema: compact-v1 | Segments: 130 (S00001–S00130) | Segments fingerprint: {seg_fp}")
+        self.assertEqual(tail_text,f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | ASR fingerprint: {asr_fp} | Schema: compact-v2 | Segments: 130 (S00001–S00130) | Segments fingerprint: {seg_fp}")
         receipt=json.loads((ep/"notion/verified.json").read_text())
-        self.assertEqual(receipt["schema"],"compact-v1")
+        self.assertEqual(receipt["schema"],"compact-v2")
         self.assertEqual(receipt["segments"],130)
         self.assertEqual(receipt["asr_fingerprint"],asr_fp)
         self.assertEqual(receipt["segments_fingerprint"],seg_fp)
@@ -65,12 +65,16 @@ class Workflow(unittest.TestCase):
         for fmt in ["md","srt","vtt"]:
             p=self.call("render",ep.name,"--stdout","--format",fmt,"-o","exports")
             self.assertEqual(p.stdout,(self.root/"exports"/f"{ep.name}.{fmt}").read_text())
-            if fmt!="md":
+            if fmt=="md":
+                self.assertNotIn("speaker_0",p.stdout)
+                self.assertNotIn("speaker_1",p.stdout)
+            else:
                 self.assertIn("speaker_1: word&lt;&amp;129",p.stdout)
         granular=self.call("render",ep.name,"--granular","--stdout","-o","granular-exports").stdout
-        self.assertIn("Schema: granular-v1",granular)
-        self.assertIn("S00001 \\[00:00:00.000\\]",granular)
-        self.assertIn("Schema: compact-v1",(ep/"r1/transcript.original.md").read_text())
+        self.assertIn("Schema: granular-v2",granular)
+        self.assertIn("**S00001 \\[00:00:00.000\\]**",granular)
+        self.assertNotIn("speaker_0",granular)
+        self.assertIn("Schema: compact-v2",(ep/"r1/transcript.original.md").read_text())
         raw=ep/"r1/part-0000/asr.raw.json"
         self.assertEqual(raw.read_bytes(),first)
         raw.write_bytes(first+b" ")
@@ -182,6 +186,10 @@ class Workflow(unittest.TestCase):
         segs=json.loads((ep/"r1/segments.json").read_text())
         self.assertEqual(segs[130]["start"], 54001/2)
         self.assertEqual(segs[130]["speaker"], "part2-speaker_0")
+        canonical_md=(ep/"r1/transcript.original.md").read_text()
+        self.assertNotIn("part1-speaker_0", canonical_md)
+        self.assertNotIn("part2-speaker_0", canonical_md)
+        self.assertNotIn("Speaker IDs are local", canonical_md)
 
     def test_ambiguous_charge_and_revisions(self):
         (self.root/"lose-asr").touch()
@@ -210,11 +218,11 @@ class Workflow(unittest.TestCase):
         ep = self.episode
         granular_blocks = json.loads((self.root/"blocks").read_text())
         self.assertEqual(len(granular_blocks), 124)
-        self.assertIn("Schema: granular-v1", plain(granular_blocks[0]))
+        self.assertIn("Schema: granular-v2", plain(granular_blocks[0]))
         self.assertIn("Segments: 121 (S00001–S00121)", plain(granular_blocks[0]))
-        self.assertIn("Schema: granular-v1", plain(granular_blocks[-1]))
-        self.assertIn("Schema: compact-v1", (ep/"r1/transcript.original.md").read_text())
-        self.assertIn("Schema: granular-v1", (self.root/f"{ep.name}.md").read_text())
+        self.assertIn("Schema: granular-v2", plain(granular_blocks[-1]))
+        self.assertIn("Schema: compact-v2", (ep/"r1/transcript.original.md").read_text())
+        self.assertIn("Schema: granular-v2", (self.root/f"{ep.name}.md").read_text())
         asr_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("ASR fingerprint: "))
         seg_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("Segments fingerprint: "))
 
@@ -231,21 +239,23 @@ class Workflow(unittest.TestCase):
         header = plain(compact_blocks[0])
         tail = plain(compact_blocks[-1])
         self.assertIn(asr_fp_line, header)
-        self.assertIn("Schema: compact-v1", header)
+        self.assertIn("Schema: compact-v2", header)
         self.assertIn("Segments: 121 (S00001–S00121)", header)
         self.assertIn(seg_fp_line, header)
         self.assertEqual(plain(compact_blocks[1]), "Full transcript")
         self.assertEqual(
             tail,
-            f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | {asr_fp_line} | Schema: compact-v1 | Segments: 121 (S00001–S00121) | {seg_fp_line}",
+            f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | {asr_fp_line} | Schema: compact-v2 | Segments: 121 (S00001–S00121) | {seg_fp_line}",
         )
 
-        # Verify contiguous ordered ranges and exact lossless spoken text across all compact blocks.
+        # Verify contiguous ordered speaker-free ranges and exact lossless spoken text across all compact blocks.
         expected_id = 1
         compact_words = []
         for row in compact_blocks[2:-1]:
             locator, body = plain(row).split("\n", 1)
-            _, _, rng = locator.split(" | ")
+            parts = locator.split(" | ")
+            self.assertEqual(len(parts), 2, f"expected speaker-free locator, got: {locator}")
+            _, rng = parts
             if "–" in rng:
                 a, b = (int(x[1:]) for x in rng.split("–"))
             else:
@@ -331,8 +341,16 @@ class Workflow(unittest.TestCase):
         ep = self.episode
 
         zh_md = (self.root / f"{ep.name}.zh.md").read_text()
-        for marker in ["S00001", "S00002", "S00003", "S00004", r"speaker\_2", "indistinct background chatter"]:
+        for marker in [
+            "**S00001 [00:00:00.000]**",
+            "**S00002 [00:00:04.000]**",
+            "**S00003 [00:00:07.000]**",
+            "**S00004 [00:00:11.000]**",
+            "indistinct background chatter",
+        ]:
             self.assertIn(marker, zh_md)
+        for leaked in ["speaker_0", "speaker_1", "speaker_2", r"speaker\_2", "Unattributed"]:
+            self.assertNotIn(leaked, zh_md)
 
         synth = calls("md2audio")[-1]
         dialogue = Path(synth[-1]).read_text()
@@ -356,7 +374,7 @@ class Workflow(unittest.TestCase):
         )
         self.assertIn("2 speakers, 1 distinct voice", one_voice.stderr)
 
-    def test_speaker_mapping_render_notion_and_tts_reuse(self):
+    def test_speaker_free_canonical_ignores_stale_speakers_toml_and_migrates_v1_notion(self):
         (self.root / "split-speakers").touch()
         for tool in ["hymt", "md2audio"]:
             (self.bin / tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
@@ -365,84 +383,111 @@ class Workflow(unittest.TestCase):
         def plain(block):
             return "".join(r["plain_text"] for r in block[block["type"]]["rich_text"])
 
-        # 1. Baseline translation without speakers.toml caches 4 hymt turns.
-        self.call(URL, "--translate", "zh", "--no-notion")
+        # 1. Baseline ingest + Notion publish creates v2 page with 1 ASR call.
+        url = self.call(URL, "--translate", "zh").stdout
+        self.assertEqual(url, "https://notion.so/" + "0" * 32 + "\n")
         ep = self.episode
         self.assertEqual(self.count_asr(), 1)
-        self.assertEqual(len(calls("hymt")), 4)
         orig_segments = (ep / "r1/segments.json").read_bytes()
-        unmapped_md = (self.root / f"{ep.name}.md").read_text()
-        self.assertNotIn("Speaker mapping:", unmapped_md)
-        orig_asr_fp_line = next(
-            l for l in unmapped_md.splitlines() if l.startswith("ASR fingerprint: ")
-        )
-        orig_seg_fp_line = next(
-            l for l in unmapped_md.splitlines() if l.startswith("Segments fingerprint: ")
-        )
 
-        # 2. Place revision-bound r1/speakers.toml (auto-loaded) merging speaker_0 & speaker_2
-        #    for TTS casting while keeping raw speaker boundaries in Markdown/Notion.
-        auto_map = ep / "r1/speakers.toml"
-        auto_map.write_text(
-            f'episode = "{ep.name}"\n'
-            'revision = "r1"\n\n'
-            '[speakers.speaker_0]\n'
-            'name = "John Greer"\n'
-            'role = "host"\n'
-            'voice = "zh-CN-YunxiNeural"\n'
-            'evidence = "Introduces himself in S00001"\n\n'
-            '[speakers.speaker_2]\n'
-            'name = "John Greer"\n\n'
-            '[speakers.speaker_1]\n'
-            'name = "Eliezer Yudkowsky"\n'
-            'role = "guest"\n'
-        )
+        # 2. Place a stale & corrupt user-owned r1/speakers.toml on disk:
+        #    must NEVER be deleted and must NEVER block ingest, render, or translation/TTS.
+        corrupt_map = ep / "r1/speakers.toml"
+        corrupt_bytes = b'episode = "wrong"\n<<< invalid toml [[[\n'
+        corrupt_map.write_bytes(corrupt_bytes)
 
-        # 3. Publish to Notion + synthesize audio with only 2 CLI voices:
-        #    explicit YunxiNeural covers speaker_0 & speaker_2 as one shared slot,
-        #    leaving 2 unvoiced slots (Eliezer, speaker_6) for the 2 CLI voices; 0 extra hymt calls!
-        url = self.call(
-            URL,
-            "--translate", "zh",
-            "--audio",
-            "--voice", "zh-TW-HsiaoChenNeural",
-            "--voice", "zh-CN-XiaoxiaoNeural",
+        # Retired --speakers CLI option is rejected.
+        self.call("render", ep.name, "--speakers", str(corrupt_map), success=False)
+
+        # 3. Seed an older compact-v1 Notion page (with Source fingerprint, Speaker mapping, speaker labels,
+        #    and extra blocks) and verify in-place migration to compact-v2 with 0 new ASR calls and same URL!
+        blocks_db = self.root / "blocks"
+        legacy_blocks = [
+            {
+                "id": "1" * 32,
+                "type": "paragraph",
+                "paragraph": {
+                    "rich_text": [{
+                        "type": "text",
+                        "text": {"content": "legacy"},
+                        "plain_text": (
+                            f"Source: https://example.org/p\nEpisode: {ep.name}\nPublisher: unknown\n"
+                            "Published: unknown\nDuration: 00:23:20.000\nASR: ElevenLabs / scribe_v3\n"
+                            "ASR revision: r1\nSchema: compact-v1\nSegments: 7 (S00001–S00007)\n"
+                            f"Source fingerprint: blake3:{'a'*64}\nSpeaker mapping: blake3:{'b'*64}"
+                        ),
+                    }]
+                },
+            },
+            {
+                "id": "2" * 32,
+                "type": "heading_2",
+                "heading_2": {"rich_text": [{"type": "text", "text": {"content": "Full transcript"}, "plain_text": "Full transcript"}]},
+            },
+            {
+                "id": "3" * 32,
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"type": "text", "text": {"content": "old"}, "plain_text": "00:00:00 | John Greer (host; speaker_0) | S00001\nhost intro"}]},
+            },
+            {
+                "id": "4" * 32,
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"type": "text", "text": {"content": "extra"}, "plain_text": "00:00:03 | Eliezer Yudkowsky (guest; speaker_1) | S00002\nguest reply"}]},
+            },
+            {
+                "id": "5" * 32,
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"type": "text", "text": {"content": "extra"}, "plain_text": "stray old block"}]},
+            },
+            {
+                "id": "6" * 32,
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"type": "text", "text": {"content": "extra"}, "plain_text": "another stray block"}]},
+            },
+            {
+                "id": "7" * 32,
+                "type": "paragraph",
+                "paragraph": {"rich_text": [{"type": "text", "text": {"content": "tail"}, "plain_text": f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | Schema: compact-v1 | Segments: 7 (S00001–S00007) | Source fingerprint: blake3:{'a'*64}"}]},
+            },
+        ]
+        blocks_db.write_text(json.dumps(legacy_blocks))
+
+        migrated_url = self.call(
+            URL, "--translate", "zh", "--audio", "--random-reuse",
+            "--voice", "zh-CN-YunxiNeural", "--voice", "zh-TW-HsiaoChenNeural",
         ).stdout
-        self.assertEqual(url, "https://notion.so/" + "0" * 32 + "\n")
+        self.assertEqual(migrated_url, url)
         self.assertEqual(self.count_asr(), 1)
-        self.assertEqual(len(calls("hymt")), 4)
+        self.assertEqual(len(json.loads((self.root / "pages").read_text())), 1)
+        self.assertEqual(corrupt_map.read_bytes(), corrupt_bytes)
         self.assertEqual((ep / "r1/segments.json").read_bytes(), orig_segments)
 
-        # Notion blocks & readback carry mapped labels, Speaker mapping header, and unchanged Source fingerprint.
-        blocks = json.loads((self.root / "blocks").read_text())
+        # Migrated Notion page is speaker-free compact-v2 while preserving raw diarization paragraph breaks.
+        blocks = json.loads(blocks_db.read_text())
         readback = json.loads((ep / "notion/blocks.json").read_text())
         self.assertEqual(blocks, readback)
         header = plain(blocks[0])
-        self.assertIn("Speaker mapping: blake3:", header)
-        self.assertIn(orig_asr_fp_line.rstrip(), header)
-        self.assertIn(orig_seg_fp_line.rstrip(), header)
-        self.assertEqual(
-            plain(blocks[2]),
-            "00:00:00 | John Greer (host; speaker_0) | S00001\nhost intro",
-        )
-        self.assertEqual(
-            plain(blocks[3]),
-            "00:00:03 | Eliezer Yudkowsky (guest; speaker_1) | S00002\nguest reply",
-        )
-        self.assertEqual(
-            plain(blocks[4]),
-            "00:00:06 | John Greer (speaker_2) | S00003\nhost followup",
-        )
+        self.assertIn("Schema: compact-v2", header)
+        self.assertIn("ASR fingerprint: blake3:", header)
+        self.assertIn("Segments fingerprint: blake3:", header)
+        self.assertNotIn("Speaker mapping:", header)
+        self.assertEqual(plain(blocks[2]), "00:00:00 | S00001\nhost intro")
+        self.assertEqual(plain(blocks[3]), "00:00:03 | S00002\nguest reply")
+        self.assertEqual(plain(blocks[4]), "00:00:06 | S00003\nhost followup")
         self.assertEqual(
             plain(blocks[5]),
-            "00:00:09 | speaker_6 | S00004–S00007\nmixed before question part one question part two mixed after",
+            "00:00:09 | S00004–S00007\nmixed before question part one question part two mixed after",
         )
+        all_notion_text = "\n".join(plain(b) for b in blocks)
+        for leaked in ["John Greer", "Eliezer", "speaker_0", "speaker_1", "speaker_2", "speaker_6", "Unattributed"]:
+            self.assertNotIn(leaked, all_notion_text)
 
-        # Translated Markdown has mapped display labels; TTS casts speaker_0 & speaker_2 to Voice1.
+        # Translated Markdown is speaker-free; TTS uses 4 anonymous Voice slots with zero leaked metadata.
         zh_md = (self.root / f"{ep.name}.zh.md").read_text()
-        self.assertIn(r"John Greer (host; speaker\_0)", zh_md)
-        self.assertIn(r"Eliezer Yudkowsky (guest; speaker\_1)", zh_md)
-        self.assertIn(r"John Greer (speaker\_2)", zh_md)
+        self.assertIn("**S00001 [00:00:00.000]**", zh_md)
+        self.assertIn("**S00004–S00007 [00:00:09.000]**", zh_md)
+        for leaked in ["John Greer", "speaker_0", "speaker_1", "speaker_2", "speaker_6", "Unattributed"]:
+            self.assertNotIn(leaked, zh_md)
 
         synth = calls("md2audio")[-1]
         dialogue = Path(synth[-1]).read_text()
@@ -450,89 +495,34 @@ class Workflow(unittest.TestCase):
             dialogue,
             "**Voice1:** zh host intro\n\n"
             "**Voice2:** zh guest reply\n\n"
-            "**Voice1:** zh host followup\n\n"
-            "**Voice3:** zh mixed before question part one question part two mixed after\n\n",
+            "**Voice3:** zh host followup\n\n"
+            "**Voice4:** zh mixed before question part one question part two mixed after\n\n",
         )
-        voices = Path(synth[synth.index("--speaker-config") + 1]).read_text()
-        self.assertIn('[speakers.Voice1]\nvoice = "zh-CN-YunxiNeural"', voices)
-        self.assertIn('[speakers.Voice2]\nvoice = "zh-TW-HsiaoChenNeural"', voices)
-        self.assertIn('[speakers.Voice3]\nvoice = "zh-CN-XiaoxiaoNeural"', voices)
-        self.assertNotIn("Voice4", voices)
+        for leaked in ["John Greer", "speaker_0", "speaker_1", "speaker_2", "speaker_6", "Unattributed"]:
+            self.assertNotIn(leaked, dialogue)
 
-        # 4. Offline render parity (compact, granular, raw SRT/VTT) and explicit --speakers with [[overrides]].
-        override_map = self.root / "override-speakers.toml"
-        override_map.write_text(
-            f'episode = "{ep.name}"\n'
-            'revision = "r1"\n\n'
-            '[speakers.speaker_0]\n'
-            'name = "John Greer"\n\n'
-            '[[overrides]]\n'
-            'speaker = "speaker_6"\n'
-            'start_segment = 5\n'
-            'end_segment = 6\n'
-            'name = "Audience Q1"\n'
-            'role = "audience"\n'
+        # Single-voice synthesis works cleanly and leaks no speaker metadata.
+        self.call(
+            URL, "--translate", "zh", "--audio", "--single-voice",
+            "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
         )
-        saved_path = self.env["PATH"]
+        single_cfg = Path(calls("md2audio")[-1][calls("md2audio")[-1].index("--speaker-config") + 1]).read_text()
+        self.assertEqual(single_cfg.count('voice = "zh-TW-HsiaoChenNeural"'), 4)
+
+        # Offline replay ignores corrupt speakers.toml, produces speaker-free compact/granular, keeps raw SRT/VTT.
         self.env["PATH"] = ""
-        mapped_md = (self.root / f"{ep.name}.md").read_text()
-        replay1 = self.call("render", ep.name, "--stdout", "-o", "off1").stdout
-        replay2 = self.call("render", ep.name, "--stdout", "-o", "off2").stdout
-        self.assertEqual(replay1, mapped_md)
-        self.assertEqual(replay2, mapped_md)
-
-        granular = self.call("render", ep.name, "--granular", "--stdout", "-o", "off-grn").stdout
-        self.assertIn(r"S00001 \[00:00:00.000\] John Greer (host; speaker\_0)", granular)
-        self.assertIn("Speaker mapping: blake3:", granular)
-
+        compact_md = self.call("render", ep.name, "--stdout", "-o", "off-cmp").stdout
+        granular_md = self.call("render", ep.name, "--granular", "--stdout", "-o", "off-grn").stdout
+        self.assertIn("**00:00:00 | S00001**", compact_md)
+        self.assertIn("**S00001 \\[00:00:00.000\\]**", granular_md)
+        for leaked in ["John Greer", "speaker_0", "speaker_2", "speaker_6", "Speaker mapping:"]:
+            self.assertNotIn(leaked, compact_md)
+            self.assertNotIn(leaked, granular_md)
         for fmt in ("srt", "vtt"):
             sub = self.call("render", ep.name, "--format", fmt, "--stdout", "-o", f"off-{fmt}").stdout
             self.assertIn("speaker_0: host intro", sub)
             self.assertIn("speaker_2: host followup", sub)
-            self.assertNotIn("John Greer", sub)
-
-        override_md = self.call(
-            "render", ep.name, "--speakers", str(override_map), "--stdout", "-o", "off-ov"
-        ).stdout
-        self.assertIn(r"**00:00:09 | speaker\_6 | S00004**", override_md)
-        self.assertIn(r"**00:00:11 | Audience Q1 (audience; speaker\_6) | S00005–S00006**", override_md)
-        self.assertIn(r"**00:00:16 | speaker\_6 | S00007**", override_md)
-        mapped_map_line = next(l for l in mapped_md.splitlines() if l.startswith("Speaker mapping: "))
-        override_map_line = next(l for l in override_md.splitlines() if l.startswith("Speaker mapping: "))
-        self.assertNotEqual(mapped_map_line, override_map_line)
-        self.call(
-            "render", ep.name, "--speakers", str(self.root / "missing.toml"),
-            success=False,
-        )
-
-        # 5. Revision binding: reject stale r1 mapping against r2 (both pre-ASR and after --retranscribe).
-        self.env["PATH"] = saved_path
-        stale_pre = self.call(
-            URL, "--retranscribe", "--speakers", str(auto_map), "--no-notion",
-            success=False,
-        )
-        self.assertIn("revision mismatch", stale_pre.stderr)
-        self.assertEqual(self.count_asr(), 1)
-
-        self.call(URL, "--retranscribe", "--no-notion")
-        self.assertEqual(self.count_asr(), 2)
-        r2_md = (self.root / f"{ep.name}.md").read_text()
-        self.assertNotIn("Speaker mapping:", r2_md)
-        self.assertNotIn("John Greer", r2_md)
-
-        stale_explicit = self.call(
-            "render", ep.name, "--speakers", str(auto_map),
-            success=False,
-        )
-        self.assertIn("revision mismatch", stale_explicit.stderr)
-
-        (ep / "r2/speakers.toml").write_text(auto_map.read_text())
-        stale_auto = self.call("render", ep.name, success=False)
-        self.assertIn("revision mismatch", stale_auto.stderr)
-
-        # Replaying r1 explicitly still loads r1/speakers.toml cleanly.
-        r1_replay = self.call("render", ep.name, "--revision", "1", "--stdout", "-o", "r1-out").stdout
-        self.assertEqual(r1_replay, mapped_md)
+        self.assertEqual(corrupt_map.read_bytes(), corrupt_bytes)
 
     def test_asr_fingerprint_distinguishes_independent_r1_and_view_invariance(self):
         def extract_header_field(md, key):

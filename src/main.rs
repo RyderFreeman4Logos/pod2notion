@@ -3,7 +3,6 @@ mod edition;
 mod media;
 mod notion;
 mod render;
-mod speakers;
 mod store;
 use anyhow::{Context, Result, bail, ensure};
 use asr::{Plan, Settings};
@@ -108,9 +107,6 @@ struct Export {
     /// Use legacy per-segment Markdown and Notion blocks instead of compact paragraphs
     #[arg(long)]
     granular: bool,
-    /// Apply a revision-bound speaker mapping TOML file
-    #[arg(long, value_name = "PATH")]
-    speakers: Option<PathBuf>,
 }
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,13 +161,7 @@ struct Transcript {
     path: PathBuf,
     output: String,
 }
-fn export(
-    ep: &Path,
-    rev: &Path,
-    id: &str,
-    options: &Export,
-    speakers: Option<&speakers::SpeakerMap>,
-) -> Result<Transcript> {
+fn export(ep: &Path, rev: &Path, id: &str, options: &Export) -> Result<Transcript> {
     let plan: Plan = read(&rev.join("plan.json"))?;
     let segs = render::segments(asr::replay(rev, &plan)?)?;
     let asr_fp = asr::source_fingerprint(rev, &plan)?;
@@ -186,17 +176,16 @@ fn export(
         revision: &rev_name,
         model: &plan.settings.model,
         duration: plan.duration,
-        multipart: plan.parts.len() > 1,
         asr_fingerprint: &asr_fp,
     };
     let (canonical_md, doc) = if options.granular {
-        let compact = render::document(&meta, &info, render::View::Compact, &segs, speakers)?;
-        let granular = render::document(&meta, &info, render::View::Granular, &segs, speakers)?;
+        let compact = render::document(&meta, &info, render::View::Compact, &segs)?;
+        let granular = render::document(&meta, &info, render::View::Granular, &segs)?;
         (Some(compact.markdown), granular)
     } else {
         (
             None,
-            render::document(&meta, &info, render::View::Compact, &segs, speakers)?,
+            render::document(&meta, &info, render::View::Compact, &segs)?,
         )
     };
     save(&rev.join("segments.json"), &segs)?;
@@ -260,10 +249,7 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
     } else {
         old
     };
-    let rev_name = format!("r{number}");
-    let dir = ep.join(&rev_name);
-    let speaker_map =
-        speakers::SpeakerMap::load_optional(r.export.speakers.as_deref(), &dir, id, &rev_name)?;
+    let dir = ep.join(format!("r{number}"));
     fs::create_dir_all(&dir)?;
     let plan_path = dir.join("plan.json");
     ensure!(
@@ -334,18 +320,10 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
     } else {
         ensure!(r.recover_id.is_none(), "no outstanding ASR request");
     }
-    let t = export(&ep, &dir, id, &r.export, speaker_map.as_ref())?;
+    let t = export(&ep, &dir, id, &r.export)?;
     let translated;
     let (local_output, document) = if let Some(lang) = r.edition.translate {
-        translated = edition::generate(
-            &t,
-            &dir,
-            &r.export.output_dir,
-            id,
-            lang,
-            &r.edition,
-            speaker_map.as_ref(),
-        )?;
+        translated = edition::generate(&t, &dir, &r.export.output_dir, id, lang, &r.edition)?;
         (&translated.0, &translated.1)
     } else {
         (&t.path, &t.output)
@@ -446,15 +424,8 @@ fn run() -> Result<()> {
                 Some(n) => n,
                 None => revision(&ep)?,
             };
-            let rev_name = format!("r{num}");
-            let rev_dir = ep.join(&rev_name);
-            let speaker_map = speakers::SpeakerMap::load_optional(
-                opts.speakers.as_deref(),
-                &rev_dir,
-                &id,
-                &rev_name,
-            )?;
-            let t = export(&ep, &rev_dir, &id, &opts, speaker_map.as_ref())?;
+            let rev_dir = ep.join(format!("r{num}"));
+            let t = export(&ep, &rev_dir, &id, &opts)?;
             if opts.stdout {
                 write_stdout(t.output.as_bytes())
             } else {

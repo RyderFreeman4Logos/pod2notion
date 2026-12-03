@@ -1,7 +1,4 @@
-use crate::{
-    media::{Chapter, Metadata},
-    speakers::SpeakerMap,
-};
+use crate::media::{Chapter, Metadata};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
@@ -32,19 +29,26 @@ pub enum View {
     Compact,
     Granular,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SchemaVersion {
+    V1,
+    V2,
+}
 impl View {
     pub fn schema(self) -> &'static str {
         match self {
-            Self::Compact => "compact-v1",
-            Self::Granular => "granular-v1",
+            Self::Compact => "compact-v2",
+            Self::Granular => "granular-v2",
         }
     }
-    fn from_schema(s: &str) -> Option<Self> {
-        match s {
-            "compact-v1" => Some(Self::Compact),
-            "granular-v1" => Some(Self::Granular),
-            _ => None,
-        }
+}
+fn parse_schema(s: &str) -> Option<(View, SchemaVersion)> {
+    match s {
+        "compact-v2" => Some((View::Compact, SchemaVersion::V2)),
+        "granular-v2" => Some((View::Granular, SchemaVersion::V2)),
+        "compact-v1" => Some((View::Compact, SchemaVersion::V1)),
+        "granular-v1" => Some((View::Granular, SchemaVersion::V1)),
+        _ => None,
     }
 }
 #[derive(Deserialize)]
@@ -73,7 +77,6 @@ pub struct Paragraph {
     pub last_id: usize,
     pub start: f64,
     pub end: f64,
-    pub speaker: Option<String>,
     pub text: String,
 }
 pub struct Provenance<'a> {
@@ -81,7 +84,6 @@ pub struct Provenance<'a> {
     pub revision: &'a str,
     pub model: &'a str,
     pub duration: f64,
-    pub multipart: bool,
     pub asr_fingerprint: &'a str,
 }
 pub struct Document {
@@ -188,7 +190,7 @@ fn ends_with_sentence_punctuation(s: &str) -> bool {
         .next_back()
         .is_some_and(|c| matches!(c, '.' | '?' | '!' | '。' | '？' | '！' | '…'))
 }
-pub fn paragraphs(segs: &[Segment], speakers: Option<&SpeakerMap>) -> Vec<Paragraph> {
+pub fn paragraphs(segs: &[Segment]) -> Vec<Paragraph> {
     let mut out = Vec::new();
     let mut current: Option<(Paragraph, usize, &Segment)> = None;
     for seg in segs {
@@ -196,10 +198,7 @@ pub fn paragraphs(segs: &[Segment], speakers: Option<&SpeakerMap>) -> Vec<Paragr
         let next_chars = next.chars().count();
         let split = if let Some((p, chars, prev)) = &current {
             let sep = usize::from(needs_space(&p.text, next));
-            let prev_ov = speakers.and_then(|m| m.override_index(prev.speaker.as_deref(), prev.id));
-            let curr_ov = speakers.and_then(|m| m.override_index(seg.speaker.as_deref(), seg.id));
             prev.speaker != seg.speaker
-                || prev_ov != curr_ov
                 || seg.id != prev.id + 1
                 || seg.start < prev.start
                 || seg.start - prev.end >= PAUSE_SPLIT_SECS
@@ -230,7 +229,6 @@ pub fn paragraphs(segs: &[Segment], speakers: Option<&SpeakerMap>) -> Vec<Paragr
                     last_id: seg.id,
                     start: seg.start,
                     end: seg.end,
-                    speaker: seg.speaker.clone(),
                     text: next.to_owned(),
                 },
                 next_chars,
@@ -308,19 +306,8 @@ pub(crate) fn escape(s: &str) -> String {
     }
     out
 }
-fn speaker_label(speakers: Option<&SpeakerMap>, raw: Option<&str>, seg_id: usize) -> String {
-    match speakers {
-        Some(map) => map.display_label(raw, seg_id),
-        None => raw.unwrap_or("Unattributed").to_owned(),
-    }
-}
-pub fn label(s: &Segment, speakers: Option<&SpeakerMap>) -> String {
-    format!(
-        "S{:05} [{}] {}",
-        s.id,
-        time(s.start, '.'),
-        single_line(&speaker_label(speakers, s.speaker.as_deref(), s.id))
-    )
+pub fn label(s: &Segment) -> String {
+    format!("S{:05} [{}]", s.id, time(s.start, '.'))
 }
 #[derive(Clone, Debug, PartialEq)]
 struct ChapterEntry {
@@ -385,7 +372,6 @@ pub fn document(
     info: &Provenance<'_>,
     view: View,
     segs: &[Segment],
-    speakers: Option<&SpeakerMap>,
 ) -> Result<Document> {
     ensure!(
         is_valid_fingerprint(info.asr_fingerprint),
@@ -396,7 +382,7 @@ pub fn document(
     let episode = single_line(info.episode);
     let revision = single_line(info.revision);
     let summary = segments_summary(segs.len());
-    let mut header = format!(
+    let header = format!(
         "Source: {}\nEpisode: {episode}\nPublisher: {}\nPublished: {}\nDuration: {}\nASR: ElevenLabs / {}\nASR revision: {revision}\nASR fingerprint: {asr_fp}\nSchema: {}\nSegments: {summary}\nSegments fingerprint: {seg_fp}",
         single_line(&public_source(meta)),
         single_line(meta.uploader.as_deref().unwrap_or("unknown")),
@@ -405,12 +391,6 @@ pub fn document(
         single_line(info.model),
         view.schema(),
     );
-    if let Some(map) = speakers {
-        header.push_str(&format!("\nSpeaker mapping: {}", map.fingerprint()));
-    }
-    if info.multipart {
-        header.push_str("\nSpeaker IDs are local to each numbered part.");
-    }
     let footer = format!(
         "END OF TRANSCRIPT | Episode: {episode} | Revision: {revision} | ASR fingerprint: {asr_fp} | Schema: {} | Segments: {summary} | Segments fingerprint: {seg_fp}",
         view.schema(),
@@ -465,25 +445,16 @@ pub fn document(
     markdown.push_str("## Full transcript\n\n");
     match view {
         View::Compact => {
-            for p in paragraphs(segs, speakers) {
-                let speaker =
-                    single_line(&speaker_label(speakers, p.speaker.as_deref(), p.first_id));
+            for p in paragraphs(segs) {
                 let ts = short_time(p.start);
                 let range = id_range(p.first_id, p.last_id);
-                blocks.push((
-                    "paragraph",
-                    format!("{ts} | {speaker} | {range}\n{}", p.text),
-                ));
-                markdown.push_str(&format!(
-                    "**{ts} | {} | {range}**\n\n{}\n\n",
-                    escape(&speaker),
-                    escape(&p.text)
-                ));
+                blocks.push(("paragraph", format!("{ts} | {range}\n{}", p.text)));
+                markdown.push_str(&format!("**{ts} | {range}**\n\n{}\n\n", escape(&p.text)));
             }
         }
         View::Granular => {
             for s in segs {
-                let loc = label(s, speakers);
+                let loc = label(s);
                 let body = s.text.trim();
                 blocks.push(("paragraph", format!("{loc}\n{body}")));
                 markdown.push_str(&format!("**{}**\n\n{}\n\n", escape(&loc), escape(body)));
@@ -664,10 +635,29 @@ pub fn verify_blocks(
     expected_asr_fingerprint: &str,
     expected_segments_fingerprint: &str,
 ) -> Result<usize> {
-    ensure!(
-        is_valid_fingerprint(expected_asr_fingerprint),
-        "invalid expected ASR fingerprint"
-    );
+    verify_blocks_inner(
+        blocks,
+        expected_episode,
+        expected_revision,
+        Some(expected_asr_fingerprint),
+        expected_segments_fingerprint,
+        SchemaVersion::V2,
+    )
+}
+fn verify_blocks_inner(
+    blocks: &[(&str, &str)],
+    expected_episode: &str,
+    expected_revision: &str,
+    expected_asr_fingerprint: Option<&str>,
+    expected_segments_fingerprint: &str,
+    expected_version: SchemaVersion,
+) -> Result<usize> {
+    if let Some(asr_fp) = expected_asr_fingerprint {
+        ensure!(
+            is_valid_fingerprint(asr_fp),
+            "invalid expected ASR fingerprint"
+        );
+    }
     ensure!(
         is_valid_fingerprint(expected_segments_fingerprint),
         "invalid expected segments fingerprint"
@@ -696,20 +686,24 @@ pub fn verify_blocks(
             "duplicate provenance header field {k}"
         );
     }
-    if fields.contains_key("Source fingerprint")
-        && !fields.contains_key("ASR fingerprint")
-        && !fields.contains_key("Segments fingerprint")
-    {
-        bail!(
-            "legacy provenance header uses Source fingerprint without ASR fingerprint; re-render from cached ASR"
-        );
-    }
     let field = |name: &str| -> Result<&str> {
         fields
             .get(name)
             .copied()
             .with_context(|| format!("missing provenance header field {name}"))
     };
+    let schema_str = field("Schema")?;
+    let (header_view, header_version) =
+        parse_schema(schema_str).context("unknown Schema in provenance header")?;
+    if header_version != expected_version {
+        match header_version {
+            SchemaVersion::V1 => bail!(
+                "legacy schema {schema_str} contains speaker labels; re-render as {}",
+                header_view.schema()
+            ),
+            SchemaVersion::V2 => bail!("unexpected v2 schema {schema_str} in legacy check"),
+        }
+    }
     ensure!(!field("Source")?.is_empty(), "empty Source in header");
     ensure!(
         field("Episode")? == expected_episode,
@@ -729,31 +723,56 @@ pub fn verify_blocks(
         field("ASR revision")? == expected_revision,
         "provenance header revision mismatch"
     );
-    let header_asr_fp = field("ASR fingerprint")?;
-    ensure!(
-        is_valid_fingerprint(header_asr_fp) && header_asr_fp == expected_asr_fingerprint,
-        "provenance header ASR fingerprint mismatch"
-    );
-    let header_view =
-        View::from_schema(field("Schema")?).context("unknown Schema in provenance header")?;
     let expected_count = parse_segments_summary(field("Segments")?)?;
-    let header_seg_fp = field("Segments fingerprint")?;
-    ensure!(
-        is_valid_fingerprint(header_seg_fp) && header_seg_fp == expected_segments_fingerprint,
-        "provenance header segments fingerprint mismatch"
-    );
-    let mut expected_fields = 11usize;
-    if let Some(mapping_fp) = fields.get("Speaker mapping").copied() {
-        ensure!(
-            is_valid_fingerprint(mapping_fp),
-            "invalid Speaker mapping fingerprint in header"
-        );
-        expected_fields += 1;
+    match header_version {
+        SchemaVersion::V2 => {
+            ensure!(
+                !multipart_notice,
+                "unexpected speaker notice in v2 provenance header"
+            );
+            if fields.contains_key("Source fingerprint")
+                && !fields.contains_key("ASR fingerprint")
+                && !fields.contains_key("Segments fingerprint")
+            {
+                bail!(
+                    "legacy provenance header uses Source fingerprint without ASR fingerprint; re-render from cached ASR"
+                );
+            }
+            let expected_asr_fp =
+                expected_asr_fingerprint.context("missing expected ASR fingerprint")?;
+            let header_asr_fp = field("ASR fingerprint")?;
+            ensure!(
+                is_valid_fingerprint(header_asr_fp) && header_asr_fp == expected_asr_fp,
+                "provenance header ASR fingerprint mismatch"
+            );
+            let header_seg_fp = field("Segments fingerprint")?;
+            ensure!(
+                is_valid_fingerprint(header_seg_fp)
+                    && header_seg_fp == expected_segments_fingerprint,
+                "provenance header segments fingerprint mismatch"
+            );
+            ensure!(fields.len() == 11, "unexpected provenance header fields");
+        }
+        SchemaVersion::V1 => {
+            let header_fp = field("Source fingerprint")?;
+            ensure!(
+                is_valid_fingerprint(header_fp) && header_fp == expected_segments_fingerprint,
+                "provenance header fingerprint mismatch"
+            );
+            let mut expected_fields = 10usize;
+            if let Some(mapping_fp) = fields.get("Speaker mapping").copied() {
+                ensure!(
+                    is_valid_fingerprint(mapping_fp),
+                    "invalid Speaker mapping fingerprint in header"
+                );
+                expected_fields += 1;
+            }
+            ensure!(
+                fields.len() == expected_fields,
+                "unexpected provenance header fields"
+            );
+        }
     }
-    ensure!(
-        fields.len() == expected_fields,
-        "unexpected provenance header fields"
-    );
 
     let mut pos = 1usize;
     if blocks.get(pos) == Some(&("heading_2", "Chapters")) {
@@ -785,49 +804,93 @@ pub fn verify_blocks(
         "missing or malformed terminal completeness marker"
     );
     let parts: Vec<_> = tail_text.split(" | ").collect();
-    ensure!(
-        parts.len() == 7 && parts[0] == "END OF TRANSCRIPT",
-        "missing or malformed END OF TRANSCRIPT marker"
-    );
-    ensure!(
-        parts[1].strip_prefix("Episode: ") == Some(expected_episode),
-        "terminal marker episode mismatch"
-    );
-    ensure!(
-        parts[2].strip_prefix("Revision: ") == Some(expected_revision),
-        "terminal marker revision mismatch"
-    );
-    let tail_asr_fp = parts[3]
-        .strip_prefix("ASR fingerprint: ")
-        .context("missing ASR fingerprint in terminal marker")?;
-    ensure!(
-        is_valid_fingerprint(tail_asr_fp) && tail_asr_fp == expected_asr_fingerprint,
-        "terminal marker ASR fingerprint mismatch"
-    );
-    let tail_view = parts[4]
-        .strip_prefix("Schema: ")
-        .and_then(View::from_schema)
-        .context("unknown schema in terminal marker")?;
-    ensure!(
-        tail_view == header_view,
-        "terminal marker schema differs from provenance header"
-    );
-    let tail_count = parse_segments_summary(
-        parts[5]
-            .strip_prefix("Segments: ")
-            .context("missing Segments in terminal marker")?,
-    )?;
-    ensure!(
-        tail_count == expected_count,
-        "terminal marker segment count differs from provenance header"
-    );
-    let tail_seg_fp = parts[6]
-        .strip_prefix("Segments fingerprint: ")
-        .context("missing Segments fingerprint in terminal marker")?;
-    ensure!(
-        is_valid_fingerprint(tail_seg_fp) && tail_seg_fp == expected_segments_fingerprint,
-        "terminal marker segments fingerprint mismatch"
-    );
+    match header_version {
+        SchemaVersion::V2 => {
+            ensure!(
+                parts.len() == 7 && parts[0] == "END OF TRANSCRIPT",
+                "missing or malformed END OF TRANSCRIPT marker"
+            );
+            ensure!(
+                parts[1].strip_prefix("Episode: ") == Some(expected_episode),
+                "terminal marker episode mismatch"
+            );
+            ensure!(
+                parts[2].strip_prefix("Revision: ") == Some(expected_revision),
+                "terminal marker revision mismatch"
+            );
+            let expected_asr_fp =
+                expected_asr_fingerprint.context("missing expected ASR fingerprint")?;
+            let tail_asr_fp = parts[3]
+                .strip_prefix("ASR fingerprint: ")
+                .context("missing ASR fingerprint in terminal marker")?;
+            ensure!(
+                is_valid_fingerprint(tail_asr_fp) && tail_asr_fp == expected_asr_fp,
+                "terminal marker ASR fingerprint mismatch"
+            );
+            let (tail_view, tail_version) = parts[4]
+                .strip_prefix("Schema: ")
+                .and_then(parse_schema)
+                .context("unknown schema in terminal marker")?;
+            ensure!(
+                tail_view == header_view && tail_version == header_version,
+                "terminal marker schema differs from provenance header"
+            );
+            let tail_count = parse_segments_summary(
+                parts[5]
+                    .strip_prefix("Segments: ")
+                    .context("missing Segments in terminal marker")?,
+            )?;
+            ensure!(
+                tail_count == expected_count,
+                "terminal marker segment count differs from provenance header"
+            );
+            let tail_seg_fp = parts[6]
+                .strip_prefix("Segments fingerprint: ")
+                .context("missing Segments fingerprint in terminal marker")?;
+            ensure!(
+                is_valid_fingerprint(tail_seg_fp) && tail_seg_fp == expected_segments_fingerprint,
+                "terminal marker segments fingerprint mismatch"
+            );
+        }
+        SchemaVersion::V1 => {
+            ensure!(
+                parts.len() == 6 && parts[0] == "END OF TRANSCRIPT",
+                "missing or malformed END OF TRANSCRIPT marker"
+            );
+            ensure!(
+                parts[1].strip_prefix("Episode: ") == Some(expected_episode),
+                "terminal marker episode mismatch"
+            );
+            ensure!(
+                parts[2].strip_prefix("Revision: ") == Some(expected_revision),
+                "terminal marker revision mismatch"
+            );
+            let (tail_view, tail_version) = parts[3]
+                .strip_prefix("Schema: ")
+                .and_then(parse_schema)
+                .context("unknown schema in terminal marker")?;
+            ensure!(
+                tail_view == header_view && tail_version == header_version,
+                "terminal marker schema differs from provenance header"
+            );
+            let tail_count = parse_segments_summary(
+                parts[4]
+                    .strip_prefix("Segments: ")
+                    .context("missing Segments in terminal marker")?,
+            )?;
+            ensure!(
+                tail_count == expected_count,
+                "terminal marker segment count differs from provenance header"
+            );
+            let tail_fp = parts[5]
+                .strip_prefix("Source fingerprint: ")
+                .context("missing Source fingerprint in terminal marker")?;
+            ensure!(
+                is_valid_fingerprint(tail_fp) && tail_fp == expected_segments_fingerprint,
+                "terminal marker fingerprint mismatch"
+            );
+        }
+    }
 
     let entries = &blocks[pos + 1..blocks.len() - 1];
     if expected_count == 0 {
@@ -852,8 +915,42 @@ pub fn verify_blocks(
             "transcript entry {} has empty body",
             idx + 1
         );
-        let (first, last) = match header_view {
-            View::Compact => {
+        let (first, last) = match (header_view, header_version) {
+            (View::Compact, SchemaVersion::V2) => {
+                let (ts, range_str) = locator
+                    .split_once(" | ")
+                    .with_context(|| format!("invalid compact locator in entry {}", idx + 1))?;
+                ensure!(
+                    !range_str.contains(" | "),
+                    "speaker label not allowed in compact-v2 locator in entry {}",
+                    idx + 1
+                );
+                ensure!(
+                    is_valid_short_time(ts),
+                    "invalid compact locator in entry {}",
+                    idx + 1
+                );
+                parse_id_range(range_str)?
+            }
+            (View::Granular, SchemaVersion::V2) => {
+                let (id_str, rest) = locator
+                    .split_once(" [")
+                    .with_context(|| format!("invalid granular locator in entry {}", idx + 1))?;
+                let ts = rest.strip_suffix(']').with_context(|| {
+                    format!(
+                        "speaker label or trailing text not allowed in granular-v2 locator in entry {}",
+                        idx + 1
+                    )
+                })?;
+                ensure!(
+                    is_valid_full_time(ts),
+                    "invalid granular locator in entry {}",
+                    idx + 1
+                );
+                let id = parse_segment_id(id_str)?;
+                (id, id)
+            }
+            (View::Compact, SchemaVersion::V1) => {
                 let (ts, rest) = locator
                     .split_once(" | ")
                     .with_context(|| format!("invalid compact locator in entry {}", idx + 1))?;
@@ -867,7 +964,7 @@ pub fn verify_blocks(
                 );
                 parse_id_range(range_str)?
             }
-            View::Granular => {
+            (View::Granular, SchemaVersion::V1) => {
                 let (id_str, rest) = locator
                     .split_once(" [")
                     .with_context(|| format!("invalid granular locator in entry {}", idx + 1))?;
@@ -961,15 +1058,30 @@ mod tests {
     const TEST_ASR_FP: &str =
         "blake3:1111111111111111111111111111111111111111111111111111111111111111";
 
-    fn prov<'a>(multipart: bool) -> Provenance<'a> {
+    fn prov<'a>() -> Provenance<'a> {
         Provenance {
             episode: "Example-ep1-1234567890ab",
             revision: "r1",
             model: "scribe_v3",
             duration: 60.5,
-            multipart,
             asr_fingerprint: TEST_ASR_FP,
         }
+    }
+
+    fn verify_legacy_v1_blocks(
+        blocks: &[(&str, &str)],
+        expected_episode: &str,
+        expected_revision: &str,
+        expected_segments_fingerprint: &str,
+    ) -> Result<usize> {
+        verify_blocks_inner(
+            blocks,
+            expected_episode,
+            expected_revision,
+            None,
+            expected_segments_fingerprint,
+            SchemaVersion::V1,
+        )
     }
 
     fn assert_lossless_coverage(segs: &[Segment], paras: &[Paragraph]) {
@@ -993,7 +1105,7 @@ mod tests {
 
     #[test]
     fn english_cjk_mixed_joining_and_lossless_coverage() -> Result<()> {
-        assert!(paragraphs(&[], None).is_empty());
+        assert!(paragraphs(&[]).is_empty());
 
         let english = vec![
             seg(1, 0.0, 2.0, Some("speaker_0"), "Hello there,"),
@@ -1001,7 +1113,7 @@ mod tests {
             seg(3, 4.5, 5.1, Some("speaker_1"), "Thanks!"),
             seg(4, 5.4, 7.0, Some("speaker_0"), "Let's dive in."),
         ];
-        let ep = paragraphs(&english, None);
+        let ep = paragraphs(&english);
         assert_lossless_coverage(&english, &ep);
         assert_eq!(ep.len(), 3);
         assert_eq!(ep[0].first_id, 1);
@@ -1021,7 +1133,7 @@ mod tests {
             seg(3, 4.2, 6.0, Some("speaker_0"), "模型对齐。"),
             seg(4, 6.2, 8.0, Some("speaker_0"), "好的！"),
         ];
-        let zp = paragraphs(&zh, None);
+        let zp = paragraphs(&zh);
         assert_lossless_coverage(&zh, &zp);
         assert_eq!(zp.len(), 1);
         assert_eq!(zp[0].text, "你好，今天我们聊模型对齐。好的！");
@@ -1032,7 +1144,7 @@ mod tests {
             seg(2, 2.2, 4.0, Some("speaker_0"), "今日は"),
             seg(3, 4.3, 6.0, Some("speaker_0"), "カタカナと漢字。"),
         ];
-        let jp = paragraphs(&ja, None);
+        let jp = paragraphs(&ja);
         assert_lossless_coverage(&ja, &jp);
         assert_eq!(jp.len(), 1);
         assert_eq!(jp[0].text, "こんにちは。今日はカタカナと漢字。");
@@ -1046,16 +1158,18 @@ mod tests {
             seg(5, 4.6, 5.5, Some("speaker_0"), "工具。"),
             seg(6, 5.6, 6.5, Some("speaker_0"), "非常快。"),
         ];
-        let mp = paragraphs(&mixed, None);
+        let mp = paragraphs(&mixed);
         assert_lossless_coverage(&mixed, &mp);
         assert_eq!(mp.len(), 1);
         assert_eq!(mp[0].text, "我用了 Rust 来写 CLI 工具。非常快。");
 
         for fixture in [&english, &zh, &ja, &mixed] {
             for view in [View::Compact, View::Granular] {
-                let doc = document(&meta(), &prov(false), view, fixture, None)?;
+                let doc = document(&meta(), &prov(), view, fixture)?;
                 assert_eq!(doc.view, view);
                 assert_eq!(export_format(Format::Md, &doc, fixture), doc.markdown);
+                assert!(!doc.markdown.contains("speaker_0"));
+                assert!(!doc.markdown.contains("speaker_1"));
                 let refs: Vec<(&str, &str)> =
                     doc.blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
                 assert_eq!(
@@ -1070,7 +1184,7 @@ mod tests {
                 );
             }
         }
-        let doc = document(&meta(), &prov(false), View::Compact, &english, None)?;
+        let doc = document(&meta(), &prov(), View::Compact, &english)?;
         let srt = export_format(Format::Srt, &doc, &english);
         assert!(srt.contains("00:00:00,000 --> 00:00:02,000\nspeaker_0: Hello there,"));
         let vtt = export_format(Format::Vtt, &doc, &english);
@@ -1087,72 +1201,65 @@ mod tests {
             seg(2, 3.49, 4.0, Some("s0"), "Two."),
             seg(3, 6.5, 7.0, Some("s0"), "Three."),
         ];
-        let pp = paragraphs(&pauses, None);
+        let pp = paragraphs(&pauses);
         assert_lossless_coverage(&pauses, &pp);
         assert_eq!(pp.len(), 2);
         assert_eq!((pp[0].first_id, pp[0].last_id), (1, 2));
         assert_eq!((pp[1].first_id, pp[1].last_id), (3, 3));
 
-        // Unknown speakers (None) merge with None, never with Some.
+        // Unknown speakers (None) merge with None, never with Some; locators remain speaker-free.
         let unknown = vec![
             seg(1, 0.0, 1.0, None, "Anon one."),
             seg(2, 1.5, 2.0, None, "Anon two."),
             seg(3, 2.2, 3.0, Some("speaker_0"), "Named."),
             seg(4, 3.2, 4.0, None, "Anon three."),
         ];
-        let up = paragraphs(&unknown, None);
+        let up = paragraphs(&unknown);
         assert_lossless_coverage(&unknown, &up);
         assert_eq!(up.len(), 3);
-        assert_eq!(
-            (up[0].first_id, up[0].last_id, up[0].speaker.as_deref()),
-            (1, 2, None)
-        );
-        assert_eq!(
-            (up[1].first_id, up[1].last_id, up[1].speaker.as_deref()),
-            (3, 3, Some("speaker_0"))
-        );
-        assert_eq!(
-            (up[2].first_id, up[2].last_id, up[2].speaker.as_deref()),
-            (4, 4, None)
-        );
-        let udoc = document(&meta(), &prov(false), View::Compact, &unknown, None)?;
-        assert!(
-            udoc.blocks[2]
-                .1
-                .starts_with("00:00:00 | Unattributed | S00001–S00002\n")
-        );
-        assert!(
-            udoc.blocks[3]
-                .1
-                .starts_with("00:00:02 | speaker_0 | S00003\n")
-        );
+        assert_eq!((up[0].first_id, up[0].last_id), (1, 2));
+        assert_eq!((up[1].first_id, up[1].last_id), (3, 3));
+        assert_eq!((up[2].first_id, up[2].last_id), (4, 4));
+        let udoc = document(&meta(), &prov(), View::Compact, &unknown)?;
+        assert!(udoc.blocks[2].1.starts_with("00:00:00 | S00001–S00002\n"));
+        assert!(udoc.blocks[3].1.starts_with("00:00:02 | S00003\n"));
+        assert!(!udoc.markdown.contains("Unattributed"));
+        assert!(!udoc.markdown.contains("speaker_0"));
 
-        // Multipart speaker prefix change never merges and preserves header notice.
+        // Multipart speaker prefix change still breaks paragraphs without leaking part prefixes into canonical output.
         let multipart = vec![
             seg(1, 0.0, 2.0, Some("part1-speaker_0"), "End of part one."),
             seg(2, 2.1, 4.0, Some("part2-speaker_0"), "Start of part two."),
         ];
-        let mp = paragraphs(&multipart, None);
+        let mp = paragraphs(&multipart);
         assert_lossless_coverage(&multipart, &mp);
         assert_eq!(mp.len(), 2);
-        let mdoc = document(&meta(), &prov(true), View::Compact, &multipart, None)?;
+        let mdoc = document(&meta(), &prov(), View::Compact, &multipart)?;
+        assert_eq!(mdoc.blocks[2].1, "00:00:00 | S00001\nEnd of part one.");
+        assert_eq!(mdoc.blocks[3].1, "00:00:02 | S00002\nStart of part two.");
+        assert!(!mdoc.markdown.contains("part1-speaker_0"));
+        assert!(!mdoc.markdown.contains("part2-speaker_0"));
         assert!(
-            mdoc.blocks[0]
+            !mdoc.blocks[0]
                 .1
                 .contains("Speaker IDs are local to each numbered part.")
         );
+        // Raw multipart IDs stay intact in SRT/VTT exports.
+        let msrt = export_format(Format::Srt, &mdoc, &multipart);
+        assert!(msrt.contains("part1-speaker_0: End of part one."));
+        assert!(msrt.contains("part2-speaker_0: Start of part two."));
 
         // Non-contiguous IDs and backwards timestamps never merge.
         let non_contig = vec![
             seg(1, 0.0, 1.0, Some("s0"), "A"),
             seg(3, 1.1, 2.0, Some("s0"), "B"),
         ];
-        assert_eq!(paragraphs(&non_contig, None).len(), 2);
+        assert_eq!(paragraphs(&non_contig).len(), 2);
         let backwards = vec![
             seg(1, 5.0, 6.0, Some("s0"), "A"),
             seg(2, 4.5, 6.5, Some("s0"), "B"),
         ];
-        assert_eq!(paragraphs(&backwards, None).len(), 2);
+        assert_eq!(paragraphs(&backwards).len(), 2);
 
         // Soft split at >= 700 chars with closing quotes/brackets after sentence punctuation.
         let s700 = format!("{}。」", "汉".repeat(698));
@@ -1161,7 +1268,7 @@ mod tests {
             seg(1, 0.0, 5.0, Some("s0"), &s700),
             seg(2, 5.1, 6.0, Some("s0"), "下一句。"),
         ];
-        let sp = paragraphs(&soft, None);
+        let sp = paragraphs(&soft);
         assert_lossless_coverage(&soft, &sp);
         assert_eq!(sp.len(), 2);
 
@@ -1173,7 +1280,7 @@ mod tests {
         }
         let oversized = "b".repeat(1700);
         long.push(seg(6, 5.5, 6.5, Some("s0"), &oversized));
-        let lp = paragraphs(&long, None);
+        let lp = paragraphs(&long);
         assert_lossless_coverage(&long, &lp);
         // 400 + 1 + 400 + 1 + 400 = 1202 <= 1500, adding 4th would be 1603 > 1500.
         assert_eq!((lp[0].first_id, lp[0].last_id), (1, 3));
@@ -1188,22 +1295,23 @@ mod tests {
     #[test]
     fn empty_and_single_segment_documents_verify() -> Result<()> {
         for view in [View::Compact, View::Granular] {
-            let empty_doc = document(&meta(), &prov(false), view, &[], None)?;
+            let empty_doc = document(&meta(), &prov(), view, &[])?;
             assert_eq!(empty_doc.blocks.len(), 3);
             assert!(empty_doc.blocks[0].1.contains("Segments: 0 (none)"));
             assert!(empty_doc.blocks[2].1.contains("Segments: 0 (none)"));
 
             let one = [seg(1, 0.0, 1.0, Some("speaker_0"), "Only line.")];
-            let one_doc = document(&meta(), &prov(false), view, &one, None)?;
+            let one_doc = document(&meta(), &prov(), view, &one)?;
             assert_eq!(one_doc.blocks.len(), 4);
             assert!(one_doc.blocks[0].1.contains("Segments: 1 (S00001)"));
             assert!(one_doc.blocks[3].1.contains("Segments: 1 (S00001)"));
-            if view == View::Compact {
-                assert!(
-                    one_doc.blocks[2]
-                        .1
-                        .starts_with("00:00:00 | speaker_0 | S00001\n")
-                );
+            match view {
+                View::Compact => {
+                    assert_eq!(one_doc.blocks[2].1, "00:00:00 | S00001\nOnly line.");
+                }
+                View::Granular => {
+                    assert_eq!(one_doc.blocks[2].1, "S00001 [00:00:00.000]\nOnly line.");
+                }
             }
         }
         Ok(())
@@ -1221,7 +1329,7 @@ mod tests {
         ];
         let ep = "Example-ep1-1234567890ab";
         for view in [View::Compact, View::Granular] {
-            let doc = document(&meta(), &prov(false), view, &segs, None)?;
+            let doc = document(&meta(), &prov(), view, &segs)?;
             let asr_fp = doc.asr_fingerprint.as_str();
             let seg_fp = doc.segments_fingerprint.as_str();
             let check = |blks: &[(&str, String)]| {
@@ -1328,9 +1436,9 @@ mod tests {
             // Schema mismatch between header and footer
             let mut bad_schema = doc.blocks.clone();
             let other_schema = if view == View::Compact {
-                "granular-v1"
+                "granular-v2"
             } else {
-                "compact-v1"
+                "compact-v2"
             };
             bad_schema.last_mut().unwrap().1 = bad_schema
                 .last()
@@ -1338,6 +1446,20 @@ mod tests {
                 .1
                 .replace(view.schema(), other_schema);
             assert!(check(&bad_schema).is_err());
+
+            // Speaker mapping field is rejected in v2 headers
+            let mut mapping_field = doc.blocks.clone();
+            mapping_field[0]
+                .1
+                .push_str(&format!("\nSpeaker mapping: {other_fp}"));
+            assert!(check(&mapping_field).is_err());
+
+            // Multipart speaker notice is rejected in v2 headers
+            let mut mp_notice = doc.blocks.clone();
+            mp_notice[0]
+                .1
+                .push_str("\nSpeaker IDs are local to each numbered part.");
+            assert!(check(&mp_notice).is_err());
 
             // Unexpected extra header field
             let mut extra_field = doc.blocks.clone();
@@ -1351,10 +1473,10 @@ mod tests {
             assert!(check(&empty_body).is_err());
         }
 
-        // Overlapping range in compact-v1 (S00001–S00002 followed by S00002–S00003)
-        let compact = document(&meta(), &prov(false), View::Compact, &segs, None)?;
+        // Overlapping range in compact-v2 (S00001–S00002 followed by S00002–S00003)
+        let compact = document(&meta(), &prov(), View::Compact, &segs)?;
         let mut overlap = compact.blocks.clone();
-        overlap[3].1 = "00:00:02 | s1 | S00002–S00003\nThree.".into();
+        overlap[3].1 = "00:00:02 | S00002–S00003\nThree.".into();
         let refs: Vec<(&str, &str)> = overlap.iter().map(|(k, v)| (*k, v.as_str())).collect();
         assert!(
             verify_blocks(
@@ -1367,9 +1489,9 @@ mod tests {
             .is_err()
         );
 
-        // Reversed range in compact-v1
+        // Reversed range in compact-v2
         let mut reversed = compact.blocks.clone();
-        reversed[2].1 = "00:00:00 | s0 | S00002–S00001\nOne. Two.".into();
+        reversed[2].1 = "00:00:00 | S00002–S00001\nOne. Two.".into();
         let refs: Vec<(&str, &str)> = reversed.iter().map(|(k, v)| (*k, v.as_str())).collect();
         assert!(
             verify_blocks(
@@ -1382,8 +1504,44 @@ mod tests {
             .is_err()
         );
 
+        // Leaked speaker label in compact-v2 locator is rejected.
+        let mut leaked_compact = compact.blocks.clone();
+        leaked_compact[2].1 = "00:00:00 | speaker_0 | S00001–S00002\nOne. Two.".into();
+        let refs: Vec<(&str, &str)> = leaked_compact
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        assert!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &compact.asr_fingerprint,
+                &compact.segments_fingerprint,
+            )
+            .is_err()
+        );
+
+        // Leaked speaker label in granular-v2 locator is rejected.
+        let granular = document(&meta(), &prov(), View::Granular, &segs)?;
+        let mut leaked_granular = granular.blocks.clone();
+        leaked_granular[2].1 = "S00001 [00:00:00.000] speaker_0\nOne.".into();
+        let refs: Vec<(&str, &str)> = leaked_granular
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        assert!(
+            verify_blocks(
+                &refs,
+                ep,
+                "r1",
+                &granular.asr_fingerprint,
+                &granular.segments_fingerprint,
+            )
+            .is_err()
+        );
+
         // Schema/locator mismatch (compact header with granular locator)
-        let granular = document(&meta(), &prov(false), View::Granular, &segs, None)?;
         let mut mixed_loc = compact.blocks.clone();
         mixed_loc[2].1 = granular.blocks[2].1.clone();
         let refs: Vec<(&str, &str)> = mixed_loc.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -1411,7 +1569,7 @@ mod tests {
         let ep = "Example-ep1-1234567890ab";
 
         // None, empty, and all-invalid chapters produce identical output with no Chapters section.
-        let baseline = document(&meta(), &prov(false), View::Compact, &segs, None)?;
+        let baseline = document(&meta(), &prov(), View::Compact, &segs)?;
         for bad in [
             Some(vec![]),
             Some(vec![
@@ -1444,7 +1602,7 @@ mod tests {
         ] {
             let mut m = meta();
             m.chapters = bad;
-            let doc = document(&m, &prov(false), View::Compact, &segs, None)?;
+            let doc = document(&m, &prov(), View::Compact, &segs)?;
             assert_eq!(doc.markdown, baseline.markdown);
             assert_eq!(doc.blocks, baseline.blocks);
         }
@@ -1479,7 +1637,7 @@ mod tests {
             },
         ]);
         for view in [View::Compact, View::Granular] {
-            let doc = document(&m, &prov(false), view, &segs, None)?;
+            let doc = document(&m, &prov(), view, &segs)?;
             assert_eq!(doc.blocks[1], ("heading_2", "Chapters".into()));
             assert_eq!(
                 doc.blocks[2],
@@ -1528,7 +1686,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let long_doc = document(&long_meta, &prov(false), View::Compact, &segs, None)?;
+        let long_doc = document(&long_meta, &prov(), View::Compact, &segs)?;
         let full_idx = long_doc
             .blocks
             .iter()
@@ -1557,7 +1715,7 @@ mod tests {
         );
 
         // verify_blocks rejections for chapters.
-        let doc = document(&m, &prov(false), View::Compact, &segs, None)?;
+        let doc = document(&m, &prov(), View::Compact, &segs)?;
         let asr_fp = doc.asr_fingerprint.as_str();
         let seg_fp = doc.segments_fingerprint.as_str();
         let check = |blks: &[(&str, String)]| {
@@ -1623,216 +1781,128 @@ mod tests {
     }
 
     #[test]
-    fn speaker_mapping_preserves_raw_boundaries_splits_overrides_and_verifies() -> Result<()> {
+    fn speaker_free_v2_and_legacy_v1_detection() -> Result<()> {
         let ep = "Example-ep1-1234567890ab";
 
-        // 1. Host split across speaker_0 and speaker_2 -> same name, NEVER merged across raw speakers.
-        let split_host = vec![
+        // Fragmented IDs (speaker_0, speaker_2, speaker_1) and None still break paragraphs cleanly
+        // without leaking any speaker IDs or labels into canonical Markdown or Notion blocks.
+        let fragmented = vec![
             seg(1, 0.0, 1.0, Some("speaker_0"), "Welcome back."),
             seg(2, 1.2, 2.0, Some("speaker_2"), "Let's begin."),
             seg(3, 2.2, 3.0, Some("speaker_1"), "Glad to be here."),
+            seg(4, 3.2, 4.0, None, "Audience reaction."),
         ];
-        let host_map = SpeakerMap::parse(
-            r#"
-episode = "Example-ep1-1234567890ab"
-revision = "r1"
+        let paras = paragraphs(&fragmented);
+        assert_lossless_coverage(&fragmented, &paras);
+        assert_eq!(paras.len(), 4);
 
-[speakers.speaker_0]
-name = "John Greer"
-
-[speakers.speaker_2]
-name = "John Greer"
-
-[speakers.speaker_1]
-name = "Eliezer Yudkowsky"
-role = "guest"
-"#,
-            ep,
-            "r1",
-        )?;
-
-        let paras = paragraphs(&split_host, Some(&host_map));
-        assert_lossless_coverage(&split_host, &paras);
-        assert_eq!(paras.len(), 3);
-        assert_eq!(paras[0].speaker.as_deref(), Some("speaker_0"));
-        assert_eq!(paras[1].speaker.as_deref(), Some("speaker_2"));
-        assert_eq!(paras[2].speaker.as_deref(), Some("speaker_1"));
-
-        let unmapped = document(&meta(), &prov(false), View::Compact, &split_host, None)?;
-        assert!(!unmapped.blocks[0].1.contains("Speaker mapping:"));
-
-        for view in [View::Compact, View::Granular] {
-            let mapped = document(&meta(), &prov(false), view, &split_host, Some(&host_map))?;
-            // ASR & Segments fingerprints are computed from immutable raw data and stay unchanged.
-            assert_eq!(mapped.asr_fingerprint, unmapped.asr_fingerprint);
-            assert_eq!(mapped.segments_fingerprint, unmapped.segments_fingerprint);
-            assert!(
-                mapped.blocks[0]
-                    .1
-                    .contains(&format!("Speaker mapping: {}", host_map.fingerprint()))
-            );
-            let refs: Vec<(&str, &str)> = mapped
-                .blocks
-                .iter()
-                .map(|(k, v)| (*k, v.as_str()))
-                .collect();
-            assert_eq!(
-                verify_blocks(
-                    &refs,
-                    ep,
-                    "r1",
-                    &mapped.asr_fingerprint,
-                    &mapped.segments_fingerprint,
-                )?,
-                3
-            );
+        let compact = document(&meta(), &prov(), View::Compact, &fragmented)?;
+        assert_eq!(compact.blocks[2].1, "00:00:00 | S00001\nWelcome back.");
+        assert_eq!(compact.blocks[3].1, "00:00:01 | S00002\nLet's begin.");
+        assert_eq!(compact.blocks[4].1, "00:00:02 | S00003\nGlad to be here.");
+        assert_eq!(compact.blocks[5].1, "00:00:03 | S00004\nAudience reaction.");
+        assert!(!compact.blocks[0].1.contains("Speaker mapping:"));
+        for leaked in ["speaker_0", "speaker_1", "speaker_2", "Unattributed"] {
+            assert!(!compact.markdown.contains(leaked));
         }
 
-        let compact = document(
-            &meta(),
-            &prov(false),
-            View::Compact,
-            &split_host,
-            Some(&host_map),
-        )?;
+        let granular = document(&meta(), &prov(), View::Granular, &fragmented)?;
+        assert_eq!(granular.blocks[2].1, "S00001 [00:00:00.000]\nWelcome back.");
         assert_eq!(
-            compact.blocks[2].1,
-            "00:00:00 | John Greer (speaker_0) | S00001\nWelcome back."
+            granular.blocks[5].1,
+            "S00004 [00:00:03.200]\nAudience reaction."
         );
-        assert_eq!(
-            compact.blocks[3].1,
-            "00:00:01 | John Greer (speaker_2) | S00002\nLet's begin."
-        );
-        assert_eq!(
-            compact.blocks[4].1,
-            "00:00:02 | Eliezer Yudkowsky (guest; speaker_1) | S00003\nGlad to be here."
-        );
-        // SRT/VTT stay raw.
-        let srt = export_format(Format::Srt, &compact, &split_host);
+        for leaked in ["speaker_0", "speaker_1", "speaker_2", "Unattributed"] {
+            assert!(!granular.markdown.contains(leaked));
+        }
+
+        // SRT/VTT retain raw native speaker IDs unchanged.
+        let srt = export_format(Format::Srt, &compact, &fragmented);
         assert!(srt.contains("speaker_0: Welcome back."));
         assert!(srt.contains("speaker_2: Let's begin."));
-        assert!(!srt.contains("John Greer"));
+        assert!(srt.contains("speaker_1: Glad to be here."));
 
-        // Granular label renders resolved display label while keeping raw ID & full timestamp.
-        let granular = document(
-            &meta(),
-            &prov(false),
-            View::Granular,
-            &split_host,
-            Some(&host_map),
-        )?;
-        assert_eq!(
-            granular.blocks[4].1,
-            "S00003 [00:00:02.200] Eliezer Yudkowsky (guest; speaker_1)\nGlad to be here."
-        );
-
-        // verify_blocks rejects malformed Speaker mapping fingerprint in provenance header.
-        let mut bad_map_header = compact.blocks.clone();
-        bad_map_header[0].1 = bad_map_header[0]
-            .1
-            .replace(host_map.fingerprint(), "blake3:not-a-valid-hash");
-        let refs: Vec<(&str, &str)> = bad_map_header
+        // Legacy compact-v1 and granular-v1 documents (with speaker labels + Source fingerprint + Speaker mapping)
+        // are recognized and rejected by strict v2 verify_blocks, while remaining parseable via legacy v1 readback.
+        let seg_fp = &compact.segments_fingerprint;
+        let map_fp = format!("blake3:{}", "a".repeat(64));
+        let legacy_compact = [
+            (
+                "paragraph",
+                format!(
+                    "Source: https://example.org/ep1\nEpisode: {ep}\nPublisher: Host\nPublished: 20261201\nDuration: 00:01:00.500\nASR: ElevenLabs / scribe_v3\nASR revision: r1\nSchema: compact-v1\nSegments: 4 (S00001–S00004)\nSource fingerprint: {seg_fp}\nSpeaker mapping: {map_fp}\nSpeaker IDs are local to each numbered part."
+                ),
+            ),
+            ("heading_2", "Full transcript".into()),
+            (
+                "paragraph",
+                "00:00:00 | John Greer (speaker_0) | S00001\nWelcome back.".into(),
+            ),
+            (
+                "paragraph",
+                "00:00:01 | John Greer (speaker_2) | S00002\nLet's begin.".into(),
+            ),
+            (
+                "paragraph",
+                "00:00:02 | speaker_1 | S00003\nGlad to be here.".into(),
+            ),
+            (
+                "paragraph",
+                "00:00:03 | Unattributed | S00004\nAudience reaction.".into(),
+            ),
+            (
+                "paragraph",
+                format!(
+                    "END OF TRANSCRIPT | Episode: {ep} | Revision: r1 | Schema: compact-v1 | Segments: 4 (S00001–S00004) | Source fingerprint: {seg_fp}"
+                ),
+            ),
+        ];
+        let legacy_refs: Vec<(&str, &str)> = legacy_compact
             .iter()
             .map(|(k, v)| (*k, v.as_str()))
             .collect();
+        let err = verify_blocks(&legacy_refs, ep, "r1", &compact.asr_fingerprint, seg_fp)
+            .unwrap_err()
+            .to_string();
         assert!(
-            verify_blocks(
-                &refs,
-                ep,
-                "r1",
-                &compact.asr_fingerprint,
-                &compact.segments_fingerprint,
-            )
-            .is_err()
+            err.contains("legacy schema compact-v1"),
+            "unexpected error: {err}"
         );
+        assert_eq!(verify_legacy_v1_blocks(&legacy_refs, ep, "r1", seg_fp)?, 4);
 
-        // 2. Mixed raw ID with scoped [[overrides]] splits at override boundaries; unmapped segments stay raw.
-        let mixed_id = vec![
-            seg(1, 0.0, 1.0, Some("speaker_6"), "Before override."),
-            seg(2, 1.1, 2.0, Some("speaker_6"), "Question part one."),
-            seg(3, 2.1, 3.0, Some("speaker_6"), "Question part two."),
-            seg(4, 3.1, 4.0, Some("speaker_6"), "After override."),
+        let legacy_granular = [
+            (
+                "paragraph",
+                format!(
+                    "Source: https://example.org/ep1\nEpisode: {ep}\nPublisher: Host\nPublished: 20261201\nDuration: 00:01:00.500\nASR: ElevenLabs / scribe_v3\nASR revision: r1\nSchema: granular-v1\nSegments: 1 (S00001)\nSource fingerprint: {seg_fp}"
+                ),
+            ),
+            ("heading_2", "Full transcript".into()),
+            (
+                "paragraph",
+                "S00001 [00:00:00.000] speaker_0\nWelcome back.".into(),
+            ),
+            (
+                "paragraph",
+                format!(
+                    "END OF TRANSCRIPT | Episode: {ep} | Revision: r1 | Schema: granular-v1 | Segments: 1 (S00001) | Source fingerprint: {seg_fp}"
+                ),
+            ),
         ];
-        let ov_map = SpeakerMap::parse(
-            r#"
-episode = "Example-ep1-1234567890ab"
-revision = "r1"
-
-[[overrides]]
-speaker = "speaker_6"
-start_segment = 2
-end_segment = 3
-name = "Audience Q1"
-role = "audience"
-"#,
-            ep,
-            "r1",
-        )?;
-        let ov_paras = paragraphs(&mixed_id, Some(&ov_map));
-        assert_lossless_coverage(&mixed_id, &ov_paras);
-        assert_eq!(ov_paras.len(), 3);
-        assert_eq!((ov_paras[0].first_id, ov_paras[0].last_id), (1, 1));
-        assert_eq!((ov_paras[1].first_id, ov_paras[1].last_id), (2, 3));
-        assert_eq!((ov_paras[2].first_id, ov_paras[2].last_id), (4, 4));
-        let ov_doc = document(
-            &meta(),
-            &prov(false),
-            View::Compact,
-            &mixed_id,
-            Some(&ov_map),
-        )?;
-        assert_eq!(
-            ov_doc.blocks[2].1,
-            "00:00:00 | speaker_6 | S00001\nBefore override."
-        );
-        assert_eq!(
-            ov_doc.blocks[3].1,
-            "00:00:01 | Audience Q1 (audience; speaker_6) | S00002–S00003\nQuestion part one. Question part two."
-        );
-        assert_eq!(
-            ov_doc.blocks[4].1,
-            "00:00:03 | speaker_6 | S00004\nAfter override."
-        );
-
-        // 3. Multipart speaker IDs never receive unmapped guessed identities and preserve part prefixes.
-        let multipart = vec![
-            seg(1, 0.0, 1.0, Some("part1-speaker_0"), "Part one."),
-            seg(2, 1.2, 2.0, Some("part2-speaker_0"), "Part two."),
-        ];
-        let mp_map = SpeakerMap::parse(
-            r#"
-episode = "Example-ep1-1234567890ab"
-revision = "r1"
-
-[speakers.speaker_0]
-name = "Should Not Guess"
-
-[speakers.part1-speaker_0]
-name = "John Greer"
-role = "host"
-"#,
-            ep,
-            "r1",
-        )?;
-        let mp_doc = document(
-            &meta(),
-            &prov(true),
-            View::Compact,
-            &multipart,
-            Some(&mp_map),
-        )?;
-        assert_eq!(
-            mp_doc.blocks[2].1,
-            "00:00:00 | John Greer (host; part1-speaker_0) | S00001\nPart one."
-        );
-        assert_eq!(
-            mp_doc.blocks[3].1,
-            "00:00:01 | part2-speaker_0 | S00002\nPart two."
-        );
+        let legacy_g_refs: Vec<(&str, &str)> = legacy_granular
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        let g_err = verify_blocks(&legacy_g_refs, ep, "r1", &compact.asr_fingerprint, seg_fp)
+            .unwrap_err()
+            .to_string();
         assert!(
-            mp_doc.blocks[0]
-                .1
-                .contains("Speaker IDs are local to each numbered part.")
+            g_err.contains("legacy schema granular-v1"),
+            "unexpected error: {g_err}"
+        );
+        assert_eq!(
+            verify_legacy_v1_blocks(&legacy_g_refs, ep, "r1", seg_fp)?,
+            1
         );
         Ok(())
     }
@@ -1885,9 +1955,9 @@ role = "host"
             "expected multi-segment split across 1.5s pauses and speaker change"
         );
 
-        let compact = document(&meta(), &prov(false), View::Compact, &segs1, None)?;
-        let granular = document(&meta(), &prov(false), View::Granular, &segs1, None)?;
-        let compact_repeat = document(&meta(), &prov(false), View::Compact, &segs2, None)?;
+        let compact = document(&meta(), &prov(), View::Compact, &segs1)?;
+        let granular = document(&meta(), &prov(), View::Granular, &segs1)?;
+        let compact_repeat = document(&meta(), &prov(), View::Compact, &segs2)?;
 
         assert_eq!(compact.markdown, compact_repeat.markdown);
         assert_eq!(compact.blocks, compact_repeat.blocks);
@@ -1967,9 +2037,9 @@ role = "host"
             },
         )])?;
         let alt_asr_fp = format!("blake3:{}", "2".repeat(64));
-        let mut alt_prov = prov(false);
+        let mut alt_prov = prov();
         alt_prov.asr_fingerprint = &alt_asr_fp;
-        let alt_doc = document(&meta(), &alt_prov, View::Compact, &alt_segs, None)?;
+        let alt_doc = document(&meta(), &alt_prov, View::Compact, &alt_segs)?;
         assert_ne!(alt_doc.asr_fingerprint, compact.asr_fingerprint);
         assert_ne!(alt_doc.segments_fingerprint, compact.segments_fingerprint);
         Ok(())
