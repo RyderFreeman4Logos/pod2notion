@@ -37,8 +37,14 @@ def update(n, text=URL, user=ME, chat=ME, kind="private", message_id=None):
     return {"update_id": n, "message": message}
 
 
-def group(n, text=URL, user=23, chat=GROUP, kind="supergroup"):
-    return update(n, text, user, chat, kind, message_id=1000 + n)
+def group(n, text=URL, user=23, chat=GROUP, kind="supergroup", topic=None, reply=None):
+    u = update(n, text, user, chat, kind, message_id=1000 + n)
+    if topic is not None:
+        u["message"].update(is_topic_message=True, message_thread_id=topic)
+        u["message"]["chat"]["is_forum"] = True
+    if reply is not None:
+        u["message"]["reply_to_message"] = reply
+    return u
 
 
 def dm(n, text):
@@ -62,6 +68,8 @@ class Delivery(unittest.TestCase):
         self.poll_response = None
         self.media = []
         self.messages = []
+        self.text_messages = {}  # (chat_id, message_id) -> latest successful Telegram Message
+        self.last_id = {}
         self.wire = []
         self.member = lambda chat: "creator"
         self.delivery_status = lambda method, fields: 200
@@ -111,6 +119,7 @@ class Delivery(unittest.TestCase):
                                   p.get_payload(decode=True) for p in msg.iter_parts()}
                     else:
                         fields = json.loads(body or b"{}")
+                    case.assertNotIn("protect_content", fields)
                     case.wire.append((method, fields))
                     status = 200
                     if method == "getMe":
@@ -132,11 +141,26 @@ class Delivery(unittest.TestCase):
                         chat = int(fields["chat_id"])
                         case.assertIn(chat, case.chats)
                         status = case.delivery_status(method, fields)
-                        case.assertIn(fields["protect_content"], [True, b"true"])
-                        if method == "sendMessage":
+                        if method == "sendChatAction":
+                            case.assertEqual(fields["action"], "upload_document")
+                            result = True
+                        elif method in ("sendMessage", "editMessageText"):
+                            result = None
                             if status == 200:
+                                if method == "sendMessage":
+                                    ident = case.next_id(chat)
+                                    result = {"message_id": ident,
+                                              "chat": {"id": chat, "type": "supergroup" if chat < 0 else "private"},
+                                              "from": {"id": 42, "is_bot": True, "username": BOT}}
+                                    if "message_thread_id" in fields:
+                                        result.update(message_thread_id=fields["message_thread_id"], is_topic_message=True)
+                                else:
+                                    ident = fields["message_id"]
+                                    result = case.text_messages[chat, ident].copy()
+                                # Return a new Message so previously received reply snapshots stay immutable.
+                                result["text"] = fields["text"]
+                                case.text_messages[chat, ident] = result
                                 case.messages.append(fields["text"])
-                            result = {}
                         else:
                             key = {"sendAudio":"audio", "sendDocument":"document"}[method]
                             file = fields[key]
@@ -159,6 +183,8 @@ class Delivery(unittest.TestCase):
                                     case.interrupt = None
                                     os.kill(case.process.pid, signal.SIGKILL)
                             result = {"chat":{"id": chat}, key:{"file_id": f"fid{len(case.media)}"}}
+                            if status == 200:
+                                result["message_id"] = case.next_id(chat)
                     reply = {"ok":True, "result":result}
                     if status != 200:
                         reply = {"ok":False, "error_code":status, "description":case.description,
@@ -196,7 +222,8 @@ opts = args[len(fixed):]
 assert opts.pop(0) == "--silent" and opts.pop(0) == "--globoff"
 pairs = dict(zip(opts[::2], opts[1::2], strict=True))
 assert len(opts) == 14
-assert pairs.pop("--max-time") == ("900" if '\\nform = ' in data else "60")
+method = data.splitlines()[0].rsplit('/', 1)[1].rstrip(chr(34))
+assert pairs.pop("--max-time") == ("900" if '\\nform = ' in data else "3" if method in ("sendChatAction", "editMessageText") else "60")
 assert pairs == {{"--proto":"=http,https", "--connect-timeout":"10",
                  "--max-filesize":"4194304", "--write-out":r"\\n%{{http_code}}",
                  "--request":"POST", "--config":"-"}}
@@ -206,6 +233,10 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
     input=data.replace({expected!r},{self.origin!r},1).encode()).returncode)
 """)
         curl.chmod(0o700)
+
+    def next_id(self, chat):
+        self.last_id[chat] = self.last_id.get(chat, 20000) + 1
+        return self.last_id[chat]
 
     def calls(self):
         log = self.root/"calls"
@@ -439,16 +470,31 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.assertEqual(self.job()["status"], "Failed")
         (self.bin/"ntn").symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
         source = next((self.data/"episodes").glob("*/download/source.m4a"))
+        attempts = []
+        allow_terminal_edit = False
         def publication(method, fields):
-            if method == "sendMessage" and fields["text"].startswith("https://notion.so/"):
+            if method in ("sendMessage", "editMessageText") and "https://notion.so/" in fields["text"]:
+                self.assertEqual(method, "editMessageText")
                 self.assertTrue(source.is_file())
-                self.assertEqual(self.job()["status"], "Pending")
+                job = self.job()
+                self.assertEqual(job["status"], "Done")
+                self.assertEqual(job["notice"], fields["text"])
+                attempts.append(fields["message_id"])
+                if not allow_terminal_edit:
+                    return 503
             return 200
         self.delivery_status = publication
         result = self.poll(update(2, "/resume " + URL))
-        self.assertFalse(source.exists())
         self.assertEqual(self.job()["status"], "Done", result.stderr)
-        self.assertTrue(self.messages[-1].startswith("https://notion.so/"))
+        self.assertTrue(attempts)
+        self.assertTrue(source.is_file())
+        allow_terminal_edit = True
+        self.poll()
+        self.assertFalse(source.exists())
+        self.assertIsNone(self.job().get("notice"))
+        (status,) = self.text_messages.values()
+        self.assertEqual(set(attempts), {status["message_id"]})
+        self.assertRegex(status["text"], r"^Completed\.\nhttps://notion\.so/\S+$")
         self.assertEqual(len(self.media), 5)
         self.poll(update(3, "https://youtu.be/dQw4w9WgXcQ"))
         self.assertIn("history is full", self.messages[-1])
@@ -534,7 +580,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         return [r for r in self.calls() if r[0] == "yt-dlp" and "--dump-single-json" not in r]
 
     def test_group_admission_threading_and_publication_privacy(self):
-        self.groups(f'notion_parent="page:{"1"*32}"\n')
+        self.extra = f'owner_user_id={OWNER}\nnotion_parent="page:{"1"*32}"\n'
+        self.chats.update((OWNER, GROUP))
         denied = {GROUP-1: "administrator", GROUP-2: "member", GROUP-3: 400, GROUP-4: 403}
         self.member = lambda chat: denied.get(chat, "creator")
         self.poll(*(group(i, chat=c) for i, c in enumerate(denied, 1)),
@@ -556,13 +603,93 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                 reply = json.loads(reply)
             self.assertEqual(reply["message_id"] if reply else int(fields["reply_to_message_id"]), 1007)
         self.assertFalse(any("notion.so" in text for text in self.messages))
+        before = len(self.media)
+        wire_start = len(self.wire)
+        self.poll(group(8, "/resend " + URL))
+        self.assertEqual(len(self.media), before * 2)
+        self.assertTrue(all(isinstance(row[2], str) for row in self.media[before:]))
+        self.assertNotIn("sendChatAction", [m for m, _ in self.wire[wire_start:]])
+        self.assertEqual(len(self.paid()), 1)
 
-    def test_owner_groups_require_explicit_opt_in(self):
-        self.extra = f"owner_user_id={OWNER}\n"
+    def test_status_edits_and_native_upload_action_in_forum_topic(self):
+        self.groups()
+        topic = 73
+        actions = []
+        refreshes = []
+        slow_start = []
+        refreshed_twice = threading.Event()
+
+        def observe(method, fields):
+            now = time.monotonic()
+            if method == "sendChatAction":
+                self.assertEqual((fields["chat_id"], fields["message_thread_id"]), (GROUP, topic))
+                actions.append(now)
+                if slow_start and not refreshed_twice.is_set():
+                    refreshes.append(now)
+                    if len(refreshes) == 2:
+                        refreshed_twice.set()
+            elif method in ("sendAudio", "sendDocument") and not slow_start:
+                self.assertIsInstance(fields.get("audio", fields.get("document")), bytes)
+                self.assertTrue(actions, "first native action must precede the multipart request")
+                slow_start.append(now)
+                self.assertTrue(refreshed_twice.wait(12), "missing refresh during blocked multipart")
+            return 200
+
+        def polling(offset):
+            if offset <= 1:
+                return 200, [group(1, topic=topic)]
+            self.assertEqual(self.job()["status"], "Done")
+            before = len(actions)
+            time.sleep(5.5)  # Keep the poller alive long enough for a leaked timer to fire.
+            self.assertEqual(len(actions), before)
+            return 503, []
+
+        self.delivery_status = observe
+        self.poll_response = polling
+        self.poll(continuous=True, expected=1)
+        first = next(t for t in reversed(actions) if t <= slow_start[0])
+        for interval in (refreshes[0] - first, refreshes[1] - refreshes[0]):
+            self.assertGreaterEqual(interval, 3)
+            self.assertLess(interval, 5.5)
+        (status,) = self.text_messages.values()
+        self.assertEqual(status["chat"]["id"], GROUP)
+        sends = [i for i, (m, _) in enumerate(self.wire) if m == "sendMessage"]
+        edits = [(i, f) for i, (m, f) in enumerate(self.wire) if m == "editMessageText"]
+        media = [i for i, (m, _) in enumerate(self.wire) if m in ("sendAudio", "sendDocument")]
+        self.assertEqual(len(sends), 1)
+        self.assertLess(sends[0], media[0])
+        self.assertTrue(any(media[0] < i < media[-1] for i, _ in edits))
+        self.assertGreater(edits[-1][0], media[-1])
+        self.assertGreater(len({f["text"] for _, f in edits}), 1)
+        self.assertEqual({f["message_id"] for _, f in edits}, {status["message_id"]})
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_progress_edit_errors_do_not_interrupt_delivery(self):
+        denied = []
+        def refuse_progress(method, fields):
+            if method == "editMessageText" and not any(row[0] == "Speech" for row in self.media):
+                denied.append(fields["message_id"])
+                return 403
+            return 200
+        self.delivery_status = refuse_progress
+        self.poll(update(1))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        (status,) = self.text_messages.values()
+        self.assertEqual(set(denied), {status["message_id"]})
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_owner_groups_can_be_disabled_and_require_an_owner(self):
+        self.extra = f"owner_user_id={OWNER}\nallow_owner_groups=false\n"
         self.poll(group(1))
         self.assertFalse(self.jobs())
         self.assertFalse(self.calls())
         self.assertFalse(self.messages)
+        self.assertNotIn("getChatMember", self.requests)
+        self.extra = ""
+        self.poll(group(2))
+        self.assertFalse(self.jobs())
+        self.assertNotIn("getChatMember", self.requests)
         self.extra = "allow_owner_groups=true\n"
         failed = self.poll(group(2), expected=1)
         self.assertIn("owner_user_id", failed.stderr)
@@ -663,6 +790,53 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(len(self.paid()), 1)
         self.assertTrue(any(self.ledger().values()))
 
+    def test_confirm_reply_requires_current_prompt_and_original_requester(self):
+        self.groups()
+        (self.root/"metadata-duration").write_text("10801")
+        self.poll(group(1))
+        (old,) = self.text_messages.values()
+        self.assertIn("/confirm " + self.job()["ticket"], old["text"])
+        self.poll(group(2, "/cancel " + self.job()["ticket"]))
+        self.poll(group(3, "/resume " + URL))
+        (prompt,) = self.text_messages.values()
+        current = self.job()["ticket"]
+        self.assertIn("/confirm " + current, prompt["text"])
+        self.assertNotIn(current, old["text"])
+        self.assertEqual(old["message_id"], prompt["message_id"])
+        self.poll(group(4, "/confirm"), group(5, "/confirm", reply=prompt, user=24),
+                  group(6, "/confirm", reply=old),
+                  group(7, "/confirm", reply={**prompt, "message_id": 9999}),
+                  group(8, "/confirm", reply={**prompt, "chat": {"id": GROUP-1}}),
+                  group(9, "/confirm", reply={**prompt, "from": {**prompt["from"], "id": 43}}),
+                  group(10, "/confirm", reply={**prompt, "from": {**prompt["from"], "is_bot": False}}),
+                  group(11, "/confirm", reply={**prompt, "text": "Previous request " + current}))
+        self.assertEqual(self.job()["status"], "AwaitingConfirm")
+        self.assertEqual(self.job()["ticket"], current)
+        self.assertFalse(self.paid())
+        self.assertFalse(self.downloads())
+        self.poll(group(12, "/confirm", reply=prompt))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_legacy_confirm_reply_requires_authentic_prompt_and_matching_ticket(self):
+        self.groups()
+        (self.root/"metadata-duration").write_text("10801")
+        self.poll(group(1))
+        (prompt,) = self.text_messages.values()
+        job = self.job()
+        self.assertIn("/confirm " + job["ticket"], prompt["text"])
+        # Drop the returned status ID to model the previous job format.
+        (id_field,) = [key for key, value in job.items() if value == prompt["message_id"]]
+        del job[id_field]
+        next((self.state/"jobs").glob("*.json")).write_text(json.dumps(job))
+        self.poll(group(2, "/confirm", reply={**prompt, "from": {"id": 23, "is_bot": False}}),
+                  group(3, "/confirm", reply={**prompt, "text": "/confirm expired"}))
+        self.assertEqual(self.job()["status"], "AwaitingConfirm")
+        self.assertFalse(self.paid())
+        self.poll(group(4, "/confirm", reply=prompt))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+
     def test_owner_approval_identity_and_cache(self):
         self.groups("daily_budget_usd=0\n")
         (self.root/"metadata-duration").write_text("14400")
@@ -670,7 +844,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         job = self.job()
         self.assertEqual(job["status"], "AwaitingOwnerApproval")
         ticket = job["ticket"]
-        prompts = {f["chat_id"]: f["text"] for m,f in self.wire if m=="sendMessage"}
+        prompts = {chat: msg["text"] for (chat, _), msg in self.text_messages.items()}
+        self.assertCountEqual([chat for chat, _ in self.text_messages], [GROUP, OWNER])
         self.assertIn("budget", prompts[GROUP].lower())
         for method, fields in self.wire:
             if method != "sendMessage":
@@ -898,20 +1073,28 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
 
     def test_failure_notice_is_retried_without_blocking_queue(self):
         (self.root/"lose-audio").touch()
+        rejected = []
         def unavailable(method, fields):
-            return 503 if method=="sendMessage" and "Failed at" in fields["text"] else 200
+            if method == "editMessageText" and "/resume" in fields["text"]:
+                rejected.append(fields["message_id"])
+                return 503
+            return 200
         self.delivery_status = unavailable
         self.poll(update(1), update(2, OTHER))
         self.assertCountEqual([j["status"] for j in self.jobs()], ["Failed","Done"])
         failed = next(j for j in self.jobs() if j["status"]=="Failed")
         self.assertTrue(failed["notice"])
-        self.assertEqual(self.messages, [])
+        self.assertNotIn(failed["notice"], self.messages)
+        self.assertTrue(rejected)
+        self.assertEqual(len(self.text_messages), 2)
         self.assertEqual(len(self.paid()), 2)
         self.delivery_status = lambda *_: 200
         self.poll()
-        self.assertEqual(self.messages, [failed["notice"]])
+        self.assertEqual(self.messages.count(failed["notice"]), 1)
+        self.assertEqual(self.text_messages[ME, rejected[0]]["text"], failed["notice"])
+        before = list(self.messages)
         self.poll()
-        self.assertEqual(self.messages, [failed["notice"]])
+        self.assertEqual(self.messages, before)
         self.assertEqual(len(self.paid()), 2)
 
     def test_consecutive_429_returns_without_final_sleep(self):

@@ -505,9 +505,13 @@ fn translate_canonical_document(
     dir: &Path,
     lang: Language,
     fresh: bool,
+    stages: &mut crate::Stages<'_>,
 ) -> Result<(String, render::ParsedDocument)> {
     let mut entries = Vec::with_capacity(canonical_doc.entries.len());
-    for entry in &canonical_doc.entries {
+    for (i, entry) in canonical_doc.entries.iter().enumerate() {
+        if let Some(events) = &mut stages.0 {
+            events.progress("Translating passage", i + 1, canonical_doc.entries.len());
+        }
         let source = normalize_paragraph(&entry.text);
         let text = translate_turn(dir, lang, &source, fresh)
             .with_context(|| format!("translating S{:05}–S{:05}", entry.first_id, entry.last_id))?;
@@ -690,7 +694,7 @@ pub fn generate(
     ensure_translation_source(&dir, &expected_source)?;
     let markdown = match cached {
         Some(saved) => saved,
-        None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1)?.0,
+        None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1, stages)?.0,
     };
 
     let filename = format!("{}.{}", source.episode, lang.code());

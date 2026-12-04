@@ -86,7 +86,7 @@ fn validate(settings: &crate::Config) -> Result<()> {
         "owner_user_id must be positive"
     );
     ensure!(
-        !cfg.allow_owner_groups || cfg.owner_user_id.is_some(),
+        cfg.allow_owner_groups != Some(true) || cfg.owner_user_id.is_some(),
         "allow_owner_groups requires owner_user_id"
     );
     ensure!(

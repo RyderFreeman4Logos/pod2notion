@@ -21,7 +21,7 @@ impl Worker<'_> {
         }
         let Some(owner) = cfg
             .owner_user_id
-            .filter(|_| cfg.allow_owner_groups && user > 0)
+            .filter(|_| cfg.allow_owner_groups.unwrap_or(true) && user > 0)
         else {
             return Ok(false);
         };
@@ -111,8 +111,31 @@ impl Worker<'_> {
             if matches!(cmd, "/approve" | "/reject") && !owner {
                 return Ok(());
             }
+            let quoted = &msg["reply_to_message"];
+            let quoted_id = quoted["message_id"].as_i64().filter(|id| *id > 0);
+            let own_reply = raw.is_empty()
+                && matches!(cmd, "/confirm" | "/cancel")
+                && quoted_id.is_some()
+                && quoted["from"]["id"].as_i64() == Some(self.bot_id)
+                && quoted["from"]["is_bot"] == true
+                && quoted["chat"]["id"].as_i64() == Some(chat)
+                && quoted["forward_origin"].is_null();
             for (path, mut job) in self.jobs()? {
-                if !job.waiting() || raw != job.ticket || raw.is_empty() {
+                if !job.waiting() || job.ticket.is_empty() {
+                    continue;
+                }
+                // The ticket in the quoted card also distinguishes consecutive prompts on the same message.
+                let by_reply = own_reply
+                    && chat == job.chat
+                    && job.status == Status::AwaitingConfirm
+                    && (job.progress_id.is_none() || quoted_id == job.progress_id)
+                    && quoted["text"].as_str().is_some_and(|text| {
+                        text.ends_with(&format!(
+                            " /confirm {0} or /cancel {0} (valid for one hour).",
+                            job.ticket
+                        ))
+                    });
+                if raw != job.ticket && !by_reply {
                     continue;
                 }
                 if chat != job.chat && !(owner && chat == user) {
@@ -178,7 +201,10 @@ impl Worker<'_> {
         let active = |j: &Job| j.status == Status::Pending || j.waiting();
         let fingerprint = store::hash(&serde_json::to_vec(update)?);
         let message_id = msg["message_id"].as_i64();
-        let job = if path.try_exists()? {
+        let topic = msg["message_thread_id"]
+            .as_i64()
+            .filter(|id| *id > 0 && msg["is_topic_message"] == true);
+        let mut job = if path.try_exists()? {
             let mut j: Job = store::read(&path)?;
             if (epoch == j.epoch && id <= j.update)
                 || j.last_event == fingerprint
@@ -205,6 +231,10 @@ impl Worker<'_> {
             j.update = id;
             j.epoch = epoch;
             j.message_id = message_id;
+            if j.topic != topic {
+                j.progress_id = None;
+                j.topic = topic;
+            }
             j.last_event = fingerprint;
             j.status = Status::Pending;
             j.notice = None;
@@ -232,6 +262,8 @@ impl Worker<'_> {
                 sent: vec![],
                 smaller: vec![],
                 message_id,
+                topic,
+                progress_id: None,
                 last_event: fingerprint,
                 requester: msg["from"]["username"]
                     .as_str()
@@ -273,7 +305,8 @@ impl Worker<'_> {
                 reply,
             );
         }
-        store::save(&path, &job)
+        store::save(&path, &job)?;
+        self.announce(&path, &mut job)
     }
 }
 
@@ -353,6 +386,11 @@ impl Delivery<'_, '_> {
     }
 }
 impl StageEvents for Delivery<'_, '_> {
+    fn progress(&mut self, stage: &str, index: usize, total: usize) {
+        self.worker
+            .progress
+            .set(format!("{stage} ({index}/{total})"));
+    }
     fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
         self.worker
             .deliver(self.job, self.path, ep, rev, kind, file)

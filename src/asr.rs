@@ -391,6 +391,7 @@ pub fn transcribe(
             "diarize":true,"timestamps_granularity":"word","tag_audio_events":true,"no_verbatim":false});
         let writer = writer(&part)?;
         if let Some(events) = &mut stages.0 {
+            events.progress("Transcribing audio", i + 1, plan.parts.len());
             events.bill(id, revision, i, submission_secs(p)?)?;
         }
         if let Err(e) = save(&pending, &request) {
