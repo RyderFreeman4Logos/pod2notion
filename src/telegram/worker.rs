@@ -1,9 +1,11 @@
 //! Single poller per bot. Commit each job mutation before acknowledging its update.
 mod control;
+mod progress;
 use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
 use anyhow::{Context, Result, ensure};
 use control::Delivery;
+use progress::Progress;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -46,6 +48,10 @@ struct Job {
     message_id: Option<i64>,
     #[serde(default)]
     last_event: String,
+    #[serde(default)]
+    progress_id: Option<i64>,
+    #[serde(default)]
+    topic: Option<i64>,
     #[serde(default)]
     requester: String,
     #[serde(default)]
@@ -215,23 +221,35 @@ impl Job {
 
 impl Bot {
     fn message(&self, chat: i64, msg: &str, reply: Option<i64>) -> Result<()> {
-        let mut body = json!({"chat_id":chat,"text":msg,"protect_content":true});
+        self.send_text(chat, msg, reply, None)?;
+        Ok(())
+    }
+    fn send_text(
+        &self,
+        chat: i64,
+        msg: &str,
+        reply: Option<i64>,
+        topic: Option<i64>,
+    ) -> Result<Value> {
+        let mut body = json!({"chat_id":chat,"text":msg});
+        if let Some(topic) = topic {
+            body["message_thread_id"] = json!(topic);
+        }
         if let Some(id) = reply {
             body["reply_parameters"] = reply_parameters(id);
         }
-        self.request("sendMessage", &json_args(body))?;
-        Ok(())
+        self.request("sendMessage", &json_args(body))
     }
     fn upload(
         &self,
-        target: (i64, Option<i64>),
+        target: (i64, Option<i64>, Option<i64>),
         file: &Path,
         audio: bool,
         caption: &str,
         budget: u64,
         reuse: Option<&str>,
     ) -> Result<String> {
-        let (chat, reply) = target;
+        let (chat, reply, topic) = target;
         let (method, field) = if audio {
             ("sendAudio", "audio")
         } else {
@@ -254,8 +272,6 @@ impl Bot {
                 format!("chat_id={chat}"),
                 "--form-string".into(),
                 format!("caption={caption}"),
-                "--form-string".into(),
-                "protect_content=true".into(),
                 "--form".into(),
                 format!("{field}=@\"{escaped}\""),
             ];
@@ -265,13 +281,18 @@ impl Bot {
                     format!("reply_parameters={}", reply_parameters(id)),
                 ]);
             }
-            self.request(method, &args)
+            if let Some(topic) = topic {
+                args.extend(["--form-string".into(), format!("message_thread_id={topic}")]);
+            }
+            self.uploading(chat, topic, || self.request(method, &args))
         };
         let msg = if let Some(id) = reuse {
-            let mut body =
-                json!({"chat_id":chat, field:id,"caption":caption,"protect_content":true});
+            let mut body = json!({"chat_id":chat, field:id,"caption":caption});
             if let Some(id) = reply {
                 body["reply_parameters"] = reply_parameters(id);
+            }
+            if let Some(topic) = topic {
+                body["message_thread_id"] = json!(topic);
             }
             match self.request(method, &json_args(body)) {
                 Err(e) if e.downcast_ref::<Rejected>().is_some_and(|r| r.0 == 400) => upload()?,
@@ -298,6 +319,8 @@ struct Worker<'a> {
     runtime: &'a RefCell<Runtime>,
     bot: &'a Bot,
     username: &'a str,
+    bot_id: i64,
+    progress: Progress,
     ownership: &'a RefCell<HashMap<(i64, i64), Instant>>,
     dir: PathBuf,
 }
@@ -336,6 +359,8 @@ impl Worker<'_> {
     ) -> Result<()> {
         let cfg = &self.cfg.telegram;
         job.stage = format!("{kind:?} upload");
+        self.progress
+            .set(format!("Preparing {kind:?} for delivery"));
         store::save(path, job)?;
         check_space(self.root, cfg)?;
         let file = file.canonicalize()?;
@@ -371,8 +396,10 @@ impl Worker<'_> {
                     continue;
                 }
                 ensure!(!full || stored.is_some(), "job receipt limit reached");
+                self.progress
+                    .set(format!("Sending {kind:?} ({}/{})", index + 1, parts.len()));
                 let id = self.bot.upload(
-                    (job.chat, job.message_id.filter(|_| job.chat < 0)),
+                    (job.chat, job.message_id.filter(|_| job.chat < 0), job.topic),
                     part,
                     is_audio,
                     &caption,
@@ -420,6 +447,7 @@ impl Worker<'_> {
             Artifact::Speech => "completion",
         }
         .into();
+        self.progress.set(&job.stage);
         store::save(path, job)
     }
     fn process(&self, path: &Path, job: &mut Job) -> Result<()> {
@@ -474,17 +502,33 @@ impl Worker<'_> {
                 path,
             })),
         )?;
-        if publish {
-            self.bot.message(job.chat, &out, job.reply())?;
-        }
+        job.notice = Some(if publish {
+            format!("Completed.\n{out}")
+        } else {
+            "Completed.".into()
+        });
         if self.cfg.retain_audio == Some(false) {
             job.cleanup_episode = Some(id);
         }
         Ok(())
     }
+    fn announce(&self, path: &Path, job: &mut Job) -> Result<()> {
+        match self.bot.card(job, "Queued.") {
+            Ok(()) => store::save(path, job),
+            Err(err) => {
+                eprintln!("Telegram progress unavailable: {err:#}");
+                Ok(())
+            }
+        }
+    }
     fn notices(&self, path: &Path, job: &mut Job) -> Result<()> {
-        if let Some(msg) = &job.notice {
-            match self.bot.message(job.chat, msg, job.reply()) {
+        if let Some(msg) = job.notice.clone() {
+            let text = if job.status == Status::Done && !self.publish(job) {
+                "Completed."
+            } else {
+                &msg
+            };
+            match self.bot.card(job, text) {
                 Ok(()) => {
                     job.notice = None;
                     store::save(path, job)?;
@@ -526,7 +570,7 @@ impl Worker<'_> {
     fn drain(&self) -> Result<()> {
         super::limits::reconcile(&self.dir.with_file_name("ledger.json"), self.root)?;
         for (path, mut job) in self.jobs()? {
-            if job.status == Status::Done {
+            if job.status == Status::Done && job.notice.is_none() {
                 self.cleanup(&path, &mut job)?;
                 continue;
             }
@@ -534,8 +578,10 @@ impl Worker<'_> {
                 continue;
             }
             if !self.access(job.user, job.chat, false)? {
-                job.status = Status::Failed;
-                job.stage = "authorization".into();
+                if job.status != Status::Done {
+                    job.status = Status::Failed;
+                    job.stage = "authorization".into();
+                }
                 job.notice = None;
                 job.owner_notice = None;
                 job.confirmed = false;
@@ -554,12 +600,19 @@ impl Worker<'_> {
                 store::save(&path, &job)?;
             }
             if job.status == Status::Pending {
-                match self.process(&path, &mut job) {
+                if job.progress_id.is_none() {
+                    self.announce(&path, &mut job)?;
+                }
+                self.progress.set("Downloading episode");
+                match self
+                    .progress
+                    .watch(self.bot, job.chat, job.progress_id, || {
+                        self.process(&path, &mut job)
+                    }) {
                     Ok(()) => {
                         job.status = Status::Done;
                         job.stage = "done".into();
                         store::save(&path, &job)?;
-                        self.cleanup(&path, &mut job)?;
                     }
                     Err(_) if job.waiting() => {}
                     Err(e) => {
@@ -583,6 +636,9 @@ impl Worker<'_> {
                 }
             }
             self.notices(&path, &mut job)?;
+            if job.status == Status::Done && job.notice.is_none() {
+                self.cleanup(&path, &mut job)?;
+            }
         }
         Ok(())
     }
@@ -611,6 +667,8 @@ pub(super) fn run(root: &Path, settings: &crate::Config, once: bool, file: &Path
             bot: &bot,
             dir: dir.clone(),
             username: &username,
+            bot_id: id,
+            progress: Progress::default(),
             ownership: &ownership,
         };
         w.drain()?;
@@ -633,6 +691,8 @@ pub(super) fn run(root: &Path, settings: &crate::Config, once: bool, file: &Path
             bot: &bot,
             dir: dir.clone(),
             username: &username,
+            bot_id: id,
+            progress: Progress::default(),
             ownership: &ownership,
         };
         let received_at = unix_seconds(SystemTime::now())?;

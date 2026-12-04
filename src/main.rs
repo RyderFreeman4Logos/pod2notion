@@ -285,6 +285,7 @@ enum Artifact {
 
 /// All callbacks run under the episode lock. Returning an error stops the pipeline.
 pub(crate) trait StageEvents {
+    fn progress(&mut self, stage: &str, index: usize, total: usize);
     fn ready(&mut self, episode: &str, revision: &str, kind: Artifact, path: &Path) -> Result<()>;
     /// Estimate approval using episode duration and the audio still requiring new submissions.
     fn preflight(

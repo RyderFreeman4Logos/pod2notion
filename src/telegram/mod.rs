@@ -164,6 +164,15 @@ impl std::fmt::Display for TooLarge {
 impl std::error::Error for TooLarge {}
 
 #[derive(Debug)]
+struct MissingMessage;
+impl std::fmt::Display for MissingMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Telegram progress message no longer available")
+    }
+}
+impl std::error::Error for MissingMessage {}
+
+#[derive(Debug)]
 pub(super) struct Rejected(pub u64);
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -231,10 +240,27 @@ impl Bot {
             } else {
                 status
             };
+            if method == "editMessageText" && rejection == 400 {
+                let description = reply["description"].as_str().unwrap_or_default();
+                if description.starts_with("Bad Request: message is not modified") {
+                    return Ok(Value::Null);
+                }
+                if matches!(
+                    description,
+                    "Bad Request: message to edit not found"
+                        | "Bad Request: message can't be edited"
+                ) {
+                    return Err(MissingMessage.into());
+                }
+            }
             if matches!(rejection, 400 | 403) {
                 return Err(Rejected(rejection).into());
             }
             if status == 429 || code == 429 {
+                ensure!(
+                    method != "sendChatAction",
+                    "Telegram upload indicator rate limited"
+                );
                 ensure!(
                     attempt == 0,
                     "Telegram {method} rate limit persisted after retry"
@@ -265,7 +291,11 @@ impl Bot {
             "invalid Telegram method"
         );
         let mut config = format!("url = \"{}bot{}/{}\"\n", self.endpoint, self.token, method);
-        let mut max_time = "60";
+        let mut max_time = if matches!(method, "sendChatAction" | "editMessageText") {
+            "3"
+        } else {
+            "60"
+        };
         let (pairs, remainder) = args.as_chunks::<2>();
         for pair in pairs {
             let value = &pair[1];
