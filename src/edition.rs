@@ -17,13 +17,13 @@ pub enum Language {
     En,
 }
 impl Language {
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::Zh => "zh",
             Self::En => "en",
         }
     }
-    fn voice_catalog(self) -> (&'static str, usize) {
+    pub(crate) fn voice_catalog(self) -> (&'static str, usize) {
         match self {
             Self::Zh => (include_str!("../voices/zh.txt"), 2),
             Self::En => (include_str!("../voices/en.txt"), 1),
@@ -60,7 +60,7 @@ pub struct Edition {
     #[arg(long, requires = "audio")]
     resynthesize: bool,
 }
-fn parse_voice_name(value: &str) -> Result<String, String> {
+pub(crate) fn parse_voice_name(value: &str) -> Result<String, String> {
     let stem = value.strip_suffix(".mp3").unwrap_or(value);
     let name = stem
         .strip_prefix("TW_")
@@ -73,6 +73,7 @@ fn parse_voice_name(value: &str) -> Result<String, String> {
 }
 
 pub struct SourceProvenance<'a> {
+    pub filename: &'a str,
     pub episode: &'a str,
     pub revision: &'a str,
     pub asr_fingerprint: &'a str,
@@ -170,6 +171,7 @@ fn translate_turn(dir: &Path, lang: Language, source: &str, fresh: bool) -> Resu
     }
     let result = cmd
         .env_remove("POD2NOTION_TELEGRAM_TOKEN")
+        .env_remove("ELEVENLABS_API_KEY")
         .stdin(fs::File::open(input)?)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -273,10 +275,13 @@ impl Edition {
                 "local TTS requires single_voice and a numeric voice ID"
             );
         }
-        if let Some(vol) = &self.volume {
+        Self::validate_volume(self.local_tts, self.volume.as_deref())
+    }
+    pub(crate) fn validate_volume(local_tts: bool, volume: Option<&str>) -> Result<()> {
+        if let Some(vol) = volume {
             let (whole, frac) = vol.split_once('.').unwrap_or((vol, ""));
             ensure!(
-                self.local_tts
+                local_tts
                     && !whole.is_empty()
                     && !vol.ends_with('.')
                     && whole.len() <= 6
@@ -421,6 +426,7 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
         eprintln!("Synthesizing {}", output.display());
         let status = cmd
             .env_remove("POD2NOTION_TELEGRAM_TOKEN")
+            .env_remove("ELEVENLABS_API_KEY")
             .stdin(Stdio::null())
             .stdout(std::io::stderr())
             .stderr(Stdio::inherit())
@@ -697,7 +703,7 @@ pub fn generate(
         None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1, stages)?.0,
     };
 
-    let filename = format!("{}.{}", source.episode, lang.code());
+    let filename = format!("{}.{}", source.filename, lang.code());
     let path = dest.join(format!("{filename}.md"));
     atomic(&path, markdown.as_bytes())?;
     stages.ready(
@@ -886,6 +892,7 @@ mod tests {
     #[test]
     fn speaker_free_translated_markdown_and_source_guard() -> Result<()> {
         let meta = media::Metadata {
+            output_stem: None,
             extractor_key: "Example".into(),
             id: "ep1".into(),
             title: "Test Episode".into(),

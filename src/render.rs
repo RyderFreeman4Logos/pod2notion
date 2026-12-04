@@ -1744,6 +1744,7 @@ mod tests {
 
     fn meta() -> Metadata {
         Metadata {
+            output_stem: None,
             duration: None,
             extractor_key: "Example".into(),
             id: "ep1".into(),

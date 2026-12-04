@@ -1,5 +1,6 @@
 //! Single poller per bot. Commit each job mutation before acknowledging its update.
 mod control;
+pub(super) mod documents;
 mod progress;
 use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
@@ -30,6 +31,8 @@ enum Status {
 struct Sent {
     variant: String,
     file_id: String,
+    #[serde(default)]
+    filename: String,
     delivered: bool,
 }
 #[derive(Serialize, Deserialize)]
@@ -37,6 +40,8 @@ struct Job {
     chat: i64,
     user: i64,
     url: String,
+    #[serde(default)]
+    document: Option<documents::Document>,
     update: i64,
     #[serde(default)]
     epoch: u64,
@@ -56,6 +61,8 @@ struct Job {
     requester: String,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    filename: String,
     #[serde(default)]
     ticket: String,
     #[serde(default)]
@@ -195,7 +202,7 @@ fn check_space(root: &Path, cfg: &Config) -> Result<()> {
     );
     Ok(())
 }
-fn json_args(body: Value) -> Vec<String> {
+pub(super) fn json_args(body: Value) -> Vec<String> {
     vec![
         "--header".into(),
         "Content-Type: application/json".into(),
@@ -243,13 +250,14 @@ impl Bot {
     fn upload(
         &self,
         target: (i64, Option<i64>, Option<i64>),
-        file: &Path,
+        attachment: (&Path, &str),
         audio: bool,
         caption: &str,
         budget: u64,
         reuse: Option<&str>,
     ) -> Result<String> {
         let (chat, reply, topic) = target;
+        let (file, filename) = attachment;
         let (method, field) = if audio {
             ("sendAudio", "audio")
         } else {
@@ -267,13 +275,14 @@ impl Bot {
             let path = file.to_str().context("invalid file path")?;
             ensure!(!path.chars().any(char::is_control), "invalid upload path");
             let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+            let filename = filename.replace('\\', "\\\\").replace('"', "\\\"");
             let mut args = vec![
                 "--form-string".into(),
                 format!("chat_id={chat}"),
                 "--form-string".into(),
                 format!("caption={caption}"),
                 "--form".into(),
-                format!("{field}=@\"{escaped}\""),
+                format!("{field}=@\"{escaped}\";filename=\"{filename}\""),
             ];
             if let Some(id) = reply {
                 args.extend([
@@ -352,8 +361,8 @@ impl Worker<'_> {
         &self,
         job: &mut Job,
         path: &Path,
-        episode: &str,
-        rev: &str,
+        artifact_root: &Path,
+        label: &str,
         kind: Artifact,
         file: &Path,
     ) -> Result<()> {
@@ -365,8 +374,8 @@ impl Worker<'_> {
         check_space(self.root, cfg)?;
         let file = file.canonicalize()?;
         ensure!(
-            file.starts_with(self.root.join("episodes").join(episode)),
-            "artifact outside episode"
+            file.starts_with(artifact_root),
+            "artifact outside delivery source"
         );
         let is_audio = matches!(kind, Artifact::OriginalAudio | Artifact::Speech);
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
@@ -387,7 +396,7 @@ impl Worker<'_> {
             check_space(self.root, cfg)?;
             let mut resize = false;
             for (index, part) in parts.iter().enumerate() {
-                let caption = format!("{episode} {rev} {kind:?} ({}/{})", index + 1, parts.len());
+                let caption = format!("{label} {kind:?} ({}/{})", index + 1, parts.len());
                 let variant =
                     store::hash(format!("{caption}\0{}", store::digest(part)?).as_bytes());
                 let full = job.sent.len() >= 4096;
@@ -398,23 +407,45 @@ impl Worker<'_> {
                 ensure!(!full || stored.is_some(), "job receipt limit reached");
                 self.progress
                     .set(format!("Sending {kind:?} ({}/{})", index + 1, parts.len()));
+                let ext = part
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .context("missing attachment extension")?;
+                let language = if job.document.is_none()
+                    && matches!(kind, Artifact::Translation | Artifact::Speech)
+                {
+                    format!(".{}", cfg.language.code())
+                } else {
+                    String::new()
+                };
+                let number = if parts.len() > 1 {
+                    format!(".part{:03}-of-{:03}", index + 1, parts.len())
+                } else {
+                    String::new()
+                };
+                let filename = format!("{}{language}{number}.{ext}", job.filename);
                 let id = self.bot.upload(
                     (job.chat, job.message_id.filter(|_| job.chat < 0), job.topic),
-                    part,
+                    (part, &filename),
                     is_audio,
                     &caption,
                     budget,
-                    stored.as_ref().map(|s| s.file_id.as_str()),
+                    stored
+                        .as_ref()
+                        .filter(|s| s.filename == filename)
+                        .map(|s| s.file_id.as_str()),
                 );
                 match id {
                     Ok(id) => {
                         if let Some(s) = stored {
                             s.file_id = id;
+                            s.filename = filename;
                             s.delivered = true;
                         } else {
                             job.sent.push(Sent {
                                 variant,
                                 file_id: id,
+                                filename,
                                 delivered: true,
                             });
                         }
@@ -440,6 +471,7 @@ impl Worker<'_> {
             }
         }
         job.stage = match kind {
+            _ if job.document.is_some() => "document processing",
             Artifact::OriginalAudio => "ASR",
             Artifact::Transcript => "translation",
             Artifact::Translation => "TTS",
@@ -454,6 +486,9 @@ impl Worker<'_> {
         let cfg = &self.cfg.telegram;
         job.stage = "download".into();
         store::save(path, job)?;
+        if let Some(document) = job.document.clone() {
+            return self.process_document(path, job, &document);
+        }
         let downloader = cfg.restricted_downloader.as_deref();
         let url = source(&job.url, downloader.is_some())?;
         check_space(self.root, cfg)?;
@@ -467,6 +502,7 @@ impl Worker<'_> {
         ensure!(id == meta.key(), "episode identity mismatch");
         // Older aliases may resolve to a different status ID. Revalidate the recorded download URL.
         let download_url = Some(source(&meta.webpage_url, downloader.is_some())?.fetch);
+        job.filename = meta.filename();
         job.title = meta.title.chars().take(256).collect();
         let publish = self.publish(job);
         let run = Run {
@@ -603,7 +639,11 @@ impl Worker<'_> {
                 if job.progress_id.is_none() {
                     self.announce(&path, &mut job)?;
                 }
-                self.progress.set("Downloading episode");
+                self.progress.set(if job.document.is_some() {
+                    "Downloading document"
+                } else {
+                    "Downloading episode"
+                });
                 match self
                     .progress
                     .watch(self.bot, job.chat, job.progress_id, || {
@@ -618,7 +658,11 @@ impl Worker<'_> {
                     Err(e) => {
                         eprintln!("Telegram job failed at {}: {e:#}", job.stage);
                         job.status = Status::Failed;
-                        let guidance = if e.is::<TooLarge>() {
+                        let guidance = if e.is::<crate::doc::OcrRequired>() {
+                            "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it."
+                        } else if job.document.is_some() {
+                            "Check the operator log, then repost the document with the same caption to retry."
+                        } else if e.is::<TooLarge>() {
                             if matches!(
                                 job.stage.as_str(),
                                 "Transcript upload" | "Translation upload"

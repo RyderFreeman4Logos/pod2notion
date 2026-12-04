@@ -8,6 +8,7 @@ from pathlib import Path
 
 APP = Path(sys.argv.pop(1)).resolve()
 URL = "https://example.org/p"
+EXPORT_STEM = "＜Talk＞_id⧸1"
 
 class Workflow(unittest.TestCase):
     def setUp(self):
@@ -31,6 +32,40 @@ class Workflow(unittest.TestCase):
     @property
     def episode(self):
         return next((self.root / ".local/share/pod2notion/episodes").iterdir())
+    def test_ordinary_vad_ingest_checks_every_real_media_input(self):
+        # Decode an ordinary audio file containing a pause and inspect the real tool invocations.
+        import shutil
+
+        source = self.root / "input.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        r"aevalsrc=if(between(t\,3\,15)\,0\,0.1*sin(2*PI*440*t)):s=16000:d=23",
+                        "-c:a", "alac", source], check=True)
+        for name in ("ffmpeg", "ffprobe"):
+            tool = self.bin / name
+            tool.unlink()
+            real = shutil.which(name)
+            self.assertIsNotNone(real)
+            tool.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                            f"with open({str(self.root/'media-calls')!r}, 'a') as log:\n"
+                            f"    print(json.dumps([{name!r}, *sys.argv[1:]]), file=log)\n"
+                            f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n")
+            tool.chmod(0o700)
+        (self.root / "short").touch()
+        self.call("ingest", URL, "--vad", "--no-notion")
+        seen = set()
+        for name, *args in map(json.loads, (self.root/"media-calls").read_text().splitlines()):
+            opts = args[:args.index("-i") if "-i" in args else -1]
+            self.assertEqual(opts[opts.index("-protocol_whitelist") + 1], "file")
+            if "-f" in opts and opts[opts.index("-f") + 1] == "concat":
+                seen.add("concat")
+                self.assertEqual(opts[opts.index("-safe") + 1], "1")
+            else:
+                formats = set(opts[opts.index("-format_whitelist") + 1].split(","))
+                self.assertTrue({"mov", "flac"} <= formats)
+                self.assertFalse({"concat", "hls"} & formats)
+                seen.add("probe" if name == "ffprobe" else "vad" if "-af" in args else "slice")
+        self.assertEqual(seen, {"probe", "vad", "slice", "concat"})
+
     def test_doctor_checks_credentials_and_schema_without_submission(self):
         doctor_tool = self.root / "doctor_tool.py"
         doctor_tool.write_text("""#!/usr/bin/env python3
@@ -135,11 +170,11 @@ else:
         self.assertEqual(self.count_asr(),1)
         self.assertIn(b"future_field",first)
         self.env["PATH"]=""
-        (ep/"download/source.m4a").unlink()
+        (ep/"download/＜Talk＞_id⧸1.m4a").unlink()
         (ep/"r1/segments.json").unlink()
         for fmt in ["md","srt","vtt"]:
             p=self.call("render",ep.name,"--stdout","--format",fmt,"-o","exports")
-            self.assertEqual(p.stdout,(self.root/"exports"/f"{ep.name}.{fmt}").read_text())
+            self.assertEqual(p.stdout,(self.root/"exports"/f"{EXPORT_STEM}.{fmt}").read_text())
             if fmt=="md":
                 self.assertNotIn("speaker_0",p.stdout)
                 self.assertNotIn("speaker_1",p.stdout)
@@ -298,7 +333,7 @@ else:
         self.assertEqual(self.count_asr(),1)
         self.assertEqual(len(calls("yt-dlp")),2)
         self.env["PATH"]=""
-        (self.root/f"{self.episode.name}.en.mp3").unlink()
+        (self.root/f"{EXPORT_STEM}.en.mp3").unlink()
         target=self.root/self.call(*en,"-o","again").stdout.strip()
         self.assertEqual(target.read_bytes(),b"fake mp3")
 
@@ -346,7 +381,7 @@ if "--dry-run" not in args:
         self.assertEqual((status["parts"], status["saved_parts"], status["pending_parts"]), (2, 0, [0]))
         self.assertIn("unknown ASR outcome", self.call("resume", ep.name, "--no-notion", success=False).stderr)
         self.assertIn("--recover-id", self.call("resume", ep.name, "--recover-only", success=False).stderr)
-        (ep / "download/source.m4a").unlink()
+        (ep / "download/＜Talk＞_id⧸1.m4a").unlink()
         before = (self.root / "calls").read_text()
         args = ["resume", ep.name, "--recover-only", "--recover-id", "fixture"]
         self.call(*args, success=False)
@@ -362,7 +397,7 @@ if "--dry-run" not in args:
             self.assertEqual([f.read_bytes() for f in archives], [unknown])
         self.assertFalse((rev / "part-0001").exists())
         self.assertFalse((rev / "transcript.original.md").exists())
-        self.assertFalse((self.root / f"{ep.name}.md").exists())
+        self.assertFalse((self.root / f"{EXPORT_STEM}.md").exists())
         self.assertIn("no outstanding", self.call(*args, success=False).stderr)
         after = (self.root / "calls").read_text()
         self.assertEqual(list(map(json.loads, after[len(before):].splitlines())), [
@@ -441,7 +476,7 @@ if "--dry-run" not in args:
         self.assertIn("Segments: 121 (S00001–S00121)", plain(granular_blocks[0]))
         self.assertIn("Schema: granular-v2", plain(granular_blocks[-1]))
         self.assertIn("Schema: compact-v2", (ep/"r1/transcript.original.md").read_text())
-        self.assertIn("Schema: granular-v2", (self.root/f"{ep.name}.md").read_text())
+        self.assertIn("Schema: granular-v2", (self.root/f"{EXPORT_STEM}.md").read_text())
         asr_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("ASR fingerprint: "))
         seg_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("Segments fingerprint: "))
 
@@ -516,7 +551,7 @@ if "--dry-run" not in args:
             "- 00:00:20 Silent Outro\n\n"
             "## Full transcript\n\n"
         )
-        self.assertIn(expected_md, (self.root / f"{ep.name}.md").read_text())
+        self.assertIn(expected_md, (self.root / f"{EXPORT_STEM}.md").read_text())
         self.assertIn(expected_md, (ep / "r1/transcript.original.md").read_text())
 
         blocks = json.loads((self.root / "blocks").read_text())
@@ -559,7 +594,7 @@ if "--dry-run" not in args:
         self.assertEqual(mp3.read_bytes(), b"fake mp3")
         ep = self.episode
 
-        zh_md = (self.root / f"{ep.name}.zh.md").read_text()
+        zh_md = (self.root / f"{EXPORT_STEM}.zh.md").read_text()
         for marker in [
             "Schema: translated-v1",
             "Language: zh",
@@ -706,7 +741,7 @@ if "--dry-run" not in args:
             self.assertNotIn(leaked, all_notion_text)
 
         # Translated Markdown is speaker-free; TTS uses 4 anonymous Voice slots with zero leaked metadata.
-        zh_md = (self.root / f"{ep.name}.zh.md").read_text()
+        zh_md = (self.root / f"{EXPORT_STEM}.zh.md").read_text()
         self.assertIn("Schema: translated-v1", zh_md)
         self.assertIn("**00:00:00 | S00001**", zh_md)
         self.assertIn("**00:00:09 | S00004–S00007**", zh_md)
@@ -781,7 +816,7 @@ if "--dry-run" not in args:
         self.assertEqual(self.count_asr(), 1)
         ep_a = next((data_a / "episodes").iterdir())
         segs_a_before = (ep_a / "r1/segments.json").read_bytes()
-        compact_a = (self.root / "out-a" / f"{ep_a.name}.md").read_text()
+        compact_a = (self.root / "out-a" / f"{EXPORT_STEM}.md").read_text()
 
         # View switches from cached ASR trigger 0 ElevenLabs calls and preserve both fingerprints & segments.
         granular_a = self.call(
@@ -815,7 +850,7 @@ if "--dry-run" not in args:
         self.call("--data-dir", str(data_b), URL, "--no-notion", "-o", "out-b")
         self.assertEqual(self.count_asr(), 2)
         ep_b = next((data_b / "episodes").iterdir())
-        compact_b = (self.root / "out-b" / f"{ep_b.name}.md").read_text()
+        compact_b = (self.root / "out-b" / f"{EXPORT_STEM}.md").read_text()
 
         self.assertEqual(extract_header_field(compact_b, "ASR revision"), "r1")
         self.assertNotEqual(
@@ -859,7 +894,7 @@ if "--dry-run" not in args:
         )
 
         # Markdown parity with Notion locators and chapter index.
-        md_with_chapters = (self.root / f"{ep.name}.md").read_text()
+        md_with_chapters = (self.root / f"{EXPORT_STEM}.md").read_text()
         for expected in [
             "**00:00:00 | S00001–S00002**",
             "**00:00:05 | S00003–S00004**",
@@ -1112,15 +1147,15 @@ if "--dry-run" not in args:
             "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
         )
         self.assertTrue((ep / "r1/translations/zh/t1/transcript.md").read_text().startswith(r"# Renamed Title \<v2\>"))
-        self.assertTrue((self.root / f"{ep.name}.zh.md").read_text().startswith(r"# Renamed Title \<v2\>"))
+        self.assertTrue((self.root / f"{EXPORT_STEM}.zh.md").read_text().startswith(r"# Renamed Title \<v2\>"))
         self.assertEqual(self.count_asr(), 1)
         self.assertEqual(len(calls("hymt")), 3)
         self.assertEqual(len(calls("md2audio")), 2)
 
         # 4. Independent offline stage replay works with PATH="".
         self.env["PATH"] = ""
-        (self.root / f"{ep.name}.zh.md").unlink()
-        (self.root / f"{ep.name}.zh.mp3").unlink()
+        (self.root / f"{EXPORT_STEM}.zh.md").unlink()
+        (self.root / f"{EXPORT_STEM}.zh.mp3").unlink()
         multi_out = self.root / self.call(
             URL, "--translate", "zh", "--audio", "--no-notion", "-o", "replay-multi"
         ).stdout.strip()
@@ -1130,8 +1165,8 @@ if "--dry-run" not in args:
         ).stdout.strip()
         self.assertEqual(multi_out.read_bytes(), b"fake mp3")
         self.assertEqual(single_out.read_bytes(), b"fake mp3")
-        self.assertTrue((self.root / "replay-multi" / f"{ep.name}.zh.md").is_file())
-        self.assertTrue((self.root / "replay-single" / f"{ep.name}.zh.md").is_file())
+        self.assertTrue((self.root / "replay-multi" / f"{EXPORT_STEM}.zh.md").is_file())
+        self.assertTrue((self.root / "replay-single" / f"{EXPORT_STEM}.zh.md").is_file())
 
         # 5. Fail-closed guards: corrupt canonical Markdown, tampered segments.json, mismatched source.json.
         valid_canonical = canonical_path.read_text()
@@ -1199,7 +1234,7 @@ if "--dry-run" not in args:
         self.assertEqual(tools, {"yt-dlp", "ffprobe", "elevenlabs"})
         self.assertEqual(self.count_asr(), 1)
         ep = self.episode
-        self.assertTrue((self.root / "scope-local" / f"{ep.name}.md").is_file())
+        self.assertTrue((self.root / "scope-local" / f"{EXPORT_STEM}.md").is_file())
 
         # 2. Ordinary Notion publish with hymt and md2audio present in PATH:
         #    invokes ONLY yt-dlp, ffprobe, elevenlabs, and ntn — never hymt or md2audio.
@@ -1232,7 +1267,7 @@ if "--dry-run" not in args:
         self.assertIn("hymt", missing_hymt.stderr)
         self.assertEqual(delta, [])
         self.assertEqual(tools, set())
-        self.assertFalse((self.root / "scope-no-hymt" / f"{ep.name}.zh.md").exists())
+        self.assertFalse((self.root / "scope-no-hymt" / f"{EXPORT_STEM}.zh.md").exists())
         self.assertEqual(self.count_asr(), 2)
 
         # 5. --translate zh --no-notion with hymt and md2audio present:
@@ -1259,8 +1294,8 @@ if "--dry-run" not in args:
         self.assertEqual(delta, [])
         self.assertEqual(tools, set())
         self.assertEqual(t1_md_path.read_text(), saved_zh_md)
-        self.assertEqual((self.root / "scope-no-tts" / f"{ep.name}.zh.md").read_text(), saved_zh_md)
-        self.assertFalse((self.root / "scope-no-tts" / f"{ep.name}.zh.mp3").exists())
+        self.assertEqual((self.root / "scope-no-tts" / f"{EXPORT_STEM}.zh.md").read_text(), saved_zh_md)
+        self.assertFalse((self.root / "scope-no-tts" / f"{EXPORT_STEM}.zh.mp3").exists())
         self.assertEqual(self.count_asr(), 2)
 
         # 7. --translate zh --audio --no-notion with md2audio restored:
@@ -1300,7 +1335,7 @@ if "--dry-run" not in args:
             ).stdout.strip()
         )
         yt_md = (self.root / yt_out).read_text()
-        self.assertEqual(yt_out.name, "Youtube-5iSl7R6DtaE-be30ee9e0051.md")
+        self.assertEqual(yt_out.name, "YouTube Episode_5iSl7R6DtaE.md")
         self.assertIn("Source: https://www.youtube.com/watch?v=5iSl7R6DtaE", yt_md)
         self.assertEqual(self.count_asr(), 1)
         yt_dlp_calls = calls("yt-dlp")
@@ -1369,8 +1404,8 @@ if "--dry-run" not in args:
                 "gen-out",
             ).stdout.strip()
         )
-        gen_ep_id = gen_out.stem
         gen_md = (self.root / gen_out).read_text()
+        gen_ep_id = next((self.root / ".local/share/pod2notion/episodes").glob("Generic-*")).name
         self.assertIn("Source: https://example.org/podcast?a=1&b=2", gen_md)
         self.assertEqual(self.count_asr(), 3)
         self.assertEqual(len(calls("yt-dlp")), 6)
@@ -1398,7 +1433,7 @@ if "--dry-run" not in args:
                 "gen-out-2",
             ).stdout.strip()
         )
-        self.assertNotEqual(other_gen_out.stem, gen_ep_id)
+        self.assertNotEqual(other_gen_out.stem, gen_out.stem)
         self.assertEqual(self.count_asr(), 4)
         self.assertEqual(len(calls("yt-dlp")), 8)
 

@@ -105,6 +105,7 @@ fn validate(settings: &crate::Config) -> Result<()> {
         "asr_usd_per_hour must be finite and positive"
     );
     let (_, budget) = cfg.transport()?;
+    cfg.doc.validate(cfg.mode() == super::Mode::Local)?;
     ensure!(
         cfg.retry_upload_bytes.is_none_or(|n| n > 0 && n < budget),
         "retry_upload_bytes must be positive and below max_upload_bytes"

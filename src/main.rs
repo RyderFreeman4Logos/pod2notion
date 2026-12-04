@@ -1,5 +1,7 @@
 mod asr;
+mod doc;
 mod edition;
+mod filename;
 mod media;
 mod notion;
 mod render;
@@ -44,6 +46,14 @@ enum Action {
         batch: Option<PathBuf>,
         #[command(flatten)]
         run: Run,
+    },
+    /// Translate and narrate a local document using the selected external tools
+    Doc {
+        file: PathBuf,
+        #[arg(short = 'o', long, default_value = ".")]
+        output_dir: PathBuf,
+        #[command(flatten)]
+        options: doc::Options,
     },
     /// Continue from the last durable checkpoint
     #[command(hide = true)]
@@ -253,12 +263,13 @@ fn export(ep: &Path, rev: &Path, id: &str, options: &Export) -> Result<Transcrip
         &rev.join("transcript.original.md"),
         canonical_md.as_deref().unwrap_or(&doc.markdown).as_bytes(),
     )?;
+    let stem = meta.filename();
     atomic(
-        &options.output_dir.join(format!("{id}.md")),
+        &options.output_dir.join(format!("{stem}.md")),
         doc.markdown.as_bytes(),
     )?;
     let fmt = options.format.unwrap_or(Format::Md);
-    let path = options.output_dir.join(format!("{id}.{}", fmt.ext()));
+    let path = options.output_dir.join(format!("{stem}.{}", fmt.ext()));
     let output = if fmt == Format::Md {
         doc.markdown.clone()
     } else {
@@ -500,6 +511,7 @@ fn process_stages(
             export(&ep, &dir, id, &r.export)?;
         }
         let source = edition::SourceProvenance {
+            filename: &meta.filename(),
             episode: id,
             revision: &rev_name,
             asr_fingerprint: &asr_fp,
@@ -515,7 +527,7 @@ fn process_stages(
         )?;
         let canonical_bytes = fs::read(dir.join("transcript.original.md"))?;
         atomic(
-            &r.export.output_dir.join(format!("{id}.md")),
+            &r.export.output_dir.join(format!("{}.md", meta.filename())),
             &canonical_bytes,
         )?;
         result = local_output.display().to_string();
@@ -525,6 +537,7 @@ fn process_stages(
         let translated;
         let (local_output, doc_ref) = if let Some(lang) = r.edition.translate {
             let source = edition::SourceProvenance {
+                filename: &meta.filename(),
                 episode: id,
                 revision: &rev_name,
                 asr_fingerprint: &t.doc.asr_fingerprint,
@@ -630,6 +643,21 @@ fn run() -> Result<()> {
         .or(cfg.data_dir.clone())
         .unwrap_or(xdg("XDG_DATA_HOME", ".local/share")?);
     match cli.command {
+        Action::Doc {
+            file,
+            output_dir,
+            options,
+        } => doc::run(
+            &root,
+            &file,
+            &output_dir,
+            &options,
+            |_| {},
+            |_, path| {
+                writeln!(io::stdout().lock(), "{}", path.display())?;
+                Ok(())
+            },
+        ),
         Action::Ingest { url, batch, run } => {
             if let Some(url) = url {
                 process(&root, &locate(&root, &url)?, &run, &cfg)
@@ -785,6 +813,7 @@ mod tests {
         webpage_url: &str,
     ) -> Result<String> {
         let meta = media::Metadata {
+            output_stem: None,
             extractor_key: extractor_key.into(),
             id: id.into(),
             title: "Sample".into(),
