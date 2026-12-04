@@ -534,7 +534,8 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         return [r for r in self.calls() if r[0] == "yt-dlp" and "--dump-single-json" not in r]
 
     def test_group_admission_threading_and_publication_privacy(self):
-        self.groups(f'notion_parent="page:{"1"*32}"\n')
+        self.extra = f'owner_user_id={OWNER}\nnotion_parent="page:{"1"*32}"\n'
+        self.chats.update((OWNER, GROUP))
         denied = {GROUP-1: "administrator", GROUP-2: "member", GROUP-3: 400, GROUP-4: 403}
         self.member = lambda chat: denied.get(chat, "creator")
         self.poll(*(group(i, chat=c) for i, c in enumerate(denied, 1)),
@@ -557,12 +558,17 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             self.assertEqual(reply["message_id"] if reply else int(fields["reply_to_message_id"]), 1007)
         self.assertFalse(any("notion.so" in text for text in self.messages))
 
-    def test_owner_groups_require_explicit_opt_in(self):
-        self.extra = f"owner_user_id={OWNER}\n"
+    def test_owner_groups_can_be_disabled_and_require_an_owner(self):
+        self.extra = f"owner_user_id={OWNER}\nallow_owner_groups=false\n"
         self.poll(group(1))
         self.assertFalse(self.jobs())
         self.assertFalse(self.calls())
         self.assertFalse(self.messages)
+        self.assertNotIn("getChatMember", self.requests)
+        self.extra = ""
+        self.poll(group(2))
+        self.assertFalse(self.jobs())
+        self.assertNotIn("getChatMember", self.requests)
         self.extra = "allow_owner_groups=true\n"
         failed = self.poll(group(2), expected=1)
         self.assertIn("owner_user_id", failed.stderr)

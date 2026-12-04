@@ -21,7 +21,7 @@ impl Worker<'_> {
         }
         let Some(owner) = cfg
             .owner_user_id
-            .filter(|_| cfg.allow_owner_groups && user > 0)
+            .filter(|_| cfg.allow_owner_groups.unwrap_or(true) && user > 0)
         else {
             return Ok(false);
         };

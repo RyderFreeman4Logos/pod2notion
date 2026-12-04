@@ -237,7 +237,7 @@ Normal URL resubmission deduplicates canonical variants. After a crash, restart 
 
 ### Owner groups, spending and approvals
 
-Set `telegram.owner_user_id` to your numeric Telegram ID and start a private chat with the bot so it can send you approval requests. Private delivery is the default. Set `allow_owner_groups = true` to accept requests in groups you created. The bot verifies your creator status with Telegram and verifies it again before every new paid ASR submission. Telegram guarantees the membership lookup for other users when the bot is a group administrator. [Bot API membership checks](https://core.telegram.org/bots/api#getchatmember)
+Set `telegram.owner_user_id` to your numeric Telegram ID and start a private chat with the bot so it can send you approval requests. Configuring the owner enables requests in groups they created. Set `allow_owner_groups = false` to keep delivery private. Without an owner ID, the bot accepts only allowlisted private chats. The bot verifies your creator status with Telegram and verifies it again before every new paid ASR submission. Telegram guarantees the membership lookup for other users when the bot is a group administrator. [Bot API membership checks](https://core.telegram.org/bots/api#getchatmember)
 
 In a group, send `/pod URL` or `/pod@YourBot URL`. Bare links work when Telegram delivers ordinary group messages to the bot. Replies are attached to the request. Group Notion publication requires both `group_notion_publish = true` and an explicit private `notion_parent`. With publication enabled, the group receives the resulting link. Each non-owner can have two pending requests by default, including requests waiting for approval.
 

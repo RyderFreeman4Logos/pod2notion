@@ -39,7 +39,7 @@ enum Mode {
 pub struct Config {
     restricted_downloader: Option<std::path::PathBuf>,
     owner_user_id: Option<i64>,
-    allow_owner_groups: bool,
+    allow_owner_groups: Option<bool>,
     group_notion_publish: bool,
     max_pending_per_user: usize,
     confirm_over_secs: u64,
@@ -69,7 +69,7 @@ impl Default for Config {
         Self {
             restricted_downloader: None,
             owner_user_id: None,
-            allow_owner_groups: false,
+            allow_owner_groups: None,
             group_notion_publish: false,
             max_pending_per_user: 2,
             confirm_over_secs: 10_800,
