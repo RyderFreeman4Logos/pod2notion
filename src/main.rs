@@ -1,4 +1,5 @@
 mod asr;
+mod doc;
 mod edition;
 mod filename;
 mod media;
@@ -45,6 +46,14 @@ enum Action {
         batch: Option<PathBuf>,
         #[command(flatten)]
         run: Run,
+    },
+    /// Translate and narrate a local document using the selected external tools
+    Doc {
+        file: PathBuf,
+        #[arg(short = 'o', long, default_value = ".")]
+        output_dir: PathBuf,
+        #[command(flatten)]
+        options: doc::Options,
     },
     /// Continue from the last durable checkpoint
     #[command(hide = true)]
@@ -634,6 +643,21 @@ fn run() -> Result<()> {
         .or(cfg.data_dir.clone())
         .unwrap_or(xdg("XDG_DATA_HOME", ".local/share")?);
     match cli.command {
+        Action::Doc {
+            file,
+            output_dir,
+            options,
+        } => doc::run(
+            &root,
+            &file,
+            &output_dir,
+            &options,
+            |_| {},
+            |_, path| {
+                writeln!(io::stdout().lock(), "{}", path.display())?;
+                Ok(())
+            },
+        ),
         Action::Ingest { url, batch, run } => {
             if let Some(url) = url {
                 process(&root, &locate(&root, &url)?, &run, &cfg)

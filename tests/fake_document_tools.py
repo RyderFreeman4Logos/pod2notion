@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Document-only doubles. The episode workflow keeps its stricter dialogue fixtures."""
+import argparse
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+
+root = Path(os.environ["MOCK_ROOT"])
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with (root / "calls").open("a") as log:
+    print(json.dumps([name, *args]), file=log)
+assert not {"POD2NOTION_TELEGRAM_TOKEN", "ELEVENLABS_API_KEY"}.intersection(os.environ)
+
+parser = argparse.ArgumentParser()
+parser.add_argument("source", type=Path)
+if name == "hymt":
+    assert args.pop(0) == "translate-doc"
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("-l", "--lang", required=True)
+    parser.add_argument("-y", "--yes", action="store_true")
+    parser.add_argument("--no-stream", action="store_true")
+    parser.add_argument("--concurrency", type=int, choices=[1], required=True)
+    opt = parser.parse_args(args)
+    opt.output.write_text(f"Translation ({opt.lang})\n" + opt.source.read_text())
+elif name == "md2audio":
+    assert args.pop(0) == "synth" and "--no-strip" not in args
+    parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument("--voice", required=True)
+    parser.add_argument("--volume")
+    parser.add_argument("--local-tts", action="store_true")
+    opt = parser.parse_args(args)
+    source = opt.source.read_bytes()
+    assert source
+    # An ID3v1 title distinguishes syntheses while keeping the MP3 playable by ffmpeg.
+    title = hashlib.sha256(source + opt.voice.encode()).hexdigest().encode()[:30]
+    opt.output.write_bytes((root / "tts.mp3").read_bytes() + b"TAG" + title + bytes(95))
+elif name == "anydoc":
+    parser.add_argument("-o", type=Path, required=True)
+    parser.add_argument("--ocr", choices=("reject", "hosted"), default="reject")
+    opt = parser.parse_args(args)
+    assert opt.source.is_file()
+    if (root / "scanned").exists() and opt.ocr != "hosted":
+        sys.exit(3)
+    opt.o.write_text("# Converted fixture\n\nThe meeting begins at noon.\n")
+else:
+    raise AssertionError(name)

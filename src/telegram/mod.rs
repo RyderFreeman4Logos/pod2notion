@@ -1,4 +1,5 @@
 mod audio;
+mod download;
 mod limits;
 mod runtime;
 mod worker;
@@ -59,6 +60,7 @@ pub struct Config {
     volume: Option<String>,
     notion_parent: Option<String>,
     audio: audio::Policy,
+    doc: worker::documents::Config,
     mode: Option<Mode>,
     endpoint: Option<String>,
     max_upload_bytes: Option<u64>,
@@ -89,6 +91,7 @@ impl Default for Config {
             volume: None,
             notion_parent: None,
             audio: Default::default(),
+            doc: Default::default(),
             mode: None,
             endpoint: None,
             max_upload_bytes: None,
@@ -96,13 +99,15 @@ impl Default for Config {
     }
 }
 impl Config {
-    fn transport(&self) -> Result<(Url, u64)> {
-        let mode = self.mode.unwrap_or(if cfg!(feature = "telegram-bot") {
+    fn mode(&self) -> Mode {
+        self.mode.unwrap_or(if cfg!(feature = "telegram-bot") {
             Mode::Cloud
         } else {
             Mode::Local
-        });
-        let (url, limit) = match mode {
+        })
+    }
+    fn transport(&self) -> Result<(Url, u64)> {
+        let (url, limit) = match self.mode() {
             Mode::Cloud => {
                 ensure!(
                     cfg!(feature = "telegram-bot"),
@@ -182,6 +187,7 @@ impl std::fmt::Display for Rejected {
 impl std::error::Error for Rejected {}
 
 struct Bot {
+    local: bool,
     endpoint: Url,
     token: String,
     budget: u64,
@@ -206,6 +212,7 @@ impl Bot {
             "invalid bot token"
         );
         Ok(Self {
+            local: cfg.mode() == Mode::Local,
             endpoint,
             token,
             budget,
@@ -320,6 +327,20 @@ impl Bot {
             remainder.is_empty(),
             "missing Telegram request option value"
         );
+        let body = self
+            .curl("POST", max_time, 4_194_304, &config)
+            .with_context(|| format!("Telegram {method} request"))?;
+        let split = body
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .context("missing HTTP status")?;
+        let (body, status) = body.split_at(split);
+        let status = std::str::from_utf8(status)?.trim().parse()?;
+        let value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        Ok((status, value))
+    }
+
+    fn curl(&self, verb: &str, max_time: &str, max_bytes: u64, config: &str) -> Result<Vec<u8>> {
         let mut curl = Command::new("curl");
         curl.arg("--disable");
         // Keep the loopback token off environment-configured HTTP proxies.
@@ -337,11 +358,15 @@ impl Bot {
                 "--max-time",
                 max_time,
                 "--max-filesize",
-                "4194304",
+                &max_bytes.to_string(),
                 "--write-out",
-                "\\n%{http_code}",
+                if verb == "GET" {
+                    "%{http_code}"
+                } else {
+                    "\\n%{http_code}"
+                },
                 "--request",
-                "POST",
+                verb,
                 "--config",
                 "-",
             ])
@@ -367,15 +392,8 @@ impl Bot {
         written?;
         read?;
         ensure!(body.len() <= 4_194_304, "Telegram response too large");
-        ensure!(status.success(), "Telegram {method} transport failed");
-        let split = body
-            .iter()
-            .rposition(|b| *b == b'\n')
-            .context("missing HTTP status")?;
-        let (body, status) = body.split_at(split);
-        let status = std::str::from_utf8(status)?.trim().parse()?;
-        let value = serde_json::from_slice(body).unwrap_or(Value::Null);
-        Ok((status, value))
+        ensure!(status.success(), "Telegram {verb} transport failed");
+        Ok(body)
     }
 
     fn identity(&self) -> Result<(i64, String)> {

@@ -51,7 +51,7 @@ def dm(n, text):
     return update(n, text, OWNER, OWNER, message_id=1000 + n)
 
 
-class Delivery(unittest.TestCase):
+class TelegramFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -68,6 +68,9 @@ class Delivery(unittest.TestCase):
         self.poll_response = None
         self.upload_names = []
         self.media = []
+        self.files = {}
+        self.file_bodies = {}
+        self.file_gets = []
         self.messages = []
         self.text_messages = {}  # (chat_id, message_id) -> latest successful Telegram Message
         self.last_id = {}
@@ -106,6 +109,23 @@ class Delivery(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
+            def do_GET(self):
+                prefix = "/file/bot" + TOKEN + "/"
+                if not self.path.startswith(prefix):
+                    case.errors.append(AssertionError("unexpected file origin or URL prefix"))
+                    self.send_error(404)
+                    return
+                path = self.path[len(prefix):]
+                case.file_gets.append(path)
+                body = case.file_bodies.get(path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
             def do_POST(self):
                 try:
                     case.assertTrue(self.path.startswith("/bot" + TOKEN + "/"))
@@ -126,6 +146,8 @@ class Delivery(unittest.TestCase):
                     status = 200
                     if method == "getMe":
                         result = {"id": 42, "username": BOT}
+                    elif method == "getFile":
+                        result = dict(case.files[fields["file_id"]])
                     elif method == "getUpdates":
                         case.assertEqual(fields["allowed_updates"], ["message"])
                         if case.poll_response:
@@ -171,11 +193,14 @@ class Delivery(unittest.TestCase):
                                 case.assertGreater(len(file), 0)
                             else:
                                 case.assertTrue(file.startswith("fid"))
-                            label = fields["caption"]
+                            label = fields.get("caption", "") if case.files else fields["caption"]
                             if isinstance(label, bytes):
                                 label = label.decode()
-                            stage = label.split()[2]
-                            case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech") else "document")
+                            if case.files:
+                                stage = key
+                            else:
+                                stage = label.split()[2]
+                                case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech") else "document")
                             case.times.append((stage, time.monotonic()))
                             if case.reject and case.reject[0][0] == stage:
                                 _, status = case.reject.pop(0)
@@ -211,9 +236,11 @@ class Delivery(unittest.TestCase):
         expected = self.origin if MODE == "local" else "https://api.telegram.org"
         curl = self.bin / "curl"
         curl.write_text(f"""#!{sys.executable}
-import subprocess, sys
+import json, subprocess, sys
+from pathlib import Path
 data = sys.stdin.read()
-assert data.startswith('url = "{expected}/bot{TOKEN}/')
+file_get = data.startswith('url = "{expected}/file/bot{TOKEN}/')
+assert file_get or data.startswith('url = "{expected}/bot{TOKEN}/')
 # Only static transport switches may appear in the public process arguments.
 args = sys.argv[1:]
 fixed = ["--disable"]
@@ -221,14 +248,26 @@ if {MODE!r} == "local":
     fixed += ["--noproxy", "*"]
 assert args[:len(fixed)] == fixed
 opts = args[len(fixed):]
-assert opts.pop(0) == "--silent" and opts.pop(0) == "--globoff"
-pairs = dict(zip(opts[::2], opts[1::2], strict=True))
-assert len(opts) == 14
-method = data.splitlines()[0].rsplit('/', 1)[1].rstrip(chr(34))
-assert pairs.pop("--max-time") == ("900" if '\\nform = ' in data else "3" if method in ("sendChatAction", "editMessageText") else "60")
-assert pairs == {{"--proto":"=http,https", "--connect-timeout":"10",
-                 "--max-filesize":"4194304", "--write-out":r"\\n%{{http_code}}",
-                 "--request":"POST", "--config":"-"}}
+if file_get:
+    entries = dict(line.split(" = ", 1) for line in data.splitlines())
+    assert set(entries) == {{"url", "output"}}
+    destination = Path(json.loads(entries["output"]))
+    assert destination.resolve().is_relative_to(Path({str(self.root)!r}).resolve())
+    assert opts[opts.index("--config") + 1] == "-"
+    assert "--output" not in opts and str(destination) not in opts
+    limit = int(opts[opts.index("--max-filesize") + 1])
+    assert 0 < limit <= int(Path({str(self.root/"file-limit")!r}).read_text())
+    assert opts[opts.index("--write-out") + 1].strip() == "%{{http_code}}"
+    assert "--request" not in opts or opts[opts.index("--request") + 1] == "GET"
+else:
+    assert opts.pop(0) == "--silent" and opts.pop(0) == "--globoff"
+    pairs = dict(zip(opts[::2], opts[1::2], strict=True))
+    assert len(opts) == 14
+    method = data.splitlines()[0].rsplit('/', 1)[1].rstrip(chr(34))
+    assert pairs.pop("--max-time") == ("900" if '\\nform = ' in data else "3" if method in ("sendChatAction", "editMessageText") else "60")
+    assert pairs == {{"--proto":"=http,https", "--connect-timeout":"10",
+                     "--max-filesize":"4194304", "--write-out":r"\\n%{{http_code}}",
+                     "--request":"POST", "--config":"-"}}
 assert {TOKEN!r} not in str(args)
 
 raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
@@ -281,6 +320,8 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
     def job(self):
         return json.loads(next((self.state/"jobs").glob("*.json")).read_text())
 
+
+class Delivery(TelegramFixture):
     def test_idle_poller_resumes_legacy_job_in_new_update_sequence(self):
         (self.root/"lose-audio").touch()
         self.poll(update(900))
@@ -1135,6 +1176,248 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
         self.assertEqual(len(self.media), 8)
         self.assertEqual(len(self.paid()), 1)
         self.assertFalse(any("Already recorded" in s for s in self.messages))
+
+
+class Documents(TelegramFixture):
+    def setUp(self):
+        super().setUp()
+        self.env.update(TMPDIR=str(self.root), ELEVENLABS_API_KEY="fixture-only")
+        self.doc_tools = Path(__file__).with_name("fake_document_tools.py").resolve()
+        for tool in ("hymt", "md2audio"):
+            (self.bin / tool).unlink()
+            (self.bin / tool).symlink_to(self.doc_tools)
+        self.chats.update((GROUP, OWNER))
+        self.doc_config()
+        self.addCleanup(self.assert_no_asr)
+
+    def doc_config(self, options="", telegram=""):
+        self.extra = (f"owner_user_id={OWNER}\ndaily_budget_usd=0\nconfirm_over_secs=1\n"
+                      + telegram + "[telegram.doc]\n" + options)
+        (self.root/"file-limit").write_text("20971520")
+
+    def assert_no_asr(self):
+        self.assertFalse(any(row[0] == "elevenlabs" for row in self.calls()))
+        self.assertFalse(any("/approve " in msg or "/confirm " in msg for msg in self.messages))
+        ledger = self.state/"ledger.json"
+        if ledger.exists():
+            self.assertFalse(any(json.loads(ledger.read_text()).values()))
+
+    def document(self, n, caption=None, *, chat=ME, user=None, filename="notes.md", body=None):
+        body = body if body is not None else f"# Meeting {n}\n\nThe meeting begins at noon.\n".encode()
+        fid = f"doc_{n}"
+        remote = f"documents/file_{n}{Path(filename).suffix}"
+        file = {"file_id": fid, "file_unique_id": f"unique_{n}", "file_size": len(body)}
+        self.files[fid] = {**file, "file_path": remote}
+        self.file_bodies[remote] = body
+        kind = "private" if chat > 0 else "supergroup"
+        user = user if user is not None else chat if chat > 0 else 23
+        u = update(n, user=user, chat=chat, kind=kind, message_id=1000+n)
+        msg = u["message"]
+        del msg["text"]
+        msg["document"] = {**file, "file_name": filename}
+        if caption is not None:
+            msg["caption"] = caption
+        return u
+
+    def test_doc_auth_caption_and_threaded_group_delivery(self):
+        self.member = lambda chat: "creator" if chat == GROUP else "administrator"
+        self.poll(self.document(1, chat=98), self.document(2, chat=GROUP-1))
+        self.assertNotIn("getFile", self.requests)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(self.messages)
+        self.poll(self.document(3, "summarize", chat=GROUP))
+        self.assertTrue(any("translate" in s.lower() or "译文" in s for s in self.messages))
+        self.assertNotIn("getFile", self.requests)
+        start = len(self.wire)
+        self.poll(self.document(4, "/TrAnSlAtE 译文音频 --to en", chat=GROUP,
+                                body="会议将在中午开始。\n".encode()))
+        self.assertCountEqual([row[0] for row in self.media], ["document", "audio"])
+        doc = next(row[2] for row in self.media if row[0] == "document")
+        self.assertIn(b"Translation (en)", doc)
+        self.assertEqual(self.file_gets, ["documents/file_4.md"])
+        for method, fields in self.wire[start:]:
+            if method in ("sendAudio", "sendDocument", "sendMessage"):
+                self.assertEqual(int(fields["chat_id"]), GROUP)
+                reply = fields.get("reply_parameters")
+                if isinstance(reply, bytes):
+                    reply = json.loads(reply)
+                self.assertEqual(reply["message_id"] if reply else int(fields["reply_to_message_id"]), 1004)
+
+    def test_doc_caption_packages_and_required_tools(self):
+        for n, (caption, docs, audios) in enumerate([
+                (None, 1, 1), ("原文音频", 0, 1), ("/tr zh", 1, 0), ("全套", 1, 2),
+                ("ORIG-AUDIO translate en", 1, 1), ("/translate /tr-audio", 1, 1)], 1):
+            with self.subTest(caption=caption):
+                before, sent = len(self.calls()), len(self.media)
+                self.poll(self.document(n, caption))
+                media = self.media[sent:]
+                self.assertCountEqual([row[0] for row in media], ["audio"]*audios + ["document"]*docs)
+                tools = [row[0] for row in self.calls()[before:]]
+                self.assertCountEqual(tools, ["md2audio"]*audios + ["hymt"]*docs)
+                if docs:
+                    target = "en" if caption == "ORIG-AUDIO translate en" else "zh"
+                    self.assertIn(f"Translation ({target})".encode(),
+                                  next(row[2] for row in media if row[0] == "document"))
+
+    def test_doc_limits_before_download(self):
+        self.doc_config("max_document_bytes=64\n", "max_pending_per_user=1\nmax_queued=2\nmax_jobs=2\n")
+        (self.root/"file-limit").write_text("64")
+        self.poll(self.document(1, body=b"notes " * 20))
+        self.assertFalse(self.file_gets)
+        self.assertFalse(self.calls())
+        self.assertTrue(self.messages)
+        # Admit only the first document for this requester in one undrained batch.
+        self.poll(self.document(2, "/tr", chat=GROUP), self.document(3, "/tr", chat=GROUP))
+        self.assertEqual(self.file_gets, ["documents/file_2.md"])
+        self.poll(self.document(4, "/tr", chat=GROUP, user=24))
+        self.assertEqual(self.file_gets[-1], "documents/file_4.md")
+        self.poll(self.document(5, "/tr", chat=GROUP, user=24))
+        self.assertEqual(len(self.file_gets), 2)  # retained job history is full
+        self.doc_config(telegram="max_data_bytes=1\n")
+        self.poll(self.document(6, "/tr", chat=GROUP))
+        self.assertEqual(len(self.file_gets), 2)
+
+    def test_doc_queue_limit_applies_to_already_polled_updates(self):
+        first = self.document(1, "/tr", chat=GROUP)
+        second = self.document(2, "/tr", chat=GROUP, user=24)
+        def batch(offset):
+            if offset == 0:
+                self.doc_config(telegram="max_queued=1\n")
+                self.write_config()
+                return 200, [first, second]
+            return 503, []
+        self.poll_response = batch
+        self.poll(continuous=True, expected=1)
+        self.assertEqual(self.file_gets, ["documents/file_1.md"])
+        self.assertEqual(len(self.media), 1)
+
+    def test_doc_xdg_reload_in_one_worker(self):
+        self.config = self.root/"xdg/pod2notion/config.toml"
+        self.config.parent.mkdir(parents=True)
+        self.explicit_config = False
+        self.env["XDG_CONFIG_HOME"] = str(self.root/"xdg")
+        self.doc_config("enabled=false\n")
+        first, second, third = (self.document(n) for n in (1, 2, 3))
+
+        def batch(offset):
+            if offset == 0:
+                return 200, [first]
+            if offset == 2:
+                self.assertFalse(self.file_gets)
+                self.doc_config('default_outputs=["orig_audio"]\n')
+                self.write_config()
+                return 200, [second]
+            if offset == 3:
+                self.assertEqual([row[0] for row in self.media], ["audio"])
+                self.doc_config('default_outputs=["translate"]\ndefault_target="en"\n')
+                self.write_config()
+                return 200, [third]
+            return 503, []
+
+        self.poll_response = batch
+        self.poll(continuous=True, expected=1)
+        self.assertEqual(self.requests.count("getMe"), 1)
+        self.assertEqual(self.file_gets, ["documents/file_2.md", "documents/file_3.md"])
+        self.assertEqual([row[0] for row in self.media], ["audio", "document"])
+        self.assertIn(b"Translation (en)", self.media[-1][2])
+
+    def test_doc_expired_download_is_retried_with_renewed_file_id(self):
+        u = self.document(1, "/tr")
+        record = self.files["doc_1"]
+        old = record["file_path"]
+        body = self.file_bodies.pop(old)
+        self.poll(u)
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertFalse(self.media)
+        # Telegram's file_unique_id survives a forwarded/reposted document even if its file_id changes.
+        retry = self.document(2, "/tr", body=body)
+        for obj in (retry["message"]["document"], self.files["doc_2"]):
+            obj["file_unique_id"] = record["file_unique_id"]
+        new = self.files["doc_2"]["file_path"]
+        self.poll(retry)
+        self.assertEqual(self.file_gets, [old, new])
+        self.assertEqual([f["file_id"] for m, f in self.wire if m == "getFile"], ["doc_1", "doc_2"])
+        self.assertEqual(len(list((self.state/"jobs").glob("*.json"))), 1)
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.media), 1)
+        self.assertIn(body.strip(), self.media[0][2])
+        retry["update_id"] = 3
+        retry["message"]["message_id"] = 1003
+        self.poll(retry)
+        self.assertEqual(self.file_gets, [old, new])
+        self.assertEqual(len(self.media), 1)
+
+    def test_doc_split_receipts_survive_restart_and_update_replay(self):
+        self.cap = 14000
+        self.doc_config(telegram="retry_upload_bytes=11000\n")
+        u = self.document(1, "/all")
+        cursor = self.state/"offset"
+        self.poll()
+        cursor_before = cursor.read_bytes() if cursor.exists() else None
+        # First audio gets a 413. Interrupt before accepting its second smaller part.
+        self.reject = [("audio", 413)]
+        interrupted = []
+        def stop_before_second_part(method, fields):
+            if method == "sendAudio" and not interrupted and any(r[0] == "audio" for r in self.media):
+                interrupted.append(fields["audio"])
+                os.kill(self.process.pid, signal.SIGKILL)
+                return 503
+            return 200
+        self.delivery_status = stop_before_second_part
+        self.poll(u, expected=-signal.SIGKILL)
+        first = [r for r in self.media if r[0] == "audio"]
+        self.assertEqual(len(first), 1)
+        self.assertIsInstance(first[0][2], bytes)
+        self.assertLessEqual(len(first[0][2]), 11000)
+        self.assertTrue(interrupted)
+        self.delivery_status = lambda *_: 200
+        self.poll(u)
+        audio = [r for r in self.media if r[0] == "audio"]
+        self.assertGreaterEqual(len(audio), 4)
+        self.assertEqual([r[2] for r in audio].count(first[0][2]), 1)
+        self.assertIn(interrupted[0], [r[2] for r in audio[1:]])
+        self.assertEqual(sum(r[0] == "document" for r in self.media), 1)
+        self.assertCountEqual([row[0] for row in self.calls()], ["hymt", "md2audio", "md2audio"])
+        before = list(self.media), list(self.file_gets), self.calls()
+        # Restore pre-ack cursor while keeping the completed job and its output receipts.
+        if cursor_before is None:
+            cursor.unlink()
+        else:
+            cursor.write_bytes(cursor_before)
+        self.poll(u)
+        self.assertEqual((self.media, self.file_gets, self.calls()), before)
+
+    def test_doc_scanned_pdf_requires_explicit_hosted_ocr(self):
+        (self.bin/"anydoc").symlink_to(self.doc_tools)
+        (self.root/"scanned").touch()
+        self.poll(self.document(1, "/tr", filename="first.pdf", body=b"%PDF-1.4\nFirst scan"))
+        self.assertEqual([row[0] for row in self.calls()], ["anydoc"])
+        self.assertFalse(self.media)
+        self.assertTrue(any("requires OCR" in msg for msg in self.messages))
+        self.doc_config("ocr_hosted=true\n")
+        self.poll(self.document(2, "/tr", filename="second.pdf", body=b"%PDF-1.4\nSecond scan"))
+        self.assertCountEqual([row[0] for row in self.calls()], ["anydoc", "anydoc", "hymt"])
+        self.assertEqual(len(self.media), 1)
+        self.assertIn(b"Converted fixture", self.media[0][2])
+
+    @unittest.skipUnless(MODE == "local", "absolute Bot API paths are local-mode only")
+    def test_doc_absolute_path_requires_configured_local_file_root(self):
+        files = self.root/"bot-storage"
+        files.mkdir()
+        path = files/"notes.md"
+        path.write_text("# Local file\n\nThis is a meeting agenda.\n")
+        for n in (1, 2):
+            u = self.document(n, "/tr", body=path.read_bytes())
+            self.files[f"doc_{n}"]["file_path"] = str(path)
+            if n == 2:
+                self.doc_config(f'local_file_root="{files}"\n')
+            self.poll(u)
+            if n == 1:
+                self.assertFalse(self.media)
+                self.assertFalse(self.calls())
+        self.assertFalse(self.file_gets)
+        self.assertEqual(len(self.media), 1)
+        self.assertIn(b"This is a meeting agenda.", self.media[0][2])
 
 
 if __name__ == "__main__":

@@ -275,10 +275,13 @@ impl Edition {
                 "local TTS requires single_voice and a numeric voice ID"
             );
         }
-        if let Some(vol) = &self.volume {
+        Self::validate_volume(self.local_tts, self.volume.as_deref())
+    }
+    pub(crate) fn validate_volume(local_tts: bool, volume: Option<&str>) -> Result<()> {
+        if let Some(vol) = volume {
             let (whole, frac) = vol.split_once('.').unwrap_or((vol, ""));
             ensure!(
-                self.local_tts
+                local_tts
                     && !whole.is_empty()
                     && !vol.ends_with('.')
                     && whole.len() <= 6

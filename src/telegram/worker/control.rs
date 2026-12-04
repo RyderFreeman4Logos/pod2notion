@@ -1,5 +1,5 @@
 //! Admission, confirmations, and the last authorization check at the ASR submission boundary.
-use super::{Job, Status, Worker, authorized, json_args, source, unix_seconds, usage};
+use super::{Job, Status, Worker, authorized, documents, json_args, source, unix_seconds, usage};
 use crate::{
     Artifact, StageEvents, store,
     telegram::{Config, Rejected, limits},
@@ -52,11 +52,8 @@ impl Worker<'_> {
     }
     pub(super) fn accept(&self, update: &Value, id: i64, epoch: u64) -> Result<()> {
         let msg = &update["message"];
-        let (Some(user), Some(chat), Some(text)) = (
-            msg["from"]["id"].as_i64(),
-            msg["chat"]["id"].as_i64(),
-            msg["text"].as_str(),
-        ) else {
+        let (Some(user), Some(chat)) = (msg["from"]["id"].as_i64(), msg["chat"]["id"].as_i64())
+        else {
             return Ok(());
         };
         let group =
@@ -64,7 +61,12 @@ impl Worker<'_> {
         if !(group || msg["chat"]["type"] == "private" && chat > 0) {
             return Ok(());
         }
-        let text = text.trim();
+        let attachment = msg.get("document");
+        let text = match (attachment, msg["text"].as_str()) {
+            (Some(_), _) => "",
+            (None, Some(text)) => text.trim(),
+            _ => return Ok(()),
+        };
         let (cmd, raw) = if text.starts_with('/') {
             let (address, raw) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
             let (cmd, who) = address.split_once('@').unwrap_or((address, ""));
@@ -183,28 +185,50 @@ impl Worker<'_> {
             }
             return Ok(());
         }
-        let Ok(url) = source(raw, cfg.restricted_downloader.is_some()) else {
-            if !group || !cmd.is_empty() {
-                self.bot.message(
-                    chat,
-                    "Send a public episode URL supported by this bot.",
-                    reply,
-                )?;
-            }
-            return Ok(());
-        };
         if group && reply.is_none() {
             return Ok(());
         }
-        let path = self.job_path(chat, &url.canonical);
-        let jobs = self.jobs()?;
-        let active = |j: &Job| j.status == Status::Pending || j.waiting();
         let fingerprint = store::hash(&serde_json::to_vec(update)?);
         let message_id = msg["message_id"].as_i64();
         let topic = msg["message_thread_id"]
             .as_i64()
             .filter(|id| *id > 0 && msg["is_topic_message"] == true);
-        let mut job = if path.try_exists()? {
+        let (key, url, document) = if let Some(attachment) = attachment {
+            if !cfg.doc.enabled {
+                return Ok(());
+            }
+            let caption = msg["caption"].as_str().unwrap_or("");
+            let doc = match documents::Document::parse(attachment, caption, cfg, self.username) {
+                Ok(Some(doc)) => doc,
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    self.bot.send_text(chat, &e.to_string(), reply, topic)?;
+                    return Ok(());
+                }
+            };
+            (doc.key(user, topic)?, String::new(), Some(doc))
+        } else {
+            let Ok(url) = source(raw, cfg.restricted_downloader.is_some()) else {
+                if !group || !cmd.is_empty() {
+                    self.bot.message(
+                        chat,
+                        "Send a public episode URL supported by this bot.",
+                        reply,
+                    )?;
+                }
+                return Ok(());
+            };
+            (url.canonical, url.fetch, None)
+        };
+        let path = self.job_path(chat, &key);
+        let jobs = self.jobs()?;
+        // A redelivered update keeps its identity even if the default package has changed.
+        if document.is_some() && jobs.iter().any(|(_, job)| job.last_event == fingerprint) {
+            return Ok(());
+        }
+        let active = |j: &Job| j.status == Status::Pending || j.waiting();
+        let existing = path.try_exists()?;
+        let mut job = if existing {
             let mut j: Job = store::read(&path)?;
             if (epoch == j.epoch && id <= j.update)
                 || j.last_event == fingerprint
@@ -218,6 +242,8 @@ impl Worker<'_> {
                 return Ok(());
             }
             match (cmd, j.status) {
+                (_, Status::Failed) if document.is_some() => { j.document = document; }
+                _ if document.is_some() => return Ok(()),
                 ("/resume", Status::Failed) => {}
                 ("/resend", Status::Done | Status::Failed) => {
                     j.smaller.clear();
@@ -254,7 +280,8 @@ impl Worker<'_> {
             Job {
                 chat,
                 user,
-                url: url.fetch,
+                url,
+                document,
                 update: id,
                 epoch,
                 status: Status::Pending,
@@ -295,11 +322,23 @@ impl Worker<'_> {
                     .count()
                     >= cfg.max_pending_per_user
         {
-            return self
-                .bot
-                .message(chat, "Queue full. Submit the URL again later.", reply);
+            let hint = if job.document.is_some() {
+                "Queue full. Repost the document later."
+            } else {
+                "Queue full. Submit the URL again later."
+            };
+            self.bot.send_text(chat, hint, reply, topic)?;
+            return Ok(());
         }
-        if usage(self.root)? >= cfg.max_data_bytes {
+        let available = cfg.max_data_bytes.saturating_sub(usage(self.root)?);
+        if available == 0
+            || !existing
+                && job
+                    .document
+                    .as_ref()
+                    .and_then(|doc| doc.size)
+                    .is_some_and(|n| n > available)
+        {
             return self.bot.message(
                 chat,
                 "Storage limit reached. Ask the operator to free space.",
@@ -393,8 +432,14 @@ impl StageEvents for Delivery<'_, '_> {
             .set(format!("{stage} ({index}/{total})"));
     }
     fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
-        self.worker
-            .deliver(self.job, self.path, ep, rev, kind, file)
+        self.worker.deliver(
+            self.job,
+            self.path,
+            &self.worker.root.join("episodes").join(ep),
+            &format!("{ep} {rev}"),
+            kind,
+            file,
+        )
     }
     fn preflight(&mut self, ep: &str, rev: &str, duration: f64, remaining_secs: f64) -> Result<()> {
         self.duration = duration;

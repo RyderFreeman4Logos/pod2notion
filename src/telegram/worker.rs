@@ -1,5 +1,6 @@
 //! Single poller per bot. Commit each job mutation before acknowledging its update.
 mod control;
+pub(super) mod documents;
 mod progress;
 use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
@@ -39,6 +40,8 @@ struct Job {
     chat: i64,
     user: i64,
     url: String,
+    #[serde(default)]
+    document: Option<documents::Document>,
     update: i64,
     #[serde(default)]
     epoch: u64,
@@ -199,7 +202,7 @@ fn check_space(root: &Path, cfg: &Config) -> Result<()> {
     );
     Ok(())
 }
-fn json_args(body: Value) -> Vec<String> {
+pub(super) fn json_args(body: Value) -> Vec<String> {
     vec![
         "--header".into(),
         "Content-Type: application/json".into(),
@@ -358,8 +361,8 @@ impl Worker<'_> {
         &self,
         job: &mut Job,
         path: &Path,
-        episode: &str,
-        rev: &str,
+        artifact_root: &Path,
+        label: &str,
         kind: Artifact,
         file: &Path,
     ) -> Result<()> {
@@ -371,8 +374,8 @@ impl Worker<'_> {
         check_space(self.root, cfg)?;
         let file = file.canonicalize()?;
         ensure!(
-            file.starts_with(self.root.join("episodes").join(episode)),
-            "artifact outside episode"
+            file.starts_with(artifact_root),
+            "artifact outside delivery source"
         );
         let is_audio = matches!(kind, Artifact::OriginalAudio | Artifact::Speech);
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
@@ -393,7 +396,7 @@ impl Worker<'_> {
             check_space(self.root, cfg)?;
             let mut resize = false;
             for (index, part) in parts.iter().enumerate() {
-                let caption = format!("{episode} {rev} {kind:?} ({}/{})", index + 1, parts.len());
+                let caption = format!("{label} {kind:?} ({}/{})", index + 1, parts.len());
                 let variant =
                     store::hash(format!("{caption}\0{}", store::digest(part)?).as_bytes());
                 let full = job.sent.len() >= 4096;
@@ -408,7 +411,9 @@ impl Worker<'_> {
                     .extension()
                     .and_then(|s| s.to_str())
                     .context("missing attachment extension")?;
-                let language = if matches!(kind, Artifact::Translation | Artifact::Speech) {
+                let language = if job.document.is_none()
+                    && matches!(kind, Artifact::Translation | Artifact::Speech)
+                {
                     format!(".{}", cfg.language.code())
                 } else {
                     String::new()
@@ -466,6 +471,7 @@ impl Worker<'_> {
             }
         }
         job.stage = match kind {
+            _ if job.document.is_some() => "document processing",
             Artifact::OriginalAudio => "ASR",
             Artifact::Transcript => "translation",
             Artifact::Translation => "TTS",
@@ -480,6 +486,9 @@ impl Worker<'_> {
         let cfg = &self.cfg.telegram;
         job.stage = "download".into();
         store::save(path, job)?;
+        if let Some(document) = job.document.clone() {
+            return self.process_document(path, job, &document);
+        }
         let downloader = cfg.restricted_downloader.as_deref();
         let url = source(&job.url, downloader.is_some())?;
         check_space(self.root, cfg)?;
@@ -630,7 +639,11 @@ impl Worker<'_> {
                 if job.progress_id.is_none() {
                     self.announce(&path, &mut job)?;
                 }
-                self.progress.set("Downloading episode");
+                self.progress.set(if job.document.is_some() {
+                    "Downloading document"
+                } else {
+                    "Downloading episode"
+                });
                 match self
                     .progress
                     .watch(self.bot, job.chat, job.progress_id, || {
@@ -645,7 +658,11 @@ impl Worker<'_> {
                     Err(e) => {
                         eprintln!("Telegram job failed at {}: {e:#}", job.stage);
                         job.status = Status::Failed;
-                        let guidance = if e.is::<TooLarge>() {
+                        let guidance = if e.is::<crate::doc::OcrRequired>() {
+                            "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it."
+                        } else if job.document.is_some() {
+                            "Check the operator log, then repost the document with the same caption to retry."
+                        } else if e.is::<TooLarge>() {
                             if matches!(
                                 job.stage.as_str(),
                                 "Transcript upload" | "Translation upload"

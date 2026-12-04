@@ -8,3 +8,14 @@ fn offline_workflows() {
             .success()
     );
 }
+
+#[test]
+fn document_workflow() {
+    assert!(
+        std::process::Command::new("python3")
+            .args(["tests/doc_workflow.py", env!("CARGO_BIN_EXE_pod2notion")])
+            .status()
+            .unwrap()
+            .success()
+    );
+}

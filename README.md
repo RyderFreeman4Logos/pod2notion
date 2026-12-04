@@ -191,6 +191,23 @@ MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟
 
 节目导出和 Telegram 附件使用 yt-dlp 模板 `%(title).70s_%(id)s.%(ext)s`，例如 `节目标题_视频ID.md`、`.srt`、`.vtt`、`.zh.md` 和 `.zh.mp3`。分卷音频带有 `.part001-of-003` 这样的序号。缓存和 `render`、`status` 仍以稳定的节目 ID 定位；已有节目可从保存的标题和平台 ID 离线生成新文件名。
 
+## 文档翻译与朗读
+
+`pod2notion doc` 直接读取 UTF-8 Markdown 和 TXT。默认把中文译为英文、英文译为中文，在当前目录生成译文 Markdown 和译文 MP3。语言判断跳过 YAML frontmatter 和围栏代码块；可用 `--to zh` 或 `--to en` 指定目标语言。
+
+```sh
+pod2notion doc notes.md                         # notes.zh.md 和 notes.zh.mp3（英文原稿）
+pod2notion doc notes.md --translate -o exports  # 只生成译文
+pod2notion doc notes.txt --orig-audio           # 只朗读原文
+pod2notion doc talk.docx --all --to en          # 原文音频、英文译文、英文音频
+```
+
+原文音频使用源语言的音色，译文音频使用目标语言的音色。用 `--orig-voice`、`--trans-voice` 分别指定，也可在只生成一个音频时用 `--voice`。本地合成使用 `--local-tts` 和数字音色 ID，可加 `--volume`。文档流程调用本地的 hymt、md2audio 和按需使用的 anydoc，无需 ASR 账户。外部工具使用各自配置的后端。
+
+Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。扫描 PDF 默认报错；只有显式使用 `--ocr-hosted`（Telegram 中为 `telegram.doc.ocr_hosted = true`）时才允许 anydoc 将需要 OCR 的文档提交给托管服务。归一化文本、翻译及音频按源文件 BLAKE3 保存于 `DATA/docs/`；可单独用 `--reconvert`、`--retranslate`、`--resynthesize` 重新执行对应阶段。
+
+在已授权的 Telegram 私聊或群里发送文档即可使用同一流程。空说明默认交付译文和译文音频；说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。文档与节目共用一条队列，文档不计 ASR 费用。发送失败后重发同一文档并使用同一说明，可接着交付剩余附件。托管 Bot API 的输入文件默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
+
 ## Telegram transport
 
 Only an explicit `pod2notion telegram` command connects to the Bot API. Create a private bot using BotFather's `/newbot` and inject its token as `POD2NOTION_TELEGRAM_TOKEN` through your service's secret environment. Run `pod2notion telegram check` to verify the bot ID and effective upload budget. Both modes use the system curl executable and stream files with multipart uploads.
