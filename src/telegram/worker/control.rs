@@ -273,6 +273,7 @@ impl Worker<'_> {
                     .take(80)
                     .collect(),
                 title: String::new(),
+                filename: String::new(),
                 ticket: String::new(),
                 expires: 0,
                 confirmed: false,

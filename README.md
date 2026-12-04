@@ -106,7 +106,7 @@ pod2notion "$url" --translate zh --audio --random-reuse --no-notion -o ./output
 pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 ```
 
-`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。普通转录与 Notion 发布不会启动 hymt 或 md2audio，未安装这两个工具也可正常运行。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。pod2notion 遵循本机已配置的 hymt / md2audio 后端，本机调用 CLI 并不保证推理完全离线（例如 md2audio 默认使用的 Edge TTS 会联网发送待朗读文本，hymt 亦取决于其自身配置）；当所请求的 hymt 或 md2audio 不可用或执行失败时直接报错退出，保留已完成的上游产物，绝不回退到通用文本 LLM。翻译阶段读取并校验已保存的规范原语言 Markdown（`rN/transcript.original.md`），仅把去转义后的正文段落送给 hymt（来源信息、`## Chapters`、时间戳、段号与结束标记均不参与翻译），输出经过校验的无说话人译文 Markdown（`Schema: translated-v1`，保存为 `rN/translations/<lang>/tN/transcript.md` 与 `ID.zh.md` / `ID.en.md`），保留与原文一致的定位头（`**HH:MM:SS | S00001–S00012**` / `**HH:MM:SS | S00001**`）、双指纹来源信息及文末 `END OF TRANSCRIPT` 校验行。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
+`--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。普通转录与 Notion 发布不会启动 hymt 或 md2audio，未安装这两个工具也可正常运行。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。pod2notion 遵循本机已配置的 hymt / md2audio 后端，本机调用 CLI 并不保证推理完全离线（例如 md2audio 默认使用的 Edge TTS 会联网发送待朗读文本，hymt 亦取决于其自身配置）；当所请求的 hymt 或 md2audio 不可用或执行失败时直接报错退出，保留已完成的上游产物，绝不回退到通用文本 LLM。翻译阶段读取并校验已保存的规范原语言 Markdown（`rN/transcript.original.md`），仅把去转义后的正文段落送给 hymt（来源信息、`## Chapters`、时间戳、段号与结束标记均不参与翻译），输出经过校验的无说话人译文 Markdown（`Schema: translated-v1`，保存为 `rN/translations/<lang>/tN/transcript.md` 与 `标题_ID.zh.md` / `标题_ID.en.md`），保留与原文一致的定位头（`**HH:MM:SS | S00001–S00012**` / `**HH:MM:SS | S00001**`）、双指纹来源信息及文末 `END OF TRANSCRIPT` 校验行。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
 
 `--audio` 读取并校验已保存的译文 Markdown（`tN/transcript.md`），确定性地剥离来源信息、时间戳、段号与结束标记，并过滤原文或译文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`、`（掌声）`）的纯事件段落（这些段落仍完整保留在译文 Markdown 中，但不会被朗读，也不占用音色名额）。默认多音色模式通过当前版本经过指纹校验的内部匿名 `rN/segments.json` 按段号范围查找原生说话人 ID，为每位说话人分配一个独占音色；同一 ID 的所有发言和断点续跑都沿用这个音色，且说话人 ID 不会写入译文或朗读正文。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。
 
@@ -188,6 +188,8 @@ cargo test --locked --no-default-features
 测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR、Notion、hymt 与 md2audio，覆盖有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏、无外部命令与无模型凭据时的离线重放，以及各模式外部进程白名单（普通转录/Notion 发布不调用 hymt/md2audio，缺少所请求工具时显式报错且不回退）。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
 MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。本期按当前默认分配会在合成前提示音色不足。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
+
+节目导出和 Telegram 附件使用 yt-dlp 模板 `%(title).70s_%(id)s.%(ext)s`，例如 `节目标题_视频ID.md`、`.srt`、`.vtt`、`.zh.md` 和 `.zh.mp3`。分卷音频带有 `.part001-of-003` 这样的序号。缓存和 `render`、`status` 仍以稳定的节目 ID 定位；已有节目可从保存的标题和平台 ID 离线生成新文件名。
 
 ## Telegram transport
 

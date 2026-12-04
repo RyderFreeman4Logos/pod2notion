@@ -66,6 +66,7 @@ class Delivery(unittest.TestCase):
         (self.bin/"python3").symlink_to(sys.executable)
         self.updates = []
         self.poll_response = None
+        self.upload_names = []
         self.media = []
         self.messages = []
         self.text_messages = {}  # (chat_id, message_id) -> latest successful Telegram Message
@@ -115,6 +116,7 @@ class Delivery(unittest.TestCase):
                         msg = email.message_from_bytes(
                             ("Content-Type: " + self.headers["Content-Type"] + "\r\n\r\n").encode()
                             + body, policy=email.policy.default)
+                        case.upload_names.extend(p.get_filename() for p in msg.iter_parts() if p.get_filename())
                         fields = {p.get_param("name", header="content-disposition"):
                                   p.get_payload(decode=True) for p in msg.iter_parts()}
                     else:
@@ -393,6 +395,10 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.assertEqual(self.job()["status"], "Failed")
         audio = [m for m in self.media if m[0] == "OriginalAudio"]
         self.assertGreater(len(audio), 1)
+        self.assertTrue(all(n.startswith("YouTube Episode_5iSl7R6DtaE") for n in self.upload_names))
+        self.assertTrue(any(".part001-of-" in n for n in self.upload_names))
+        self.assertIn("YouTube Episode_5iSl7R6DtaE.md", self.upload_names)
+        self.assertIn("YouTube Episode_5iSl7R6DtaE.zh.md", self.upload_names)
         for i, (_, caption, file, calls) in enumerate(audio):
             self.assertIn(f"({i+1}/{len(audio)})", caption)
             self.assertLessEqual(len(file), 14000)
@@ -439,11 +445,11 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.assertEqual(self.ledger(), reservation)
         ep = next((self.data/"episodes").iterdir())
         self.call("resume", ep.name, "--recover-id", "fixture", "--no-notion")
-        (ep/"download/source.m4a").unlink()
+        (ep/json.loads((ep/"audio.json").read_text())["file"]).unlink()
         (self.root/"lose-translation").touch()
         self.poll(update(3, "/resume " + URL))
         self.assertEqual(self.job()["stage"], "translation")
-        self.assertTrue((ep/"download/source.m4a").is_file())
+        self.assertTrue((ep/json.loads((ep/"audio.json").read_text())["file"]).is_file())
         (self.root/"lose-audio").touch()
         self.poll(update(4, "/resume " + URL))
         self.assertEqual(self.job()["stage"], "TTS")
@@ -469,7 +475,7 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.assertEqual(self.job()["stage"], "publication")
         self.assertEqual(self.job()["status"], "Failed")
         (self.bin/"ntn").symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
-        source = next((self.data/"episodes").glob("*/download/source.m4a"))
+        source = next((self.data/"episodes").glob("*/download/*.m4a"))
         attempts = []
         allow_terminal_edit = False
         def publication(method, fields):
@@ -535,7 +541,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                          [(True,url),(True,url),(False,url)])
         self.assertEqual(len(self.paid()), 1)
         # A changed external network policy applies to recovery of a deleted original too.
-        (next((self.data/"episodes").iterdir())/"download/source.m4a").unlink()
+        (next((self.data/"episodes").glob("*/download/*.m4a"))).unlink()
         (self.root/"deny-network").touch()
         self.poll(update(4, "/resend " + url))
         self.assertEqual(self.job()["status"], "Failed")

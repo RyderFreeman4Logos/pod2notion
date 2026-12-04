@@ -18,6 +18,8 @@ pub struct Metadata {
     pub extractor_key: String,
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_stem: Option<String>,
     pub webpage_url: String,
     pub uploader: Option<String>,
     pub upload_date: Option<String>,
@@ -45,6 +47,19 @@ pub fn episode_key(extractor_key: &str, id: &str) -> String {
     )
 }
 impl Metadata {
+    pub fn filename(&self) -> String {
+        self.output_stem
+            .as_deref()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 220
+                    && !s.starts_with('.')
+                    && !s.contains(['/', '\\'])
+                    && !s.chars().any(char::is_control)
+            })
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::filename::stem(&self.title, &self.id))
+    }
     pub fn key(&self) -> String {
         episode_key(&self.extractor_key, &self.id)
     }
@@ -69,14 +84,29 @@ fn ytdlp(program: Option<&Path>) -> Command {
 pub fn discover(url: &str, program: Option<&Path>) -> Result<Metadata> {
     let fetch = crate::url_norm::canonicalize_url(url)?.fetch;
     let data: Value = serde_json::from_slice(
-        &checked(ytdlp(program).args(["--dump-single-json", "--skip-download", "--", &fetch]))?
-            .stdout,
+        &checked(ytdlp(program).args([
+            "--dump-single-json",
+            "--skip-download",
+            "-o",
+            crate::filename::TEMPLATE,
+            "--",
+            &fetch,
+        ]))?
+        .stdout,
     )?;
     ensure!(
         data["entries"].is_null() && data["is_live"] != true,
         "provide one finished episode"
     );
-    Ok(serde_json::from_value(data)?)
+    let filename = data["requested_downloads"][0]["_filename"]
+        .as_str()
+        .and_then(|s| Path::new(s).file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
+    let mut meta: Metadata = serde_json::from_value(data)?;
+    meta.output_stem = filename;
+    meta.output_stem = Some(meta.filename());
+    Ok(meta)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,10 +156,17 @@ pub fn probe(path: &Path) -> Result<f64> {
 }
 impl Audio {
     pub(crate) fn path(&self, dir: &Path, restricted: bool) -> Result<std::path::PathBuf> {
-        let ext = self
+        let leaf = self
             .file
-            .strip_prefix("download/source.")
+            .strip_prefix("download/")
             .context("invalid cached download path")?;
+        let (stem, ext) = leaf
+            .rsplit_once('.')
+            .context("invalid cached download extension")?;
+        if stem != "source" {
+            let meta: Metadata = read(&dir.join("metadata.json"))?;
+            ensure!(stem == meta.filename(), "invalid cached download name");
+        }
         ensure!(
             !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()),
             "invalid cached audio extension"
@@ -214,8 +251,9 @@ pub fn download(
         "download exceeds remaining storage budget"
     );
     ensure!(bytes > 0, "empty download");
+    let filename = format!("{}.{}", meta.filename(), &file["source.".len()..]);
     let audio = Audio {
-        file: format!("download/{file}"),
+        file: format!("download/{filename}"),
         bytes,
         duration: probe(&path)?,
         hash: digest(&path)?,
@@ -226,7 +264,7 @@ pub fn download(
             "downloaded source differs from cached audio"
         );
     }
-    let original = destination.join(file);
+    let original = destination.join(filename);
     // Recover a verified original left between publication and receipt creation.
     let installed = match fs::hard_link(&path, &original) {
         Ok(()) => true,
@@ -545,6 +583,7 @@ echo '{"id":"1","extractor_key":"Fixture","filepath":"source.wav"}'
         let meta: Metadata = serde_json::from_value(serde_json::json!({
             "id":"1", "extractor_key":"Fixture", "title":"Tone", "webpage_url":"fixture"
         }))?;
+        save(&episode.join("metadata.json"), &meta)?;
         let fetch = |cap| download(&episode, &meta, Some(cap), Some(&program));
         let interrupted = root.path().join("interrupted");
         fs::write(&interrupted, "")?;
@@ -552,7 +591,7 @@ echo '{"id":"1","extractor_key":"Fixture","filepath":"source.wav"}'
         fs::remove_file(interrupted)?;
         assert!(fetch(1).is_err());
         assert_eq!(fs::read_dir(&dir)?.count(), 0);
-        let original = dir.join("source.wav");
+        let original = dir.join("Tone_1.wav");
         checked(
             Command::new("ffmpeg")
                 .args([

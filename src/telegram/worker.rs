@@ -30,6 +30,8 @@ enum Status {
 struct Sent {
     variant: String,
     file_id: String,
+    #[serde(default)]
+    filename: String,
     delivered: bool,
 }
 #[derive(Serialize, Deserialize)]
@@ -56,6 +58,8 @@ struct Job {
     requester: String,
     #[serde(default)]
     title: String,
+    #[serde(default)]
+    filename: String,
     #[serde(default)]
     ticket: String,
     #[serde(default)]
@@ -243,13 +247,14 @@ impl Bot {
     fn upload(
         &self,
         target: (i64, Option<i64>, Option<i64>),
-        file: &Path,
+        attachment: (&Path, &str),
         audio: bool,
         caption: &str,
         budget: u64,
         reuse: Option<&str>,
     ) -> Result<String> {
         let (chat, reply, topic) = target;
+        let (file, filename) = attachment;
         let (method, field) = if audio {
             ("sendAudio", "audio")
         } else {
@@ -267,13 +272,14 @@ impl Bot {
             let path = file.to_str().context("invalid file path")?;
             ensure!(!path.chars().any(char::is_control), "invalid upload path");
             let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+            let filename = filename.replace('\\', "\\\\").replace('"', "\\\"");
             let mut args = vec![
                 "--form-string".into(),
                 format!("chat_id={chat}"),
                 "--form-string".into(),
                 format!("caption={caption}"),
                 "--form".into(),
-                format!("{field}=@\"{escaped}\""),
+                format!("{field}=@\"{escaped}\";filename=\"{filename}\""),
             ];
             if let Some(id) = reply {
                 args.extend([
@@ -398,23 +404,43 @@ impl Worker<'_> {
                 ensure!(!full || stored.is_some(), "job receipt limit reached");
                 self.progress
                     .set(format!("Sending {kind:?} ({}/{})", index + 1, parts.len()));
+                let ext = part
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .context("missing attachment extension")?;
+                let language = if matches!(kind, Artifact::Translation | Artifact::Speech) {
+                    format!(".{}", cfg.language.code())
+                } else {
+                    String::new()
+                };
+                let number = if parts.len() > 1 {
+                    format!(".part{:03}-of-{:03}", index + 1, parts.len())
+                } else {
+                    String::new()
+                };
+                let filename = format!("{}{language}{number}.{ext}", job.filename);
                 let id = self.bot.upload(
                     (job.chat, job.message_id.filter(|_| job.chat < 0), job.topic),
-                    part,
+                    (part, &filename),
                     is_audio,
                     &caption,
                     budget,
-                    stored.as_ref().map(|s| s.file_id.as_str()),
+                    stored
+                        .as_ref()
+                        .filter(|s| s.filename == filename)
+                        .map(|s| s.file_id.as_str()),
                 );
                 match id {
                     Ok(id) => {
                         if let Some(s) = stored {
                             s.file_id = id;
+                            s.filename = filename;
                             s.delivered = true;
                         } else {
                             job.sent.push(Sent {
                                 variant,
                                 file_id: id,
+                                filename,
                                 delivered: true,
                             });
                         }
@@ -467,6 +493,7 @@ impl Worker<'_> {
         ensure!(id == meta.key(), "episode identity mismatch");
         // Older aliases may resolve to a different status ID. Revalidate the recorded download URL.
         let download_url = Some(source(&meta.webpage_url, downloader.is_some())?.fetch);
+        job.filename = meta.filename();
         job.title = meta.title.chars().take(256).collect();
         let publish = self.publish(job);
         let run = Run {
