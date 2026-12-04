@@ -32,6 +32,40 @@ class Workflow(unittest.TestCase):
     @property
     def episode(self):
         return next((self.root / ".local/share/pod2notion/episodes").iterdir())
+    def test_ordinary_vad_ingest_checks_every_real_media_input(self):
+        # Decode an ordinary audio file containing a pause and inspect the real tool invocations.
+        import shutil
+
+        source = self.root / "input.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                        r"aevalsrc=if(between(t\,3\,15)\,0\,0.1*sin(2*PI*440*t)):s=16000:d=23",
+                        "-c:a", "alac", source], check=True)
+        for name in ("ffmpeg", "ffprobe"):
+            tool = self.bin / name
+            tool.unlink()
+            real = shutil.which(name)
+            self.assertIsNotNone(real)
+            tool.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                            f"with open({str(self.root/'media-calls')!r}, 'a') as log:\n"
+                            f"    print(json.dumps([{name!r}, *sys.argv[1:]]), file=log)\n"
+                            f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n")
+            tool.chmod(0o700)
+        (self.root / "short").touch()
+        self.call("ingest", URL, "--vad", "--no-notion")
+        seen = set()
+        for name, *args in map(json.loads, (self.root/"media-calls").read_text().splitlines()):
+            opts = args[:args.index("-i") if "-i" in args else -1]
+            self.assertEqual(opts[opts.index("-protocol_whitelist") + 1], "file")
+            if "-f" in opts and opts[opts.index("-f") + 1] == "concat":
+                seen.add("concat")
+                self.assertEqual(opts[opts.index("-safe") + 1], "1")
+            else:
+                formats = set(opts[opts.index("-format_whitelist") + 1].split(","))
+                self.assertTrue({"mov", "flac"} <= formats)
+                self.assertFalse({"concat", "hls"} & formats)
+                seen.add("probe" if name == "ffprobe" else "vad" if "-af" in args else "slice")
+        self.assertEqual(seen, {"probe", "vad", "slice", "concat"})
+
     def test_doctor_checks_credentials_and_schema_without_submission(self):
         doctor_tool = self.root / "doctor_tool.py"
         doctor_tool.write_text("""#!/usr/bin/env python3
