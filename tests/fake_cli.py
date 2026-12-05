@@ -125,6 +125,15 @@ if tool == "elevenlabs":
     if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
         fail_once("lose-second")
     fail_once("lose-asr")
+    if "--use-multi-channel" in args:
+        words = [
+            dict(text="first track", start=0.1, end=1.7, channel_index=0, type="word"),
+            dict(text=" ", type="spacing"),
+            dict(text="second track", start=0.5, end=2.2, channel_index=1, type="word"),
+        ]
+        if (root/"bad-channel").exists():
+            words[-1]["channel_index"] = 3
+        reply(dict(words=words, text="".join(w["text"] for w in words)))
     if (root / "quality").exists():
         words = [
             dict(text="If", type="word", logprob=-0.01, start=0, end=0.3),

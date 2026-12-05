@@ -33,6 +33,162 @@ class Workflow(unittest.TestCase):
     @property
     def episode(self):
         return next((self.root / ".local/share/pod2notion/episodes").iterdir())
+
+    def test_native_settings_validate_and_preserve_legacy_replay(self):
+        self.call(URL, "--no-notion")
+        ep = self.episode
+        self.assertNotIn("native", json.loads((ep/"r1/plan.json").read_text())["settings"])
+        old_md = (ep/"r1/transcript.original.md").read_bytes()
+        args = ["--language", "en", "--num-speakers", "2", "--numbers-format", "words", "--seed", "27",
+                "--temperature", "0.3", "--secondary-language-code", "zh", "--secondary-language-code", "es"]
+        changed = self.call(URL, "--no-notion", *args, success=False)
+        self.assertIn("--retranscribe", changed.stderr)
+        preview = json.loads(self.call(URL, "--retranscribe", "--asr-preview", *args).stdout)
+        self.assertEqual(preview["settings"]["native"]["secondary_language_codes"], ["zh", "es"])
+        self.assertEqual(preview["remaining_billable_seconds"], preview["duration_seconds"])
+        self.assertEqual(json.loads((ep/"revision.json").read_text()), 1)
+        self.assertFalse((ep/"r2/plan.json").exists())
+        for extra in (("--num-speakers","33"), ("--diarization-threshold","0.5"),
+                      ("--temperature","NaN"), ("--seed","2147483648"),
+                      ("--model","scribe_v2","--numbers-format","words"),
+                      ("--language","en","--secondary-language-code","eng"),
+                      ("--language","en","--secondary-language-code","zz"),
+                      ("--secondary-language-code","fr"), ("--multi-channel","6")):
+            self.call(URL, "--no-notion", "--retranscribe", *extra, success=False)
+            self.assertFalse((ep/"r2/plan.json").exists())
+        self.assertEqual(self.count_asr(), 1)
+        self.call(URL, "--no-notion", "--retranscribe", *args)
+        calls = [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
+        paid = [row for row in calls if row[:3] == ["elevenlabs","speech-to-text","convert"]
+                and "--dry-run" not in row]
+        for flag, wanted in (("--num-speakers",["2"]), ("--numbers-format",["words"]), ("--seed",["27"]),
+                             ("--temperature",["0.3"]), ("--secondary-language-codes", ["zh", "es"])):
+            self.assertEqual([paid[-1][i+1] for i,v in enumerate(paid[-1]) if v == flag], wanted)
+            self.assertNotIn(flag, paid[0])
+        self.env["PATH"] = ""
+        self.call("render", ep.name, "--revision", "1")
+        self.assertEqual((ep/"r1/transcript.original.md").read_bytes(), old_md)
+        self.assertEqual(self.count_asr(), 2)
+
+    def test_contextual_keyterms_are_deterministic_bounded_and_billable(self):
+        (self.root/"metadata-fixture.json").write_text(json.dumps({
+            "title": "ＮＬＰ and Xiaoming Wang", "description": "讨论语音识别与 OpenAI\n" + "Z" * 30_000,
+            "tags": ["NLP", "OpenAI", "OpenAI", 42, "X" * 5000],
+            "chapters": [{"start_time":0,"end_time":12,"title":"Neural Codec"}],
+        }))
+        glossary = self.root/"terms.txt"
+        glossary.write_text("NLP\nOpenAI\nOPENAI\n语音识别\nNeural Codec\nUnrelated Galaxy\n<X>\n")
+        opts = ["--context-keyterms", "--keyterm-glossary", str(glossary), "--keyterm-limit", "5"]
+        plan = json.loads(self.call(URL, "--asr-preview", *opts).stdout)
+        self.assertEqual(plan, json.loads(self.call(URL, "--asr-preview", *opts).stdout))
+        terms = plan["settings"]["keyterms"]
+        self.assertEqual(len(terms), 5)
+        self.assertEqual({term.lower() for term in terms},
+                         {"nlp", "openai", "语音识别", "neural codec", "xiaoming wang"})
+        self.assertTrue(any("glossary:" in source
+                            for term in plan["settings"]["keyterm_origins"] for source in term["sources"]))
+        self.assertAlmostEqual(plan["remaining_billable_seconds"], 1.2 * plan["remaining_audio_seconds"])
+        self.assertEqual(self.count_asr(), 0)
+        self.assertFalse((self.episode/"revision.json").is_file())
+        self.call(URL, "--no-notion", *opts)
+        self.assertEqual(self.count_asr(), 1)
+        self.call(URL, "--no-notion", *opts)
+        glossary.write_text(glossary.read_text() + "Xiaoming Wang\n")
+        self.assertIn("--retranscribe", self.call(URL, "--no-notion", *opts, success=False).stderr)
+        glossary.write_bytes(bytes(262145))
+        self.assertIn("256 KiB", self.call(URL, "--asr-preview", "--retranscribe", *opts, success=False).stderr)
+        preview = json.loads(self.call(URL, "--asr-preview", "--retranscribe", "--keyterms", "Manual", *opts).stdout)
+        self.assertEqual(preview["settings"]["keyterm_origins"], [{"term": "Manual", "sources": ["cli"]}])
+        self.assertIn("supported Scribe batch model", self.call(URL, "--asr-preview", "--retranscribe",
+            "--model", "scribe_v1", "--context-keyterms", success=False).stderr)
+        self.assertEqual(self.count_asr(), 1)
+
+    def test_true_channel_cost_and_overlapping_word_timelines(self):
+        import shutil
+        source = self.root/"input.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                        "-f", "lavfi", "-i", "sine=frequency=530:duration=3",
+                        "-filter_complex", "amerge=inputs=2", "-c:a", "aac", source], check=True)
+        tool = self.bin/"ffprobe"
+        tool.unlink()
+        tool.symlink_to(shutil.which("ffprobe"))
+        args = ["--multi-channel", "2"]
+        preview = json.loads(self.call(URL, *args, "--asr-preview").stdout)
+        self.assertEqual(preview["remaining_billable_seconds"], preview["duration_seconds"] * 2)
+        self.call(URL, "--multi-channel", "3", "--no-notion", success=False)
+        self.assertFalse((self.episode/"r1/plan.json").exists())
+        self.call(URL, *args, "--no-notion")
+        req = json.loads((self.episode/"r1/part-0000/request.json").read_text())
+        self.assertIs(req["diarize"], False)
+        call = [json.loads(line) for line in (self.root/"calls").read_text().splitlines()
+                if '"--multichannel-output-style"' in line][-1]
+        self.assertEqual(call[call.index("--multichannel-output-style")+1], "combined")
+        raw = self.episode/"r1/part-0000/asr.raw.json"
+        raw_before = raw.read_bytes()
+        s1,s2 = json.loads((self.episode/"r1/segments.json").read_text())
+        self.assertEqual((s1["speaker"], s2["speaker"]), ("channel_0", "channel_1"))
+        self.assertLess(s2["start"], s1["end"])
+        self.assertEqual((s1["start"], s2["end"]), (0.1, 2.2))
+        (self.root/"bad-channel").touch()
+        self.call(URL, *args, "--no-notion", "--retranscribe", success=False)
+        self.assertFalse((self.episode/"r2/part-0000/asr.raw.json").exists())
+        self.assertTrue((self.episode/"r2/part-0000/response.partial").exists())
+        self.env["PATH"] = ""
+        self.call("render", self.episode.name, "--revision", "1", "--format", "vtt")
+        self.assertEqual(raw.read_bytes(), raw_before)
+        self.assertIn("00:00:00.500 --> 00:00:02.200", (self.root/f"{EXPORT_STEM}.vtt").read_text())
+        self.assertEqual(self.count_asr(), 2)
+    def test_cached_voice_swap_only_changes_the_exact_voice_pair(self):
+        for name in ("hymt", "md2audio"):
+            (self.bin/name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        (self.root/"audio-events").touch()
+        args = ["--translate", "zh", "--audio", "--no-notion"]
+        old = ["--voice", "zh-TW-HsiaoChenNeural", "--voice", "zh-CN-YunyangNeural"]
+        self.call(URL, *args, *old)
+        original = self.root/f"{EXPORT_STEM}.zh.mp3"
+        mp3 = original.read_bytes()
+        episode = self.episode
+        next(episode.glob("download/*.m4a")).unlink()
+        for name in ("hymt", "elevenlabs", "yt-dlp", "ntn"):
+            (self.bin/name).unlink()
+        out = self.call(URL, *args, "--swap-voices")
+        self.assertEqual(out.stdout.strip(), f"./{EXPORT_STEM}.zh.swapped.mp3")
+        self.assertEqual(original.read_bytes(), mp3)
+        self.assertEqual((self.root/f"{EXPORT_STEM}.zh.swapped.mp3").read_bytes(), mp3)
+        calls = [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
+        base, alternate = [row for row in calls if row[0] == "md2audio"]
+        self.assertEqual(Path(base[-1]).read_bytes(), Path(alternate[-1]).read_bytes())
+        self.assertNotIn("background chatter", Path(alternate[-1]).read_text())
+        self.assertIn("**Voice2:**", Path(alternate[-1]).read_text())
+        voices = Path(alternate[alternate.index("--speaker-config")+1]).read_text()
+        self.assertIn('[speakers.Voice1]\nvoice = "zh-CN-YunyangNeural"', voices)
+        self.assertIn('[speakers.Voice2]\nvoice = "zh-TW-HsiaoChenNeural"', voices)
+        active = episode/"r1/translations/zh/t1/active-casting.json"
+        active.unlink()  # Audio rendered by a release before casting receipts.
+        (self.bin/"md2audio").unlink()
+        self.call(URL, *args, "--swap-voices", *old)
+        self.call(URL, *args, "--swap-voices")
+        self.assertIn("two distinct", self.call(URL, *args, "--swap-voices",
+            "--voice", "zh-CN-YunyangNeural", "--voice", "zh-CN-YunyangNeural", success=False).stderr)
+        self.assertIn("no cached episode", self.call("https://example.org/other", *args,
+            "--swap-voices", success=False).stderr)
+        self.assertEqual(self.count_asr(), 1)
+
+    def test_voice_swap_refuses_ambiguous_diarization_or_single_voice(self):
+        for name in ("hymt", "md2audio"):
+            (self.bin/name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        args = ["--translate", "zh", "--audio", "--no-notion"]
+        for fixture in ("chapters-same-speaker", "split-speakers", "asr-diff-a"):
+            marker = self.root/fixture
+            marker.touch()
+            self.call(URL, *args, "--retranscribe")
+            self.assertIn("exactly two spoken anonymous speakers",
+                self.call(URL, *args, "--swap-voices", success=False).stderr)
+            marker.unlink()
+        self.call(URL, *args, "--retranscribe", "--single-voice")
+        self.assertIn("no eligible distinct voice pair",
+            self.call(URL, *args, "--swap-voices", success=False).stderr)
+
     def test_ordinary_vad_ingest_checks_every_real_media_input(self):
         # Decode an ordinary audio file containing a pause and inspect the real tool invocations.
         import shutil

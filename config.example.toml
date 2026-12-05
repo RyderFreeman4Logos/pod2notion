@@ -5,6 +5,21 @@ model = "scribe_v3"
 # data_dir = "/absolute/path/to/pod2notion-data"
 # retain_audio = false   # Remove source audio after successful export/publication
 
+# Optional Scribe settings for new CLI and Telegram revisions.
+# [asr]
+# num_speakers = 2
+# diarization_threshold = 0.22  # Set instead of num_speakers.
+# secondary_language_codes = ["zh"]  # Requires Scribe v3 and a primary language.
+# numbers_format = "digits"          # Scribe v3, or "words".
+# seed = 123
+# temperature = 0.0
+# multi_channel = 2  # Isolated speakers on separate channels. Omit speaker grouping hints.
+
+# [contextual_keyterms]
+# enabled = true
+# limit = 20
+# glossary = ["/absolute/path/to/asr-glossary.txt"]
+
 # Only used by the explicit telegram command. Inject POD2NOTION_TELEGRAM_TOKEN separately.
 # [telegram]
 # mode = "cloud"

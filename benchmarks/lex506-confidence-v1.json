@@ -1,0 +1,284 @@
+{
+  "calibration": {
+    "counts": {
+      "candidate_tokens": 3027,
+      "deletion": 13,
+      "flag_-0.1": 77,
+      "flag_-0.2": 39,
+      "flag_-0.4": 17,
+      "flag_-0.7": 4,
+      "flag_-1.0": 1,
+      "insertion": 83,
+      "match": 2917,
+      "reference_tokens": 2957,
+      "scored": 2997,
+      "scored_errors": 97,
+      "substitution": 27,
+      "tp_-0.1": 15,
+      "tp_-0.2": 11,
+      "tp_-0.4": 7,
+      "tp_-0.7": 2,
+      "tp_-1.0": 1
+    },
+    "thresholds": {
+      "-0.1": {
+        "fn": 82,
+        "fp": 62,
+        "precision": 0.19480519480519481,
+        "recall": 0.15463917525773196,
+        "tp": 15
+      },
+      "-0.2": {
+        "fn": 86,
+        "fp": 28,
+        "precision": 0.28205128205128205,
+        "recall": 0.1134020618556701,
+        "tp": 11
+      },
+      "-0.4": {
+        "fn": 90,
+        "fp": 10,
+        "precision": 0.4117647058823529,
+        "recall": 0.07216494845360824,
+        "tp": 7
+      },
+      "-0.7": {
+        "fn": 95,
+        "fp": 2,
+        "precision": 0.5,
+        "recall": 0.020618556701030927,
+        "tp": 2
+      },
+      "-1.0": {
+        "fn": 96,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 0.010309278350515464,
+        "tp": 1
+      }
+    }
+  },
+  "hashes": {
+    "asr.raw.json": "04df59747cb7b33f6145255572ab862cd586b144352c6dd2a4ce390454398280",
+    "reference.html": "3de9dd9bbc5fd40edb971856c3ff548578a67741c10fd2a1321e0ff80a1a257c"
+  },
+  "holdout": {
+    "counts": {
+      "candidate_tokens": 4438,
+      "deletion": 19,
+      "flag_-0.1": 125,
+      "flag_-0.2": 74,
+      "flag_-0.4": 35,
+      "flag_-0.7": 3,
+      "flag_-1.0": 1,
+      "insertion": 164,
+      "match": 4215,
+      "reference_tokens": 4293,
+      "scored": 4422,
+      "scored_errors": 213,
+      "substitution": 59,
+      "tp_-0.1": 30,
+      "tp_-0.2": 20,
+      "tp_-0.4": 10,
+      "tp_-0.7": 2,
+      "tp_-1.0": 1
+    },
+    "thresholds": {
+      "-0.1": {
+        "fn": 183,
+        "fp": 95,
+        "precision": 0.24,
+        "recall": 0.14084507042253522,
+        "tp": 30
+      },
+      "-0.2": {
+        "fn": 193,
+        "fp": 54,
+        "precision": 0.2702702702702703,
+        "recall": 0.09389671361502347,
+        "tp": 20
+      },
+      "-0.4": {
+        "fn": 203,
+        "fp": 25,
+        "precision": 0.2857142857142857,
+        "recall": 0.046948356807511735,
+        "tp": 10
+      },
+      "-0.7": {
+        "fn": 211,
+        "fp": 1,
+        "precision": 0.6666666666666666,
+        "recall": 0.009389671361502348,
+        "tp": 2
+      },
+      "-1.0": {
+        "fn": 212,
+        "fp": 0,
+        "precision": 1.0,
+        "recall": 0.004694835680751174,
+        "tp": 1
+      }
+    }
+  },
+  "publisher": "https://lexfridman.com/daniel-kokotajlo-transcript/",
+  "reference_turns_sha256": "54215c7405f374c9b7d7d7ca2fb3273f1c0c5bd151584d5c4a01d80522224e88",
+  "samples": [
+    {
+      "counts": {
+        "candidate_tokens": 1464,
+        "deletion": 11,
+        "flag_-0.1": 37,
+        "flag_-0.2": 19,
+        "flag_-0.4": 9,
+        "flag_-0.7": 2,
+        "flag_-1.0": 1,
+        "insertion": 49,
+        "match": 1393,
+        "reference_tokens": 1426,
+        "scored": 1444,
+        "scored_errors": 62,
+        "substitution": 22,
+        "tp_-0.1": 8,
+        "tp_-0.2": 6,
+        "tp_-0.4": 4,
+        "tp_-0.7": 1,
+        "tp_-1.0": 1
+      },
+      "group": "calibration",
+      "publisher_span": [
+        0,
+        504
+      ],
+      "source_span": [
+        0.14,
+        504.43
+      ]
+    },
+    {
+      "counts": {
+        "candidate_tokens": 1563,
+        "deletion": 2,
+        "flag_-0.1": 40,
+        "flag_-0.2": 20,
+        "flag_-0.4": 8,
+        "flag_-0.7": 2,
+        "flag_-1.0": 0,
+        "insertion": 34,
+        "match": 1524,
+        "reference_tokens": 1531,
+        "scored": 1553,
+        "scored_errors": 35,
+        "substitution": 5,
+        "tp_-0.1": 7,
+        "tp_-0.2": 5,
+        "tp_-0.4": 3,
+        "tp_-0.7": 1,
+        "tp_-1.0": 0
+      },
+      "group": "calibration",
+      "publisher_span": [
+        1806,
+        2294
+      ],
+      "source_span": [
+        1806.46,
+        2294.24
+      ]
+    },
+    {
+      "counts": {
+        "candidate_tokens": 1351,
+        "deletion": 8,
+        "flag_-0.1": 46,
+        "flag_-0.2": 28,
+        "flag_-0.4": 14,
+        "flag_-0.7": 1,
+        "flag_-1.0": 0,
+        "insertion": 80,
+        "match": 1254,
+        "reference_tokens": 1279,
+        "scored": 1345,
+        "scored_errors": 91,
+        "substitution": 17,
+        "tp_-0.1": 12,
+        "tp_-0.2": 9,
+        "tp_-0.4": 5,
+        "tp_-0.7": 1,
+        "tp_-1.0": 0
+      },
+      "group": "holdout",
+      "publisher_span": [
+        3659,
+        4107
+      ],
+      "source_span": [
+        3659.27,
+        4107.17
+      ]
+    },
+    {
+      "counts": {
+        "candidate_tokens": 1571,
+        "deletion": 6,
+        "flag_-0.1": 28,
+        "flag_-0.2": 16,
+        "flag_-0.4": 10,
+        "flag_-0.7": 1,
+        "flag_-1.0": 0,
+        "insertion": 40,
+        "match": 1511,
+        "reference_tokens": 1537,
+        "scored": 1565,
+        "scored_errors": 56,
+        "substitution": 20,
+        "tp_-0.1": 4,
+        "tp_-0.2": 3,
+        "tp_-0.4": 1,
+        "tp_-0.7": 0,
+        "tp_-1.0": 0
+      },
+      "group": "holdout",
+      "publisher_span": [
+        7221,
+        7686
+      ],
+      "source_span": [
+        7221.72,
+        7686.39
+      ]
+    },
+    {
+      "counts": {
+        "candidate_tokens": 1516,
+        "deletion": 5,
+        "flag_-0.1": 51,
+        "flag_-0.2": 30,
+        "flag_-0.4": 11,
+        "flag_-0.7": 1,
+        "flag_-1.0": 1,
+        "insertion": 44,
+        "match": 1450,
+        "reference_tokens": 1477,
+        "scored": 1512,
+        "scored_errors": 66,
+        "substitution": 22,
+        "tp_-0.1": 14,
+        "tp_-0.2": 8,
+        "tp_-0.4": 4,
+        "tp_-0.7": 1,
+        "tp_-1.0": 1
+      },
+      "group": "holdout",
+      "publisher_span": [
+        10816,
+        11309
+      ],
+      "source_span": [
+        10817.05,
+        11309.78
+      ]
+    }
+  ],
+  "schema": "lex506-confidence-v1"
+}

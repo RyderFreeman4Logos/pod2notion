@@ -80,6 +80,20 @@ impl Runtime {
 }
 
 fn validate(settings: &crate::Config) -> Result<()> {
+    settings.asr.validate(
+        settings.model.as_deref().unwrap_or("scribe_v3"),
+        settings.language.as_deref(),
+    )?;
+    crate::keyterms::validate(
+        settings.model.as_deref().unwrap_or("scribe_v3"),
+        settings.keyterms.as_deref().unwrap_or_default(),
+    )?;
+    if settings.keyterms.is_none() {
+        settings.contextual_keyterms.validate()?;
+        if settings.contextual_keyterms.enabled {
+            crate::keyterms::validate_model(settings.model.as_deref().unwrap_or("scribe_v3"))?;
+        }
+    }
     let cfg = &settings.telegram;
     ensure!(
         cfg.owner_user_id.is_none_or(|id| id > 0),

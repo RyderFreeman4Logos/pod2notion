@@ -71,6 +71,12 @@ pod2notion doctor
 
 默认使用批量模型 `scribe_v3`，自动识别语言，返回词级时间、说话人 ID 及音频事件。可以通过 `--language en`、`--model` 或重复的 `--keyterms TERM` 指定参数。Keyterms 会产生额外费用。说话人标签来自模型，不代表身份已经核实。[ElevenLabs 批量接口](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
 
+需要调节识别时，可以指定 `--num-speakers 2` 或 `--diarization-threshold 0.22`，以及 `--seed` 和 `--temperature`。Scribe v3 还支持重复指定 `--secondary-language-code zh`（需同时给出主语言）和 `--numbers-format digits|words`。数字格式是呈现选项。命令参数和配置文件的 `[asr]` 示例适用于新版本，Telegram 也会读取此配置。已有节目需要显式 `--retranscribe` 才能更改该次请求的参数。
+
+只有各频道确实独立录制不同说话人时使用 `--multi-channel 2`（支持 2–5 个声道）。会验证输入声道数，并保留重叠发言的时间。模型按实际声道分开收费，普通混音继续使用默认请求。用 `--asr-preview` 查看待提交时长和价格估算，查看新设置时可以同时加 `--retranscribe`。预览可能准备本地音频。 [ElevenLabs 多声道文档](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/batch/multichannel-transcription)
+
+`--context-keyterms` 启用本地术语筛选。候选来自缓存的标题、简介、标签和章节。`--keyterm-glossary FILE` 可重复指定每行一个术语的 UTF-8 文件，只加入与节目内容匹配的条目。`--keyterm-limit` 默认是 20。手动指定的 `--keyterms TERM` 或配置中的 `keyterms` 优先。用 `--asr-preview` 查看实际列表和来源。术语会保存在 ASR 计划里，修改后要用 `--retranscribe` 创建新版本。有术语的请求按基础价格加 20%，超过 100 个术语时每次请求至少按 20 秒计费。已有记录可继续离线重放。 [ElevenLabs Keyterm prompting](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
+
 ## 转录、恢复与重放
 
 ```sh
@@ -218,7 +224,11 @@ Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。扫描
 
 在已授权的 Telegram 私聊或群里发送文档即可使用同一流程。空说明默认交付译文和译文音频；说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。文档与节目共用一条队列，文档不计 ASR 费用。发送失败后重发同一文档并使用同一说明，可接着交付剩余附件。托管 Bot API 的输入文件默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
 
+Run `pod2notion "$url" --translate zh --audio --swap-voices` to export `.zh.swapped.mp3` from a saved translation and casting. When selecting among earlier castings, specify the two original `--voice` values in their original order. The command requires two distinct anonymous speakers with a verified audio cache. It works after the source audio has been cleaned up.
+
 ## Telegram transport
+
+For an episode with two verified anonymous speakers and distinct voices, reply to a translated audio attachment, any of its parts, or the bot's completion message with `/swapvoices`. In groups you can address `/swapvoices@YourBot`. The bot uses the voices assigned to that delivery and sends only the alternate audio. Reply again to the original attachment to continue a failed send. Audio sent before casting receipts were introduced can be swapped from the CLI, or after a new Telegram delivery.
 
 After admission and any required cost confirmation, the bot sends the full cached title and description before the episode attachments. Long metadata arrives in numbered text messages in the request's topic. If Telegram would rewrite a character, the bot labels the affected field and uses reversible `\u{...}` escapes and `\\` for a literal backslash. Confirmed metadata is skipped on `/resume URL`. If the response was lost and the text arrived, reply to that metadata message with `/resume URL` to record the delivery. Use `/resend URL` to send a fresh copy of the metadata and attachments.
 

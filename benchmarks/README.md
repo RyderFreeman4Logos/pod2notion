@@ -19,3 +19,19 @@ ffmpeg -v error -protocol_whitelist file -i 1003119935936341070.wav \
   -af 'apad=pad_dur=1,asr=hmm=/usr/share/pocketsphinx/model/en-us/en-us:dict=/usr/share/pocketsphinx/model/en-us/cmudict-en-us.dict:lm=/usr/share/pocketsphinx/model/en-us/en-us.lm.bin,ametadata=mode=print:key=lavfi.asr.text:file=-' \
   -f null -
 ```
+
+## Native Scribe confidence on Lex #506
+
+Run `python3 benchmarks/lex506_confidence.py publisher.html asr.raw.json` with the downloaded publisher reference and the cached Scribe v3 response for YouTube ID `69lmLakvDdE`. [Human-generated publisher reference](https://lexfridman.com/daniel-kokotajlo-transcript/)
+
+The receipt pins the inputs and the five non-overlapping excerpts. Each excerpt starts and ends on a unique eight-token anchor within 12 seconds of a publisher timestamp. The script aligns normalized words, groups insertions and substitutions by provider word index, and counts deletions separately because absent words have no logprob. Thresholds flag a word when its logprob is strictly below the cutoff. The calibration and holdout excerpts use about 16.5 and 23.4 minutes of the episode, respectively.
+
+| Cutoff | Calibration precision / recall | Holdout precision / recall |
+| --- | --- | --- |
+| −0.1 | 19.5% / 15.5% | 24.0% / 14.1% |
+| −0.2 | 28.2% / 11.3% | 27.0% / 9.4% |
+| −0.4 (default) | 41.2% / 7.2% | 28.6% / 4.7% |
+| −0.7 | 50.0% / 2.1% | 66.7% / 0.9% |
+| −1.0 | 100% / 1.0% | 100% / 0.5% |
+
+At −0.4, the holdout yielded 10 true positives, 25 false positives, and 203 false negatives against the publisher text, plus 19 deleted tokens outside the confidence denominator. The reference can differ in filler, number formatting, and editorial wording. Six eight-second clips were also checked with local CPU Whisper base.en INT8 at model revision `3d3d5dee26484f91867d81cb899cfcf72b96be6c`. In the clip containing 298.46 seconds, the local recognizer agreed with the publisher numeral and Scribe inserted an extra digit. Scribe assigned the word a logprob of −0.139, above the default cutoff. Another apparent numeral discrepancy at 7453.43 seconds was attributable to number formatting. The checks cost USD 0 and establish neither a global error probability nor multi-episode accuracy. Use the confidence flags and lexical reasons as candidates for review or selective second-pass ASR (issue #38). [Pinned model](https://huggingface.co/Systran/faster-whisper-base.en/tree/3d3d5dee26484f91867d81cb899cfcf72b96be6c)

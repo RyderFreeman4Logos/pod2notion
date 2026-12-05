@@ -1,4 +1,4 @@
-use super::{Job, Rejected, TooLarge, Worker, check_space, ensure, store};
+use super::{Job, Rejected, TooLarge, Worker, check_space, ensure, message_topic, store};
 use crate::media::Metadata;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -81,14 +81,11 @@ fn messages<'a>(meta: &'a Metadata, reference: &'a str) -> impl Iterator<Item = 
 }
 
 fn proof(msg: &Value, bot_id: i64, chat: i64, topic: Option<i64>, digest: &str) -> Option<i64> {
-    let thread = msg["message_thread_id"]
-        .as_i64()
-        .filter(|_| msg["is_topic_message"] == true);
     if msg["from"]["id"].as_i64() == Some(bot_id)
         && msg["from"]["is_bot"] == true
         && msg["chat"]["id"].as_i64() == Some(chat)
         && msg["forward_origin"].is_null()
-        && thread == topic
+        && message_topic(msg) == topic
         && msg["text"]
             .as_str()
             .is_some_and(|text| store::hash(text.as_bytes()) == digest)

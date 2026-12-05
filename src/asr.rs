@@ -4,6 +4,7 @@ use crate::{
     store::*,
 };
 use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -11,13 +12,192 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Clone)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+enum Numbers {
+    Digits,
+    Words,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Args, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Native {
+    /// Maximum number of anonymous speakers, from 1 to 32
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    num_speakers: Option<u8>,
+    /// Scribe speaker grouping threshold, from 0.1 to 0.4
+    #[arg(long, conflicts_with = "num_speakers")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diarization_threshold: Option<f64>,
+    /// Also expect this language alongside --language (Scribe v3, repeatable)
+    #[arg(long = "secondary-language-code", alias = "secondary-language-codes")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    secondary_language_codes: Vec<String>,
+    /// Render spoken numbers as digits or words (Scribe v3)
+    #[arg(long, value_enum)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    numbers_format: Option<Numbers>,
+    /// Request best-effort reproducible sampling with this seed
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u32>,
+    /// Sampling temperature, from 0 to 2
+    #[arg(long)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f64>,
+    /// Transcribe 2 to 5 isolated channels independently and bill each channel
+    #[arg(long, conflicts_with_all = ["num_speakers", "diarization_threshold"])]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_channel: Option<u8>,
+}
+
+fn language_family(code: &str) -> Option<&'static str> {
+    include_str!("scribe-languages.txt")
+        .lines()
+        .find(|row| row.split_whitespace().any(|k| k == code))
+}
+
+impl Native {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn or(&self, defaults: &Self) -> Self {
+        Self {
+            num_speakers: self.num_speakers.or(defaults.num_speakers),
+            diarization_threshold: self
+                .diarization_threshold
+                .or(defaults.diarization_threshold),
+            secondary_language_codes: if self.secondary_language_codes.is_empty() {
+                defaults.secondary_language_codes.clone()
+            } else {
+                self.secondary_language_codes.clone()
+            },
+            numbers_format: self.numbers_format.or(defaults.numbers_format),
+            seed: self.seed.or(defaults.seed),
+            temperature: self.temperature.or(defaults.temperature),
+            multi_channel: self.multi_channel.or(defaults.multi_channel),
+        }
+    }
+
+    pub fn validate(&self, model: &str, language: Option<&str>) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            matches!(model, "scribe_v3" | "scribe_v2" | "scribe_v2_medical"),
+            "native options require a supported Scribe batch model"
+        );
+        ensure!(
+            self.num_speakers.is_none_or(|n| (1..=32).contains(&n)),
+            "num_speakers must be 1 to 32"
+        );
+        ensure!(
+            self.diarization_threshold
+                .is_none_or(|n| (0.1..=0.4).contains(&n)),
+            "diarization_threshold must be 0.1 to 0.4"
+        );
+        ensure!(
+            self.num_speakers.is_none() || self.diarization_threshold.is_none(),
+            "num_speakers and diarization_threshold are mutually exclusive"
+        );
+        ensure!(
+            self.temperature.is_none_or(|n| (0.0..=2.0).contains(&n)),
+            "temperature must be 0 to 2"
+        );
+        ensure!(
+            self.seed.is_none_or(|n| n <= 2_147_483_647),
+            "seed exceeds 2147483647"
+        );
+        ensure!(
+            self.multi_channel.is_none_or(|n| (2..=5).contains(&n)
+                && self.num_speakers.is_none()
+                && self.diarization_threshold.is_none()),
+            "multi_channel requires 2 to 5 isolated channels and excludes speaker grouping hints"
+        );
+        ensure!(
+            model == "scribe_v3"
+                || self.secondary_language_codes.is_empty() && self.numbers_format.is_none(),
+            "secondary languages and number formatting require Scribe v3"
+        );
+        if !self.secondary_language_codes.is_empty() {
+            let main = language
+                .and_then(language_family)
+                .context("secondary languages require a supported primary --language code")?;
+            let mut unique = std::collections::BTreeSet::from([main]);
+            for code in &self.secondary_language_codes {
+                let family = language_family(code)
+                    .with_context(|| format!("unsupported Scribe language {code}"))?;
+                ensure!(
+                    unique.insert(family),
+                    "duplicate primary or secondary Scribe language {code}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn args(&self, cmd: &mut Command) {
+        for (flag, value) in [
+            ("--num-speakers", self.num_speakers.map(|n| n.to_string())),
+            (
+                "--diarization-threshold",
+                self.diarization_threshold.map(|n| n.to_string()),
+            ),
+            ("--seed", self.seed.map(|n| n.to_string())),
+            ("--temperature", self.temperature.map(|n| n.to_string())),
+        ] {
+            if let Some(value) = value {
+                cmd.arg(flag).arg(value);
+            }
+        }
+        if let Some(format) = self.numbers_format {
+            cmd.args([
+                "--numbers-format",
+                match format {
+                    Numbers::Digits => "digits",
+                    Numbers::Words => "words",
+                },
+            ]);
+        }
+        for code in &self.secondary_language_codes {
+            cmd.args(["--secondary-language-codes", code]);
+        }
+        if self.multi_channel.is_some() {
+            cmd.args([
+                "--use-multi-channel",
+                "true",
+                "--multichannel-output-style",
+                "combined",
+            ]);
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize, PartialEq, Clone)]
 pub struct Settings {
     pub model: String,
     pub language: Option<String>,
     pub keyterms: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keyterm_origins: Vec<crate::keyterms::Origin>,
     #[serde(default)]
     pub vad: bool,
+    #[serde(default, skip_serializing_if = "Native::is_empty")]
+    pub native: Native,
+}
+
+impl Settings {
+    pub fn billable_seconds(&self, seconds: f64) -> f64 {
+        let base = if self.keyterms.len() > 100 {
+            seconds.max(20.)
+        } else {
+            seconds
+        };
+        let fee = if self.keyterms.is_empty() { 1. } else { 1.2 };
+        base * f64::from(self.native.multi_channel.unwrap_or(1)) * fee
+    }
 }
 #[derive(Deserialize, Serialize)]
 pub struct Plan {
@@ -38,7 +218,11 @@ fn convert(settings: &Settings, input: &Path) -> Command {
         "--model-id",
         &settings.model,
         "--diarize",
-        "true",
+        if settings.native.multi_channel.is_some() {
+            "false"
+        } else {
+            "true"
+        },
         "--tag-audio-events",
         "true",
         "--timestamps-granularity",
@@ -54,15 +238,20 @@ fn convert(settings: &Settings, input: &Path) -> Command {
     for term in &settings.keyterms {
         cmd.arg("--keyterms").arg(term);
     }
+    settings.native.args(&mut cmd);
     cmd
 }
-fn validate_response(bytes: &[u8], part: &Part) -> Result<()> {
-    let response = serde_json::from_slice(bytes)?;
+fn parse_response(bytes: &[u8], channels: Option<u8>) -> Result<Response> {
+    serde_json::from_slice::<Response>(bytes)?.with_channels(channels)
+}
+
+fn validate_response(bytes: &[u8], part: &Part, channels: Option<u8>) -> Result<()> {
+    let response = parse_response(bytes, channels)?;
     crate::render::segments(vec![(response, part.clone())])?;
     Ok(())
 }
 
-fn saved_part(dir: &Path, part: &Part) -> Result<bool> {
+fn saved_part(dir: &Path, part: &Part, channels: Option<u8>) -> Result<bool> {
     let raw = dir.join("asr.raw.json");
     if !raw.try_exists()? {
         return Ok(false);
@@ -71,7 +260,7 @@ fn saved_part(dir: &Path, part: &Part) -> Result<bool> {
         return Ok(true);
     }
     // Older versions could publish an invalid raw response before committing its checksum.
-    let check = validate_response(&fs::read(raw)?, part);
+    let check = validate_response(&fs::read(raw)?, part, channels);
     if check.is_err() && dir.join("request.json").try_exists()? {
         return Ok(false);
     }
@@ -84,7 +273,7 @@ pub(crate) fn checkpoints(dir: &Path, plan: &Plan) -> Result<(usize, Vec<usize>)
     let mut pending = Vec::new();
     for (i, part) in plan.parts.iter().enumerate() {
         let path = dir.join(format!("part-{i:04}"));
-        if saved_part(&path, part)? {
+        if saved_part(&path, part, plan.settings.native.multi_channel)? {
             saved += 1;
         } else if path.join("request.json").try_exists()? {
             pending.push(i);
@@ -93,7 +282,7 @@ pub(crate) fn checkpoints(dir: &Path, plan: &Plan) -> Result<(usize, Vec<usize>)
     Ok((saved, pending))
 }
 
-fn load_part(dir: &Path, part: &Part) -> Result<Response> {
+fn load_part(dir: &Path, part: &Part, channels: Option<u8>) -> Result<Response> {
     let raw = dir.join("asr.raw.json");
     let sum = dir.join("blake3.json");
     if sum.try_exists()? {
@@ -102,18 +291,27 @@ fn load_part(dir: &Path, part: &Part) -> Result<Response> {
             "raw transcript checksum mismatch in {}",
             dir.display()
         );
-        return read(&raw);
+        return parse_response(&fs::read(raw)?, channels);
     }
     let bytes = fs::read(raw)?;
-    validate_response(&bytes, part)?;
+    validate_response(&bytes, part, channels)?;
     save(&sum, &hash(&bytes))?;
-    Ok(serde_json::from_slice(&bytes)?)
+    parse_response(&bytes, channels)
 }
 pub fn replay(dir: &Path, plan: &Plan) -> Result<Vec<(Response, Part)>> {
     plan.parts
         .iter()
         .enumerate()
-        .map(|(i, p)| Ok((load_part(&dir.join(format!("part-{i:04}")), p)?, p.clone())))
+        .map(|(i, p)| {
+            Ok((
+                load_part(
+                    &dir.join(format!("part-{i:04}")),
+                    p,
+                    plan.settings.native.multi_channel,
+                )?,
+                p.clone(),
+            ))
+        })
         .collect()
 }
 #[derive(Serialize)]
@@ -132,7 +330,7 @@ pub fn source_fingerprint(dir: &Path, plan: &Plan) -> Result<String> {
         let part_dir = dir.join(format!("part-{i:04}"));
         let sum = part_dir.join("blake3.json");
         if !sum.exists() {
-            load_part(&part_dir, part)?;
+            load_part(&part_dir, part, plan.settings.native.multi_channel)?;
         }
         let saved: String = read(&sum)?;
         ensure!(
@@ -175,6 +373,7 @@ fn submission_secs(part: &Part) -> Result<f64> {
 #[derive(Default)]
 pub(crate) struct Submissions {
     pub seconds: f64,
+    pub audio_seconds: f64,
     end: usize,
 }
 
@@ -184,14 +383,14 @@ pub(crate) fn submissions(dir: &Path, plan: &Plan, run: &crate::Run) -> Result<S
     let mut estimate = Submissions::default();
     for (i, p) in plan.parts.iter().enumerate() {
         let part = dir.join(format!("part-{i:04}"));
-        if saved_part(&part, p)? {
+        if saved_part(&part, p, plan.settings.native.multi_channel)? {
             continue;
         }
         if part.join("blake3.json").try_exists()? {
             break;
         }
         if part.join("request.json").try_exists()? {
-            if valid_partial(&part, p)?.is_some() {
+            if valid_partial(&part, p, plan.settings.native.multi_channel)?.is_some() {
                 continue;
             }
             if recover {
@@ -204,7 +403,9 @@ pub(crate) fn submissions(dir: &Path, plan: &Plan, run: &crate::Run) -> Result<S
         } else if recover {
             break;
         }
-        estimate.seconds += submission_secs(p)?;
+        let seconds = submission_secs(p)?;
+        estimate.audio_seconds += seconds;
+        estimate.seconds += plan.settings.billable_seconds(seconds);
         estimate.end = i + 1;
     }
     ensure!(
@@ -214,13 +415,15 @@ pub(crate) fn submissions(dir: &Path, plan: &Plan, run: &crate::Run) -> Result<S
     Ok(estimate)
 }
 
-fn valid_partial(dir: &Path, part: &Part) -> Result<Option<Vec<u8>>> {
+fn valid_partial(dir: &Path, part: &Part, channels: Option<u8>) -> Result<Option<Vec<u8>>> {
     let path = dir.join("response.partial");
     if !path.try_exists()? {
         return Ok(None);
     }
     let bytes = fs::read(path)?;
-    Ok(validate_response(&bytes, part).is_ok().then_some(bytes))
+    Ok(validate_response(&bytes, part, channels)
+        .is_ok()
+        .then_some(bytes))
 }
 
 fn archive_response(dir: &Path, name: &str) -> Result<()> {
@@ -232,12 +435,12 @@ fn archive_response(dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
-fn promote_response(dir: &Path, part: &Part) -> Result<bool> {
-    let Some(bytes) = valid_partial(dir, part)? else {
+fn promote_response(dir: &Path, part: &Part, channels: Option<u8>) -> Result<bool> {
+    let Some(bytes) = valid_partial(dir, part, channels)? else {
         return Ok(false);
     };
     ensure!(
-        !dir.join("blake3.json").try_exists()? && !saved_part(dir, part)?,
+        !dir.join("blake3.json").try_exists()? && !saved_part(dir, part, channels)?,
         "part already has saved ASR evidence"
     );
     let raw = dir.join("asr.raw.json");
@@ -270,7 +473,7 @@ fn start_cli(cli: &mut Command, writer: fs::File) -> std::io::Result<std::proces
         .spawn()
 }
 
-fn retrieve(dir: &Path, part: &Part, id: &str) -> Result<()> {
+fn retrieve(dir: &Path, part: &Part, id: &str, channels: Option<u8>) -> Result<()> {
     if dir.join("response.partial").try_exists()? {
         archive_response(dir, "response.partial")?;
     }
@@ -292,7 +495,7 @@ fn retrieve(dir: &Path, part: &Part, id: &str) -> Result<()> {
         dir.display()
     );
     ensure!(
-        promote_response(dir, part)?,
+        promote_response(dir, part, channels)?,
         "retrieved response is not a completed batch transcript; request and partial retained"
     );
     Ok(())
@@ -304,12 +507,12 @@ pub(crate) fn recover_only(dir: &Path, plan: &Plan, id: &str) -> Result<()> {
         let part = dir.join(format!("part-{i:04}"));
         if !part.join("request.json").try_exists()?
             || part.join("blake3.json").try_exists()?
-            || saved_part(&part, p)?
+            || saved_part(&part, p, plan.settings.native.multi_channel)?
         {
             continue;
         }
-        if !promote_response(&part, p)? {
-            retrieve(&part, p, id)?;
+        if !promote_response(&part, p, plan.settings.native.multi_channel)? {
+            retrieve(&part, p, id, plan.settings.native.multi_channel)?;
         }
         return Ok(());
     }
@@ -330,14 +533,16 @@ pub fn transcribe(
     for (i, p) in plan.parts.iter().enumerate() {
         let part = dir.join(format!("part-{i:04}"));
         fs::create_dir_all(&part)?;
-        if part.join("blake3.json").try_exists()? || saved_part(&part, p)? {
-            load_part(&part, p)?;
+        if part.join("blake3.json").try_exists()?
+            || saved_part(&part, p, plan.settings.native.multi_channel)?
+        {
+            load_part(&part, p, plan.settings.native.multi_channel)?;
             continue;
         }
         let pending = part.join("request.json");
         let response = part.join("response.partial");
         // A terminated parent may leave a complete CLI response before the rename.
-        if pending.exists() && promote_response(&part, p)? {
+        if pending.exists() && promote_response(&part, p, plan.settings.native.multi_channel)? {
             continue;
         }
         let temp = part.join("upload.flac");
@@ -346,7 +551,7 @@ pub fn transcribe(
                 pending.exists(),
                 "--recover-id requires an outstanding request for part {i}"
             );
-            retrieve(&part, p, id)?;
+            retrieve(&part, p, id, plan.settings.native.multi_channel)?;
             if temp.exists() {
                 fs::remove_file(&temp)?;
             }
@@ -373,6 +578,7 @@ pub fn transcribe(
             media::chunk(&source, &temp, p)?;
             &temp
         };
+        media::verify_channels(input, plan.settings.native.multi_channel)?;
         let mut cli = convert(&plan.settings, input);
         let mut preflight = convert(&plan.settings, input);
         checked(preflight.arg("--dry-run"))
@@ -388,11 +594,16 @@ pub fn transcribe(
             }
         }
         let request = serde_json::json!({"part":i,"start":p.start,"end":p.end,"input_hash":digest(input)?,"settings":plan.settings,
-            "diarize":true,"timestamps_granularity":"word","tag_audio_events":true,"no_verbatim":false});
+            "diarize":plan.settings.native.multi_channel.is_none(),"timestamps_granularity":"word","tag_audio_events":true,"no_verbatim":false});
         let writer = writer(&part)?;
         if let Some(events) = &mut stages.0 {
             events.progress("Transcribing audio", i + 1, plan.parts.len());
-            events.bill(id, revision, i, submission_secs(p)?)?;
+            events.bill(
+                id,
+                revision,
+                i,
+                plan.settings.billable_seconds(submission_secs(p)?),
+            )?;
         }
         if let Err(e) = save(&pending, &request) {
             if let Some(events) = &mut stages.0 {
@@ -449,7 +660,7 @@ pub fn transcribe(
             );
         }
         ensure!(
-            promote_response(&part, p)?,
+            promote_response(&part, p, plan.settings.native.multi_channel)?,
             "provider response is not a completed batch transcript; request and partial retained"
         );
         if temp.exists() {
@@ -473,7 +684,9 @@ mod tests {
                 model: "scribe_v3".into(),
                 language: Some("en".into()),
                 keyterms: keyterms.into_iter().map(String::from).collect(),
+                keyterm_origins: vec![],
                 vad: false,
+                native: Native::default(),
             },
             audio_hash: "a".repeat(64),
             duration: 12.5,
@@ -523,6 +736,16 @@ mod tests {
         };
         assert_eq!(submissions(dir, &plan, &recover)?.seconds, 4.);
         Ok(())
+    }
+
+    #[test]
+    fn rate_includes_the_keyterm_surcharge_and_request_minimum() {
+        let mut settings = sample_plan(vec!["term"; 100]).settings;
+        assert_eq!(settings.billable_seconds(5.), 6.);
+        settings.keyterms.push("term101".into());
+        assert_eq!(settings.billable_seconds(5.), 24.);
+        settings.native.multi_channel = Some(2);
+        assert_eq!(settings.billable_seconds(5.), 48.);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Admission, confirmations, and the last authorization check at the ASR submission boundary.
 use super::{
-    Job, Status, Worker, authorized, documents, json_args, metadata, source, storage_used,
-    unix_seconds,
+    Job, Status, Worker, authorized, documents, json_args, message_topic, metadata, source,
+    storage_used, unix_seconds,
 };
 use crate::{
     Artifact, StageEvents, store,
@@ -98,6 +98,9 @@ impl Worker<'_> {
         }
         let cfg = &self.cfg.telegram;
         let owner = cfg.owner_user_id == Some(user);
+        if cmd == "/swapvoices" {
+            return self.accept_swap(msg, id, epoch, raw);
+        }
         if cmd == "/budget" {
             if owner {
                 let spent = limits::spent(&self.dir.with_file_name("ledger.json"))?;
@@ -193,9 +196,7 @@ impl Worker<'_> {
         }
         let fingerprint = store::hash(&serde_json::to_vec(update)?);
         let message_id = msg["message_id"].as_i64();
-        let topic = msg["message_thread_id"]
-            .as_i64()
-            .filter(|id| *id > 0 && msg["is_topic_message"] == true);
+        let topic = message_topic(msg);
         let (key, url, document) = if let Some(attachment) = attachment {
             if !cfg.doc.enabled {
                 return Ok(());
@@ -229,7 +230,6 @@ impl Worker<'_> {
         if document.is_some() && jobs.iter().any(|(_, job)| job.last_event == fingerprint) {
             return Ok(());
         }
-        let active = |j: &Job| j.status == Status::Pending || j.waiting();
         let existing = path.try_exists()?;
         let mut job = if existing {
             let mut j: Job = store::read(&path)?;
@@ -301,12 +301,8 @@ impl Worker<'_> {
                 epoch,
                 status: Status::Pending,
                 stage: "download".into(),
-                sent: vec![],
-                metadata: None,
-                smaller: vec![],
                 message_id,
                 topic,
-                progress_id: None,
                 last_event: fingerprint,
                 requester: msg["from"]["username"]
                     .as_str()
@@ -315,29 +311,10 @@ impl Worker<'_> {
                     .chars()
                     .take(80)
                     .collect(),
-                title: String::new(),
-                filename: String::new(),
-                ticket: String::new(),
-                expires: 0,
-                confirmed: false,
-                approved_by: None,
-                quoted_usd: 0.0,
-                grant_revision: String::new(),
-                notice: None,
-                owner_notice: None,
-                cleanup_episode: None,
+                ..Job::default()
             }
         };
-        let n = jobs.iter().filter(|(_, j)| active(j)).count();
-        if n >= cfg.max_queued
-            || !owner
-                && cfg.max_pending_per_user > 0
-                && jobs
-                    .iter()
-                    .filter(|(_, j)| active(j) && j.user == job.user)
-                    .count()
-                    >= cfg.max_pending_per_user
-        {
+        if !can_queue(cfg, &jobs, job.user, owner) {
             let hint = if job.document.is_some() {
                 "Queue full. Repost the document later."
             } else {
@@ -364,6 +341,23 @@ impl Worker<'_> {
         store::save(&path, &job)?;
         self.announce(&path, &mut job)
     }
+}
+
+pub(super) fn can_queue(
+    cfg: &Config,
+    jobs: &[(std::path::PathBuf, Job)],
+    user: i64,
+    owner: bool,
+) -> bool {
+    let active = || {
+        jobs.iter()
+            .map(|(_, j)| j)
+            .filter(|j| j.status == Status::Pending || j.waiting())
+    };
+    active().count() < cfg.max_queued
+        && (owner
+            || cfg.max_pending_per_user == 0
+            || active().filter(|j| j.user == user).count() < cfg.max_pending_per_user)
 }
 
 pub(super) struct Delivery<'a, 'b> {
@@ -443,6 +437,10 @@ impl Delivery<'_, '_> {
     }
 }
 impl StageEvents for Delivery<'_, '_> {
+    fn casting(&mut self, baseline: Option<crate::edition::Baseline>) -> Result<()> {
+        self.job.casting = baseline;
+        store::save(self.path, self.job)
+    }
     fn progress(&mut self, stage: &str, index: usize, total: usize) {
         self.worker
             .progress
