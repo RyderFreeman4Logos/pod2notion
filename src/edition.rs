@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-#[derive(Clone, Copy, ValueEnum, Deserialize, Serialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Language {
     #[default]
@@ -59,6 +59,12 @@ pub struct Edition {
     /// Synthesize again, bypassing the md2audio turn cache
     #[arg(long, requires = "audio")]
     resynthesize: bool,
+    /// Synthesize only the alternate audio using the saved two-speaker casting in reverse
+    #[arg(long, requires = "audio", conflicts_with_all = [
+        "single_voice", "resynthesize", "retranslate", "retranscribe", "retry_unknown",
+        "recover_id", "republish", "stdout"
+    ])]
+    pub(crate) swap_voices: bool,
 }
 pub(crate) fn parse_voice_name(value: &str) -> Result<String, String> {
     let stem = value.strip_suffix(".mp3").unwrap_or(value);
@@ -222,10 +228,45 @@ struct Voice<'a> {
     voice: &'a str,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Baseline {
+    pub(crate) episode: String,
+    pub(crate) revision: u32,
+    pub(crate) generation: u32,
+    pub(crate) language: Language,
+    voices: [String; 2],
+    translation_digest: String,
+    dialogue_digest: String,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum AudioPlan {
-    SingleVoice { speech: String, voice: String },
-    MultiVoice { dialogue: String, config: String },
+    SingleVoice {
+        speech: String,
+        voice: String,
+    },
+    MultiVoice {
+        dialogue: String,
+        config: String,
+        swap_eligible: bool,
+    },
+}
+
+fn two_voices(config: &str) -> Option<[String; 2]> {
+    let root: toml::Value = toml::from_str(config).ok()?;
+    let speakers = root.get("speakers")?.as_table()?;
+    let voice = |label| speakers.get(label)?.get("voice")?.as_str();
+    let (first, second) = (voice("Voice1")?, voice("Voice2")?);
+    (speakers.len() == 2 && !first.eq_ignore_ascii_case(second))
+        .then(|| [first.to_owned(), second.to_owned()])
+}
+
+fn voice_config<'a>(names: impl Iterator<Item = &'a str>) -> Result<String> {
+    let speakers: BTreeMap<_, _> = names
+        .enumerate()
+        .map(|(i, voice)| (format!("Voice{}", i + 1), Voice { voice }))
+        .collect();
+    Ok(toml::to_string(&BTreeMap::from([("speakers", speakers)]))?)
 }
 
 fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
@@ -233,9 +274,9 @@ fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
         AudioPlan::SingleVoice { speech, voice } => {
             hash(&serde_json::to_vec(&("single-voice", speech, voice))?)
         }
-        AudioPlan::MultiVoice { dialogue, config } => {
-            hash(&serde_json::to_vec(&("multi-voice", dialogue, config))?)
-        }
+        AudioPlan::MultiVoice {
+            dialogue, config, ..
+        } => hash(&serde_json::to_vec(&("multi-voice", dialogue, config))?),
     };
     Ok(dir.join(format!("audio-{fingerprint}")))
 }
@@ -352,18 +393,16 @@ impl Edition {
             if pool.len() == 1 { "voice" } else { "voices" },
             lang.code()
         );
-        let mut speakers = BTreeMap::new();
-        for i in 0..count {
-            let voice = if let Some(voice) = pool.get(i) {
+        voice_config((0..count).map(|i| {
+            if let Some(voice) = pool.get(i) {
                 voice
             } else {
                 pool.iter()
                     .max_by_key(|v| hash(format!("{episode}\0{i}\0{v}").as_bytes()))
                     .unwrap()
-            };
-            speakers.insert(format!("Voice{}", i + 1), Voice { voice });
-        }
-        Ok(toml::to_string(&BTreeMap::from([("speakers", speakers)]))?)
+            }
+            .as_str()
+        }))
     }
 }
 
@@ -406,7 +445,9 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
                     .arg(&candidate)
                     .arg(&script);
             }
-            AudioPlan::MultiVoice { dialogue, config } => {
+            AudioPlan::MultiVoice {
+                dialogue, config, ..
+            } => {
                 let script = cache.join("dialogue.md");
                 let voices = cache.join("voices.toml");
                 atomic(&script, dialogue.as_bytes())?;
@@ -536,14 +577,10 @@ fn translate_canonical_document(
     render::render_translated_markdown(canonical_doc, lang.code(), "hymt", &entries)
 }
 
-fn build_audio_plan(
-    opt: &Edition,
-    rev: &Path,
-    dir: &Path,
+fn spoken_entries<'a>(
     canonical_doc: &render::ParsedDocument,
-    translated_doc: &render::ParsedDocument,
-    lang: Language,
-) -> Result<AudioPlan> {
+    translated_doc: &'a render::ParsedDocument,
+) -> Result<Vec<(&'a render::ParsedEntry, String)>> {
     ensure!(
         canonical_doc.entries.len() == translated_doc.entries.len()
             && canonical_doc
@@ -570,20 +607,14 @@ fn build_audio_plan(
         .collect();
     ensure!(!spoken_entries.is_empty(), "no spoken text to synthesize");
 
-    if opt.single_voice {
-        let voice = if opt.local_tts {
-            opt.voice.first().cloned().unwrap_or_else(|| "0".into())
-        } else {
-            opt.resolve_single_voice(dir, &translated_doc.episode, lang)?
-        };
-        let mut speech = String::new();
-        for (_, spoken) in &spoken_entries {
-            speech.push_str(spoken);
-            speech.push_str("\n\n");
-        }
-        return Ok(AudioPlan::SingleVoice { speech, voice });
-    }
+    Ok(spoken_entries)
+}
 
+fn multi_dialogue(
+    rev: &Path,
+    spoken_entries: &[(&render::ParsedEntry, String)],
+    fingerprint: &str,
+) -> Result<(String, usize, bool)> {
     let segs_path = rev.join("segments.json");
     let segs: Vec<render::Segment> = read(&segs_path).with_context(|| {
         format!(
@@ -593,7 +624,7 @@ fn build_audio_plan(
     })?;
     let actual_seg_fp = render::fingerprint(&segs)?;
     ensure!(
-        actual_seg_fp == translated_doc.segments_fingerprint,
+        actual_seg_fp == fingerprint,
         "diarization sidecar {} fingerprint mismatch; run `pod2notion render` to rebuild",
         segs_path.display()
     );
@@ -607,7 +638,9 @@ fn build_audio_plan(
 
     let mut speaker_map = BTreeMap::new();
     let mut dialogue = String::new();
-    for (tr, spoken) in &spoken_entries {
+    let mut scopes = BTreeSet::new();
+    let mut valid_speakers = true;
+    for (tr, spoken) in spoken_entries {
         let range = segs.get(tr.first_id - 1..tr.last_id).with_context(|| {
             format!(
                 "segment range S{:05}–S{:05} out of bounds for diarization sidecar",
@@ -622,13 +655,237 @@ fn build_audio_plan(
             tr.first_id,
             tr.last_id
         );
+        valid_speakers &= speaker.as_deref().is_some_and(|id| {
+            let (scope, anonymous) = id.split_once('-').unwrap_or(("", id));
+            scopes.insert(scope.to_owned());
+            anonymous
+                .strip_prefix("speaker_")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|digit| digit.is_ascii_digit()))
+        });
         // Internal anonymous labels keep provider IDs out of public Markdown and spoken prose.
         let next = speaker_map.len() + 1;
         let label = *speaker_map.entry(speaker.clone()).or_insert(next);
         dialogue.push_str(&format!("**Voice{label}:** {spoken}\n\n"));
     }
-    let config = opt.cast(dir, &translated_doc.episode, lang, speaker_map.len())?;
-    Ok(AudioPlan::MultiVoice { dialogue, config })
+    let count = speaker_map.len();
+    Ok((
+        dialogue,
+        count,
+        valid_speakers && scopes.len() == 1 && count == 2,
+    ))
+}
+
+fn build_audio_plan(
+    opt: &Edition,
+    rev: &Path,
+    dir: &Path,
+    canonical_doc: &render::ParsedDocument,
+    translated_doc: &render::ParsedDocument,
+    lang: Language,
+) -> Result<AudioPlan> {
+    let entries = spoken_entries(canonical_doc, translated_doc)?;
+    if opt.single_voice {
+        let voice = if opt.local_tts {
+            opt.voice.first().cloned().unwrap_or_else(|| "0".into())
+        } else {
+            opt.resolve_single_voice(dir, &translated_doc.episode, lang)?
+        };
+        let mut speech = String::new();
+        for (_, spoken) in entries {
+            speech.push_str(&spoken);
+            speech.push_str("\n\n");
+        }
+        return Ok(AudioPlan::SingleVoice { speech, voice });
+    }
+    let (dialogue, count, swap_eligible) =
+        multi_dialogue(rev, &entries, &translated_doc.segments_fingerprint)?;
+    let config = opt.cast(dir, &translated_doc.episode, lang, count)?;
+    Ok(AudioPlan::MultiVoice {
+        dialogue,
+        config,
+        swap_eligible,
+    })
+}
+
+fn verified_casting(dir: &Path, dialogue: &str, voices: &[String; 2]) -> Result<bool> {
+    let config = voice_config(voices.iter().map(String::as_str))?;
+    let plan = AudioPlan::MultiVoice {
+        dialogue: dialogue.into(),
+        config,
+        swap_eligible: true,
+    };
+    let root = audio_root(dir, &plan)?;
+    let cache = casting_attempt(&root)?;
+    let Some(cache) = cache else { return Ok(false) };
+    let sum: String = read(&cache.join("mp3.json"))?;
+    Ok(sum.len() == 64
+        && sum.bytes().all(|b| b.is_ascii_hexdigit())
+        && digest(&cache.join(format!("{sum}.mp3")))? == sum)
+}
+
+fn casting_attempt(root: &Path) -> Result<Option<PathBuf>> {
+    if !root.join("revision.json").is_file() {
+        return Ok(None);
+    }
+    let attempt: u32 = read(&root.join("revision.json"))?;
+    let dir = if attempt == 1 {
+        root.to_owned()
+    } else {
+        root.join(format!("a{attempt}"))
+    };
+    Ok(dir.join("mp3.json").is_file().then_some(dir))
+}
+
+fn legacy_voices(dir: &Path, dialogue: &str) -> Result<[String; 2]> {
+    let mut voices = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir()
+            || !entry.file_name().to_string_lossy().starts_with("audio-")
+        {
+            continue;
+        }
+        let Some(cache) = casting_attempt(&entry.path())? else {
+            continue;
+        };
+        if !cache.join("voices.toml").is_file()
+            || fs::read_to_string(cache.join("dialogue.md"))? != dialogue
+        {
+            continue;
+        }
+        let Some(pair) = two_voices(&fs::read_to_string(cache.join("voices.toml"))?) else {
+            continue;
+        };
+        if !verified_casting(dir, dialogue, &pair)? {
+            continue;
+        }
+        ensure!(
+            voices.as_ref().is_none_or(|old| old == &pair),
+            "multiple cached castings matched; specify the original two --voice values in order"
+        );
+        voices = Some(pair);
+    }
+    voices.context("no verified cached audio with two distinct voices")
+}
+
+pub(crate) fn swap_saved(
+    root: &Path,
+    id: &str,
+    lang: Language,
+    selected: &[String],
+    pin: Option<&Baseline>,
+    dest: &Path,
+) -> Result<PathBuf> {
+    let ep = crate::episode(root, id)?;
+    let _lock = lock(&ep)?;
+    let revision = match pin {
+        Some(pin) => pin.revision,
+        None => crate::revision(&ep)?,
+    };
+    let rev_name = format!("r{revision}");
+    let rev = ep.join(&rev_name);
+    let tr = rev.join("translations").join(lang.code());
+    let generation = match pin {
+        Some(pin) => pin.generation,
+        None => read(&tr.join("revision.json")).context("first generate translated audio")?,
+    };
+    let dir = tr.join(format!("t{generation}"));
+    let plan: crate::asr::Plan = read(&rev.join("plan.json"))?;
+    let asr_fp = crate::asr::source_fingerprint(&rev, &plan)?;
+    let seg_fp = render::fingerprint(&render::segments(crate::asr::replay(&rev, &plan)?)?)?;
+    let canonical = render::parse_canonical_markdown(
+        &fs::read_to_string(rev.join("transcript.original.md"))?,
+        id,
+        &rev_name,
+        &asr_fp,
+        &seg_fp,
+    )?;
+    let translated = fs::read_to_string(dir.join("transcript.md"))?;
+    let doc = render::parse_translated_markdown(
+        &translated,
+        id,
+        &rev_name,
+        &asr_fp,
+        &seg_fp,
+        lang.code(),
+    )?;
+    ensure!(
+        translated_matches_canonical(&canonical, &doc),
+        "cached translation does not match canonical transcript"
+    );
+    let expected = TranslationSource {
+        asr_fingerprint: asr_fp,
+        segments_fingerprint: seg_fp,
+    };
+    ensure!(
+        read::<TranslationSource>(&dir.join("source.json"))? == expected,
+        "cached translation provenance mismatch"
+    );
+    let (dialogue, _, eligible) = multi_dialogue(
+        &rev,
+        &spoken_entries(&canonical, &doc)?,
+        &doc.segments_fingerprint,
+    )?;
+    ensure!(
+        eligible,
+        "voice swap requires exactly two spoken anonymous speakers from one diarization scope"
+    );
+    let translation_digest = hash(translated.as_bytes());
+    let dialogue_digest = hash(dialogue.as_bytes());
+    let active = dir.join("active-casting.json");
+    let saved: Option<Baseline> = if pin.is_none() && selected.is_empty() && active.is_file() {
+        Some(
+            read::<Option<Baseline>>(&active)?
+                .context("the saved audio has no eligible distinct voice pair")?,
+        )
+    } else {
+        None
+    };
+    let pair = if let Some(pin) = pin.or(saved.as_ref()) {
+        ensure!(
+            pin.episode == id
+                && pin.language == lang
+                && pin.revision == revision
+                && pin.generation == generation
+                && pin.translation_digest == translation_digest
+                && pin.dialogue_digest == dialogue_digest,
+            "saved casting disagrees with the cached translation"
+        );
+        pin.voices.clone()
+    } else if selected.is_empty() {
+        legacy_voices(&dir, &dialogue)?
+    } else {
+        selected
+            .try_into()
+            .map(|[a, b]: &[String; 2]| [a.clone(), b.clone()])
+            .map_err(|_| anyhow::anyhow!("specify exactly two original --voice values in order"))?
+    };
+    ensure!(
+        !pair[0].eq_ignore_ascii_case(&pair[1]),
+        "voice swap requires two distinct voices"
+    );
+    ensure!(
+        verified_casting(&dir, &dialogue, &pair)?,
+        "the original casting does not have verified cached audio"
+    );
+    let config = voice_config(pair.iter().rev().map(String::as_str))?;
+    let plan = AudioPlan::MultiVoice {
+        dialogue,
+        config,
+        swap_eligible: false,
+    };
+    let meta: media::Metadata = read(&ep.join("metadata.json"))?;
+    let mp3 = dest.join(format!("{}.{}.swapped.mp3", meta.filename(), lang.code()));
+    fs::create_dir_all(dest)?;
+    audio(&dir.join("swapped"), &plan, &Edition::default(), &mp3)?;
+    Ok(mp3)
+}
+
+pub(crate) fn swap_cli(root: &Path, id: &str, options: &Edition, dest: &Path) -> Result<PathBuf> {
+    let lang = options
+        .translate
+        .context("voice swap requires --translate")?;
+    swap_saved(root, id, lang, &options.voice, None, dest)
 }
 
 pub fn generate(
@@ -752,6 +1009,33 @@ pub fn generate(
         let plan = build_audio_plan(opt, rev, &dir, &canonical_doc, &translated_doc, lang)?;
         let mp3 = dest.join(format!("{filename}.mp3"));
         audio(&dir, &plan, opt, &mp3)?;
+        let baseline = match &plan {
+            AudioPlan::MultiVoice {
+                dialogue,
+                config,
+                swap_eligible: true,
+            } => {
+                let revision = source
+                    .revision
+                    .strip_prefix('r')
+                    .context("invalid revision")?
+                    .parse()?;
+                two_voices(config).map(|voices| Baseline {
+                    episode: source.episode.into(),
+                    revision,
+                    generation,
+                    language: lang,
+                    voices,
+                    translation_digest: hash(saved_translated_md.as_bytes()),
+                    dialogue_digest: hash(dialogue.as_bytes()),
+                })
+            }
+            _ => None,
+        };
+        save(&dir.join("active-casting.json"), &baseline)?;
+        if let Some(callback) = stages.0.as_mut() {
+            callback.casting(baseline)?;
+        }
         stages.ready(
             source.episode,
             &format!("{}/t{generation}", source.revision),
@@ -917,6 +1201,7 @@ mod tests {
             uploader: Some("Host".into()),
             upload_date: Some("20261201".into()),
             description: None,
+            tags: None,
             chapters: None,
             duration: None,
         };
@@ -1099,7 +1384,9 @@ mod tests {
             Language::Zh,
         )?;
         match multi_plan {
-            AudioPlan::MultiVoice { dialogue, config } => {
+            AudioPlan::MultiVoice {
+                dialogue, config, ..
+            } => {
                 assert_eq!(
                     dialogue,
                     "**Voice1:** ZH:Opening note.\n\n\

@@ -25,6 +25,8 @@ pub struct Metadata {
     pub upload_date: Option<String>,
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapters: Option<Vec<Chapter>>,
@@ -334,8 +336,38 @@ pub fn provider_format(path: &Path) -> bool {
         )
     )
 }
-pub fn parts(audio: &Audio, source: &Path, vad: bool) -> Result<Vec<Part>> {
-    let needs_split = audio.duration > 15. * 3600. || audio.bytes >= 5_000_000_000;
+pub fn verify_channels(source: &Path, channel_count: Option<u8>) -> Result<()> {
+    let Some(channels) = channel_count else {
+        return Ok(());
+    };
+    let output = checked(
+        audio_input("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=channels",
+                "-of",
+                "json",
+            ])
+            .arg(source),
+    )?;
+    let info: Value = serde_json::from_slice(&output.stdout)?;
+    let measured = info["streams"][0]["channels"]
+        .as_u64()
+        .context("missing audio channel count")?;
+    ensure!(
+        measured == u64::from(channels),
+        "expected {channels} isolated channels, found {measured}"
+    );
+    Ok(())
+}
+
+pub fn parts(audio: &Audio, source: &Path, vad: bool, channels: Option<u8>) -> Result<Vec<Part>> {
+    let duration_limit = channels.map_or(54_000., |n| 53_999. / f64::from(n));
+    let needs_split = audio.duration > duration_limit || audio.bytes >= 5_000_000_000;
     let removed = if vad {
         silences(source, audio.duration)?
     } else {
@@ -363,7 +395,7 @@ pub fn parts(audio: &Audio, source: &Path, vad: bool) -> Result<Vec<Part>> {
             .context("sample rate")?
             .parse()?;
         let channels = stream["channels"].as_u64().context("audio channels")?;
-        (audio.duration / 54000.)
+        (audio.duration / duration_limit)
             .max(audio.bytes as f64 / 4_999_999_999.)
             .max(audio.duration * rate * channels as f64 * 4. / 2_500_000_000.)
             .ceil()
@@ -647,7 +679,7 @@ echo '{"id":"1","extractor_key":"Fixture","filepath":"source.wav"}'
             duration: probe(&source)?,
             hash: String::new(),
         };
-        let plan = parts(&audio, &source, true)?;
+        let plan = parts(&audio, &source, true, None)?;
         assert_eq!(plan.len(), 1);
         let p = &plan[0];
         assert_eq!(p.kept.len(), 2);

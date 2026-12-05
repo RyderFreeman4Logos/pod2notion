@@ -45,7 +45,7 @@ pub struct Config {
     max_pending_per_user: usize,
     confirm_over_secs: u64,
     daily_budget_usd: f64,
-    asr_usd_per_hour: f64,
+    pub(crate) asr_usd_per_hour: f64,
     allowed_users: Vec<i64>,
     allowed_chats: Vec<i64>,
     max_queued: usize,

@@ -3,6 +3,7 @@ mod control;
 pub(super) mod documents;
 mod metadata;
 mod progress;
+mod swap;
 use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
 use anyhow::{Context, Result, ensure};
@@ -20,8 +21,9 @@ use std::{
 };
 use url::Url;
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 enum Status {
+    #[default]
     Pending,
     AwaitingConfirm,
     AwaitingOwnerApproval,
@@ -36,7 +38,7 @@ struct Sent {
     filename: String,
     delivered: bool,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct Job {
     chat: i64,
     user: i64,
@@ -51,6 +53,12 @@ struct Job {
     sent: Vec<Sent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<metadata::DeliveryState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    casting: Option<crate::edition::Baseline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cast_messages: Vec<swap::CastMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    swap: Option<crate::edition::Baseline>,
     smaller: Vec<Artifact>,
     #[serde(default)]
     message_id: Option<i64>,
@@ -226,6 +234,12 @@ fn reply_parameters(id: i64) -> Value {
     json!({"message_id":id, "allow_sending_without_reply":true})
 }
 
+fn message_topic(msg: &Value) -> Option<i64> {
+    msg["message_thread_id"]
+        .as_i64()
+        .filter(|id| *id > 0 && msg["is_topic_message"] == true)
+}
+
 impl Job {
     fn reply(&self) -> Option<i64> {
         self.message_id.filter(|_| self.chat < 0)
@@ -280,7 +294,7 @@ impl Bot {
         caption: &str,
         budget: u64,
         reuse: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<i64>)> {
         let (chat, reply, topic) = target;
         let (file, filename) = attachment;
         let (method, field) = if audio {
@@ -343,7 +357,12 @@ impl Bot {
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 1024)
             .context("missing Telegram file ID")?;
-        Ok(id.to_owned())
+        let message_id = if message_topic(&msg) == topic {
+            msg["message_id"].as_i64().filter(|id| *id > 0)
+        } else {
+            None
+        };
+        Ok((id.to_owned(), message_id))
     }
 }
 
@@ -403,6 +422,9 @@ impl Worker<'_> {
             "artifact outside delivery source"
         );
         let is_audio = matches!(kind, Artifact::OriginalAudio | Artifact::Speech);
+        let swapped = job.swap.is_some();
+        let lang = job.swap.as_ref().map_or(cfg.language, |pin| pin.language);
+        let variant_suffix = if swapped { ".swapped" } else { "" };
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
             let smaller = job.smaller.contains(&kind);
@@ -425,7 +447,7 @@ impl Worker<'_> {
                     .map_or(label, |(_, revision)| revision);
                 let variant = match kind {
                     Artifact::OriginalAudio => format!("{revision}-original"),
-                    _ => format!("{revision}-speech-{}", cfg.language.code()),
+                    _ => format!("{revision}-speech-{}{variant_suffix}", lang.code()),
                 };
                 let title = if kind == Artifact::OriginalAudio {
                     &job.filename
@@ -446,7 +468,8 @@ impl Worker<'_> {
             }
             let mut resize = false;
             for (index, part) in parts.iter().enumerate() {
-                let caption = format!("{label} {kind:?} ({}/{})", index + 1, parts.len());
+                let edition = if swapped { " · Swapped voices" } else { "" };
+                let caption = format!("{label} {kind:?} ({}/{}){edition}", index + 1, parts.len());
                 let variant =
                     store::hash(format!("{caption}\0{}", store::digest(part)?).as_bytes());
                 let full = job.sent.len() >= 4096;
@@ -455,6 +478,14 @@ impl Worker<'_> {
                     continue;
                 }
                 ensure!(!full || stored.is_some(), "job receipt limit reached");
+                let casting = job
+                    .casting
+                    .as_ref()
+                    .filter(|_| kind == Artifact::Speech && !swapped);
+                ensure!(
+                    casting.is_none() || job.cast_messages.len() < 4096,
+                    "casting receipt limit reached"
+                );
                 self.progress
                     .set(format!("Sending {kind:?} ({}/{})", index + 1, parts.len()));
                 let ext = part
@@ -464,7 +495,7 @@ impl Worker<'_> {
                 let language = if job.document.is_none()
                     && matches!(kind, Artifact::Translation | Artifact::Speech)
                 {
-                    format!(".{}", cfg.language.code())
+                    format!(".{}{variant_suffix}", lang.code())
                 } else {
                     String::new()
                 };
@@ -486,7 +517,16 @@ impl Worker<'_> {
                         .map(|s| s.file_id.as_str()),
                 );
                 match id {
-                    Ok(id) => {
+                    Ok((id, message_id)) => {
+                        if let Some(casting) = casting {
+                            let message_id =
+                                message_id.context("missing Telegram casting message ID")?;
+                            job.cast_messages.push(swap::CastMessage::new(
+                                message_id,
+                                job.topic,
+                                casting.clone(),
+                            ));
+                        }
                         if let Some(s) = stored {
                             s.file_id = id;
                             s.filename = filename;
@@ -521,6 +561,7 @@ impl Worker<'_> {
             }
         }
         job.stage = match kind {
+            _ if swapped => "completion",
             _ if job.document.is_some() => "document processing",
             Artifact::OriginalAudio => "ASR",
             Artifact::Transcript => "translation",
@@ -538,6 +579,9 @@ impl Worker<'_> {
         store::save(path, job)?;
         if let Some(document) = job.document.clone() {
             return self.process_document(path, job, &document);
+        }
+        if let Some(pin) = job.swap.clone() {
+            return self.process_swap(path, job, &pin);
         }
         let downloader = cfg.restricted_downloader.as_deref();
         let url = source(&job.url, downloader.is_some())?;
@@ -610,7 +654,7 @@ impl Worker<'_> {
     }
     fn notices(&self, path: &Path, job: &mut Job) -> Result<()> {
         if let Some(msg) = job.notice.clone() {
-            let text = if job.status == Status::Done && !self.publish(job) {
+            let text = if job.status == Status::Done && job.swap.is_none() && !self.publish(job) {
                 "Completed."
             } else {
                 &msg
@@ -713,6 +757,8 @@ impl Worker<'_> {
                             "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it."
                         } else if job.document.is_some() {
                             "Check the operator log, then repost the document with the same caption to retry."
+                        } else if job.swap.is_some() {
+                            "Check the operator log and reply to the original translated audio with /swapvoices to resume."
                         } else if job.stage == "episode metadata" && metadata::pending(&job) {
                             "If the metadata message arrived, reply to it with /resume URL. Otherwise use /resend URL for a fresh set of messages and attachments."
                         } else if job.stage == "episode metadata" {

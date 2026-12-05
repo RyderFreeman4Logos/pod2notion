@@ -71,6 +71,12 @@ pod2notion doctor
 
 默认使用批量模型 `scribe_v3`，自动识别语言，返回词级时间、说话人 ID 及音频事件。可以通过 `--language en`、`--model` 或重复的 `--keyterms TERM` 指定参数。Keyterms 会产生额外费用。说话人标签来自模型，不代表身份已经核实。[ElevenLabs 批量接口](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
 
+需要调节识别时，可以指定 `--num-speakers 2` 或 `--diarization-threshold 0.22`，以及 `--seed` 和 `--temperature`。Scribe v3 还支持重复指定 `--secondary-language-code zh`（需同时给出主语言）和 `--numbers-format digits|words`。数字格式是呈现选项。命令参数和配置文件的 `[asr]` 示例适用于新版本，Telegram 也会读取此配置。已有节目需要显式 `--retranscribe` 才能更改该次请求的参数。
+
+只有各频道确实独立录制不同说话人时使用 `--multi-channel 2`（支持 2–5 个声道）。会验证输入声道数，并保留重叠发言的时间。模型按实际声道分开收费，普通混音继续使用默认请求。用 `--asr-preview` 查看待提交时长和价格估算，查看新设置时可以同时加 `--retranscribe`。预览可能准备本地音频。 [ElevenLabs 多声道文档](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/batch/multichannel-transcription)
+
+`--context-keyterms` 启用本地术语筛选。候选来自缓存的标题、简介、标签和章节。`--keyterm-glossary FILE` 可重复指定每行一个术语的 UTF-8 文件，只加入与节目内容匹配的条目。`--keyterm-limit` 默认是 20。手动指定的 `--keyterms TERM` 或配置中的 `keyterms` 优先。用 `--asr-preview` 查看实际列表和来源。术语会保存在 ASR 计划里，修改后要用 `--retranscribe` 创建新版本。有术语的请求按基础价格加 20%，超过 100 个术语时每次请求至少按 20 秒计费。已有记录可继续离线重放。 [ElevenLabs Keyterm prompting](https://elevenlabs.io/docs/api-reference/speech-to-text/convert)
+
 ## 转录、恢复与重放
 
 ```sh
@@ -98,6 +104,22 @@ Markdown 与 Notion 默认输出 `compact-v3`，译文使用 `translated-v2`。�
 `render` 只读取本地元数据、请求计划及原始 ASR 响应，校验 BLAKE3，然后重新生成文件。移除派生的 Markdown、字幕或 segments.json 后也可重放。它无需账号、网络、源音频或任何外部程序。`--stdout` 输出所选格式的纯正文。生成目录中同名导出会被替换，人工修改请另存。
 
 `pod2notion quality "$episode"` 从同一份原始响应离线生成 `rN/quality.json`。`--revision` 可指定已缓存的版本，`--index 20` 输出最多 20 行按段号索引的复核线索。报告记录原始词序、映射后的时间、段号、两种指纹和 logprob 的可用范围。疑似低置信词、数字、否定词等词形，以及较长的间隔，只作为人工复核候选。旧响应缺少类型或 logprob 时会计入覆盖统计。
+
+### 二次转录复核
+
+`second-pass` 使用当前 ASR 版本对应的缓存原始音频。按原始时间挑出低置信词、数字、否定词、术语形态和可能遗漏的间隔。可用 `--segment S00123` 补充段号，或配合 `--only-segments` 只复核指定段落。默认最多 6 段、合计 60 秒，每段上限 30 秒。预览会列出实际区间、理由、模型和费用上限。
+
+```bash
+pod2notion second-pass "$episode" --local-cli /path/to/adapter --local-model model@revision
+pod2notion second-pass "$episode" --local-cli /path/to/adapter --local-model model@revision \
+  --apply PREVIEW_ID --stdout | your-review-tool
+```
+
+本地可执行程序只收到一个 FLAC 路径，返回 JSON `{"text":"…","words":[{"text":"…","start":0.2,"end":0.4,"logprob":-0.1}]}`。词列表、相对于片段的起止时间和 logprob 可省略。请在模型或配置更新后同步更新 `--local-model`。可参考 [本地 Whisper 适配器](benchmarks/whisper_window.py)。
+
+使用 ElevenLabs 时把本地选项换成 `--cloud-model scribe_v3`。显式执行还须提供 `--max-usd`，上限按完整预览计入已提交片段。每次提交单独落盘。重新运行相同预览会复用已完成响应，未知结果会停住。拿到提供方转录 ID 后可用 `--apply PREVIEW_ID --recover-id REQUEST_KEY=PROVIDER_ID` 取回该区间，之后继续执行。该命令从 CLI 手动触发，预算由本次显式限额控制。
+
+完整报告保存在原版本的 `second-pass/` 下，含两份词证据、原始段号和时间、差异及响应哈希。`--stdout` 输出紧凑的差异 JSON。差异可供人工复核，两次结果一致也可能同时识别错。原转录和字幕保持原样。
 
 默认阈值 `--logprob-cutoff -0.4` 接近本机现存 Scribe v3 响应的词 logprob 第 1 百分位。词形线索会命中高置信的词，且可能漏掉真正的识别错误。此阈值尚无带音频真值的 Scribe 样本可估计精确率和召回率。`--gap-seconds` 默认 5 秒，仅计入提交给 ASR 的音频。报告不改变默认转录稿或触发新请求。[ElevenLabs 响应示例](https://elevenlabs.io/docs/api-reference/speech-to-text/get/)
 
@@ -218,7 +240,11 @@ Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。扫描
 
 在已授权的 Telegram 私聊或群里发送文档即可使用同一流程。空说明默认交付译文和译文音频；说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。文档与节目共用一条队列，文档不计 ASR 费用。发送失败后重发同一文档并使用同一说明，可接着交付剩余附件。托管 Bot API 的输入文件默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
 
+Run `pod2notion "$url" --translate zh --audio --swap-voices` to export `.zh.swapped.mp3` from a saved translation and casting. When selecting among earlier castings, specify the two original `--voice` values in their original order. The command requires two distinct anonymous speakers with a verified audio cache. It works after the source audio has been cleaned up.
+
 ## Telegram transport
+
+For an episode with two verified anonymous speakers and distinct voices, reply to a translated audio attachment, any of its parts, or the bot's completion message with `/swapvoices`. In groups you can address `/swapvoices@YourBot`. The bot uses the voices assigned to that delivery and sends only the alternate audio. Reply again to the original attachment to continue a failed send. Audio sent before casting receipts were introduced can be swapped from the CLI, or after a new Telegram delivery.
 
 After admission and any required cost confirmation, the bot sends the full cached title and description before the episode attachments. Long metadata arrives in numbered text messages in the request's topic. If Telegram would rewrite a character, the bot labels the affected field and uses reversible `\u{...}` escapes and `\\` for a literal backslash. Confirmed metadata is skipped on `/resume URL`. If the response was lost and the text arrived, reply to that metadata message with `/resume URL` to record the delivery. Use `/resend URL` to send a fresh copy of the metadata and attachments.
 

@@ -2,10 +2,12 @@ mod asr;
 mod doc;
 mod edition;
 mod filename;
+mod keyterms;
 mod media;
 mod notion;
 mod quality;
 mod render;
+mod second_pass;
 mod store;
 #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
 mod telegram;
@@ -82,6 +84,14 @@ enum Action {
         #[command(flatten)]
         options: quality::Options,
     },
+    /// Preview or run selective second-pass ASR using cached source audio
+    SecondPass {
+        episode: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[command(flatten)]
+        options: second_pass::Options,
+    },
     Status {
         episode: String,
     },
@@ -110,8 +120,15 @@ struct Run {
     model: Option<String>,
     #[arg(long)]
     language: Option<String>,
+    #[command(flatten)]
+    native_asr: asr::Native,
+    /// Print the planned settings, billable duration and cost estimate without submitting ASR
+    #[arg(long, conflicts_with_all = ["retry_unknown", "recover_id", "republish", "swap_voices"])]
+    asr_preview: bool,
     #[arg(long="keyterms",value_name="TERM",action=clap::ArgAction::Append)]
     keyterms: Vec<String>,
+    #[command(flatten)]
+    contextual_keyterms: keyterms::Options,
     #[arg(long)]
     no_notion: bool,
     /// Remove only sustained near-digital silence, retaining 1.5 s margins
@@ -159,8 +176,12 @@ struct Config {
     _telegram: Option<serde::de::IgnoredAny>,
     model: Option<String>,
     language: Option<String>,
+    #[serde(default)]
+    asr: asr::Native,
     retain_audio: Option<bool>,
     keyterms: Option<Vec<String>>,
+    #[serde(default)]
+    contextual_keyterms: keyterms::Options,
     parent: Option<String>,
     data_dir: Option<PathBuf>,
 }
@@ -182,12 +203,11 @@ fn episode(root: &Path, id: &str) -> Result<PathBuf> {
 fn locate(root: &Path, url: &str) -> Result<String> {
     locate_with(root, url, None)
 }
-fn locate_with(root: &Path, url: &str, downloader: Option<&Path>) -> Result<String> {
-    let norm = url_norm::canonicalize_url(url)?;
+fn locate_cached(root: &Path, url: &str, norm: &url_norm::CanonicalUrl) -> Result<Option<String>> {
     let urls_dir = root.join("urls");
     let canonical_alias = urls_dir.join(hash(norm.canonical.as_bytes()));
     if canonical_alias.exists() {
-        return read(&canonical_alias);
+        return Ok(Some(read(&canonical_alias)?));
     }
     if url != norm.canonical {
         let raw_alias = urls_dir.join(hash(url.as_bytes()));
@@ -201,7 +221,7 @@ fn locate_with(root: &Path, url: &str, downloader: Option<&Path>) -> Result<Stri
             {
                 save(&canonical_alias, &id)?;
             }
-            return Ok(id);
+            return Ok(Some(id));
         }
     }
     if let Some(known_id) = &norm.known_episode_key
@@ -212,7 +232,14 @@ fn locate_with(root: &Path, url: &str, downloader: Option<&Path>) -> Result<Stri
             .exists()
     {
         save(&canonical_alias, known_id)?;
-        return Ok(known_id.clone());
+        return Ok(Some(known_id.clone()));
+    }
+    Ok(None)
+}
+fn locate_with(root: &Path, url: &str, downloader: Option<&Path>) -> Result<String> {
+    let norm = url_norm::canonicalize_url(url)?;
+    if let Some(id) = locate_cached(root, url, &norm)? {
+        return Ok(id);
     }
     let m = media::discover(&norm.fetch, downloader)?;
     let id = m.key();
@@ -221,6 +248,8 @@ fn locate_with(root: &Path, url: &str, downloader: Option<&Path>) -> Result<Stri
     if !ep.join("metadata.json").exists() {
         save(&ep.join("metadata.json"), &m)?;
     }
+    let urls_dir = root.join("urls");
+    let canonical_alias = urls_dir.join(hash(norm.canonical.as_bytes()));
     save(&canonical_alias, &id)?;
     if let Ok(webpage_norm) = url_norm::canonicalize_url(&m.webpage_url)
         && webpage_norm.canonical != norm.canonical
@@ -328,6 +357,9 @@ enum Artifact {
 pub(crate) trait StageEvents {
     fn progress(&mut self, stage: &str, index: usize, total: usize);
     fn ready(&mut self, episode: &str, revision: &str, kind: Artifact, path: &Path) -> Result<()>;
+    fn casting(&mut self, _: Option<edition::Baseline>) -> Result<()> {
+        Ok(())
+    }
     /// Estimate approval using episode duration and the audio still requiring new submissions.
     fn preflight(
         &mut self,
@@ -352,6 +384,11 @@ impl Stages<'_> {
 }
 
 fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
+    if r.edition.swap_voices {
+        let path = edition::swap_cli(root, id, &r.edition, &r.export.output_dir)?;
+        println!("{}", path.display());
+        return Ok(());
+    }
     let output = process_stages(root, id, r, cfg, &mut Stages::default())?;
     if r.export.stdout {
         write_stdout(output.as_bytes())
@@ -359,6 +396,15 @@ fn process(root: &Path, id: &str, r: &Run, cfg: &Config) -> Result<()> {
         writeln!(io::stdout().lock(), "{output}")?;
         Ok(())
     }
+}
+fn process_url(root: &Path, url: &str, run: &Run, cfg: &Config) -> Result<()> {
+    let id = if run.edition.swap_voices {
+        locate_cached(root, url, &url_norm::canonicalize_url(url)?)?
+            .context("no cached episode for voice swap")?
+    } else {
+        locate(root, url)?
+    };
+    process(root, &id, run, cfg)
 }
 fn destination(ep: &Path, r: &Run, cfg: &Config) -> Result<Option<String>> {
     let dest = ep.join("destination.json");
@@ -401,7 +447,7 @@ fn process_stages(
         meta.webpage_url = url.clone();
     }
     let defer_publication = stages.0.is_some();
-    let parent = if r.no_notion || defer_publication {
+    let parent = if r.no_notion || defer_publication || r.asr_preview {
         None
     } else {
         destination(&ep, r, cfg)?
@@ -415,56 +461,110 @@ fn process_stages(
     };
     let rev_name = format!("r{number}");
     let dir = ep.join(&rev_name);
-    fs::create_dir_all(&dir)?;
+    if !r.asr_preview {
+        fs::create_dir_all(&dir)?;
+    }
     let plan_path = dir.join("plan.json");
     ensure!(
         old != number || plan_path.exists(),
         "active revision has lost its ASR plan"
     );
     let had_plan = plan_path.try_exists()?;
+    let contextual = r.contextual_keyterms.or(&cfg.contextual_keyterms);
     let plan: Plan = if had_plan {
         let p: Plan = read(&plan_path)?;
+        let same_context = if r.contextual_keyterms.explicit()
+            && r.keyterms.is_empty()
+            && cfg.keyterms.is_none()
+        {
+            keyterms::select(&meta, &contextual)? == p.settings.keyterm_origins
+        } else {
+            true
+        };
         ensure!(
             r.model.as_ref().is_none_or(|s| s == &p.settings.model)
                 && r.language
                     .as_ref()
                     .is_none_or(|s| Some(s) == p.settings.language.as_ref())
                 && (!r.vad || p.settings.vad)
-                && (r.keyterms.is_empty() || r.keyterms == p.settings.keyterms),
+                && (r.keyterms.is_empty() || r.keyterms == p.settings.keyterms)
+                && r.native_asr.or(&p.settings.native) == p.settings.native
+                && same_context,
             "cached request settings differ; --retranscribe starts a separate billable revision"
         );
         p
     } else {
+        let model = r
+            .model
+            .clone()
+            .or(cfg.model.clone())
+            .unwrap_or_else(|| "scribe_v3".into());
+        let manual = if r.keyterms.is_empty() {
+            cfg.keyterms.as_deref().map(|terms| (terms, "config"))
+        } else {
+            Some((r.keyterms.as_slice(), "cli"))
+        };
+        let origins = if let Some((terms, source)) = manual {
+            terms
+                .iter()
+                .map(|term| keyterms::Origin {
+                    term: term.clone(),
+                    sources: vec![source.into()],
+                })
+                .collect()
+        } else {
+            if contextual.enabled {
+                keyterms::validate_model(&model)?;
+            }
+            keyterms::select(&meta, &contextual)?
+        };
+        let settings = Settings {
+            vad: r.vad,
+            model,
+            language: r.language.clone().or(cfg.language.clone()),
+            keyterms: origins.iter().map(|origin| origin.term.clone()).collect(),
+            keyterm_origins: origins,
+            native: r.native_asr.or(&cfg.asr),
+        };
+        settings
+            .native
+            .validate(&settings.model, settings.language.as_deref())?;
+        keyterms::validate(&settings.model, &settings.keyterms)?;
         if let Some(events) = &mut stages.0
             && r.recover_id.is_none()
             && let Some(duration) = meta.duration.filter(|d| d.is_finite() && *d > 0.)
         {
-            events.preflight(id, &rev_name, duration, duration)?;
+            events.preflight(id, &rev_name, duration, settings.billable_seconds(duration))?;
         }
         let audio = media::download(&ep, &meta, r.download_limit, r.downloader.as_deref())?;
-        let settings = Settings {
-            vad: r.vad,
-            model: r
-                .model
-                .clone()
-                .or(cfg.model.clone())
-                .unwrap_or_else(|| "scribe_v3".into()),
-            language: r.language.clone().or(cfg.language.clone()),
-            keyterms: if r.keyterms.is_empty() {
-                cfg.keyterms.clone().unwrap_or_default()
-            } else {
-                r.keyterms.clone()
-            },
-        };
+        let source = ep.join(&audio.file);
+        let channels = settings.native.multi_channel;
+        media::verify_channels(&source, channels)?;
         let p = Plan {
-            parts: media::parts(&audio, &ep.join(&audio.file), r.vad)?,
+            parts: media::parts(&audio, &source, r.vad, channels)?,
             duration: audio.duration,
             audio_hash: audio.hash,
             settings,
         };
-        save(&plan_path, &p)?;
+        if !r.asr_preview {
+            save(&plan_path, &p)?;
+        }
         p
     };
+    if r.asr_preview {
+        let estimate = asr::submissions(&dir, &plan, r)?;
+        let seconds = estimate.seconds;
+        #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+        let rate = cfg.telegram.asr_usd_per_hour;
+        #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
+        let rate = 0.20;
+        return Ok(serde_json::to_string_pretty(&json!({
+            "episode": id, "revision": rev_name, "settings": plan.settings,
+            "duration_seconds": plan.duration, "remaining_billable_seconds": seconds,
+            "remaining_audio_seconds": estimate.audio_seconds,
+            "estimated_usd": seconds / 3600. * rate, "base_usd_per_hour": rate,
+        }))?);
+    }
     save(&current, &number)?;
     let complete = asr::checkpoints(&dir, &plan)?.0 == plan.parts.len();
     if !complete {
@@ -515,7 +615,15 @@ fn process_stages(
             &ep.join(&audio.file),
         )?;
         if !complete {
-            asr::transcribe(&dir, estimate, &audio, &plan, (id, &rev_name), r, stages)?;
+            asr::transcribe(
+                &dir,
+                estimate,
+                (&audio, &ep.join(&audio.file)),
+                &plan,
+                (id, &rev_name),
+                r,
+                stages,
+            )?;
         }
     }
     if complete {
@@ -691,7 +799,7 @@ fn run() -> Result<()> {
         ),
         Action::Ingest { url, batch, run } => {
             if let Some(url) = url {
-                process(&root, &locate(&root, &url)?, &run, &cfg)
+                process_url(&root, &url, &run, &cfg)
             } else {
                 let text = fs::read_to_string(batch.context("expected --batch or URL")?)?;
                 for url in text
@@ -699,7 +807,7 @@ fn run() -> Result<()> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && !s.starts_with('#'))
                 {
-                    process(&root, &locate(&root, url)?, &run, &cfg)?;
+                    process_url(&root, url, &run, &cfg)?;
                 }
                 Ok(())
             }
@@ -761,6 +869,23 @@ fn run() -> Result<()> {
                 options,
                 &mut io::stdout().lock(),
             )
+        }
+        Action::SecondPass {
+            episode: id,
+            revision: version,
+            options,
+        } => {
+            let ep = episode(&root, &id)?;
+            let _lock = lock(&ep)?;
+            let num = match version {
+                Some(n) => n,
+                None => revision(&ep)?,
+            };
+            #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+            let rate = cfg.telegram.asr_usd_per_hour;
+            #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
+            let rate = 0.20;
+            second_pass::run(&ep, &id, num, options, rate)
         }
         Action::Status { episode: id } => {
             let ep = episode(&root, &id)?;
@@ -871,6 +996,7 @@ mod tests {
             uploader: Some("Host".into()),
             upload_date: Some("20261201".into()),
             description: None,
+            tags: None,
             chapters: None,
             duration: None,
         };

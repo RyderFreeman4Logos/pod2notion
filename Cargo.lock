@@ -415,6 +415,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "icu_normalizer",
  "serde",
  "serde_json",
  "tempfile",

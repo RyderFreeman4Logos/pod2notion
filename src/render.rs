@@ -61,16 +61,40 @@ pub struct Response {
     pub text: String,
     words: Vec<Word>,
 }
+impl Response {
+    pub(crate) fn with_channels(mut self, count: Option<u8>) -> Result<Self> {
+        let Some(count) = count else { return Ok(self) };
+        let mut prev = 0.;
+        for word in &mut self.words {
+            if word.text.trim().is_empty() {
+                continue;
+            }
+            let channel = word
+                .channel_index
+                .as_ref()
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&n| n < u64::from(count))
+                .context("missing or invalid channel index in combined ASR response")?;
+            let start = word.start.context("multichannel word has no timestamp")?;
+            ensure!(start >= prev, "combined ASR words are out of time order");
+            prev = start;
+            word.speaker_id = Some(format!("channel_{channel}"));
+        }
+        Ok(self)
+    }
+}
 #[derive(Deserialize)]
 pub(crate) struct Word {
     pub(crate) text: String,
     start: Option<f64>,
     end: Option<f64>,
     speaker_id: Option<String>,
+    channel_index: Option<serde_json::Value>,
     #[serde(rename = "type")]
     pub(crate) kind: Option<serde_json::Value>,
     pub(crate) logprob: Option<serde_json::Value>,
 }
+#[derive(Clone, Copy)]
 pub(crate) struct WordPosition {
     pub(crate) id: usize,
     pub(crate) start: f64,
@@ -799,7 +823,7 @@ fn is_valid_fingerprint(s: &str) -> bool {
     };
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
-fn parse_segment_id(s: &str) -> Result<usize> {
+pub(crate) fn parse_segment_id(s: &str) -> Result<usize> {
     let digits = s
         .strip_prefix('S')
         .with_context(|| format!("invalid segment ID {s}"))?;
@@ -2008,6 +2032,7 @@ mod tests {
             uploader: Some("Host".into()),
             upload_date: Some("20261201".into()),
             description: None,
+            tags: None,
             chapters: None,
         }
     }

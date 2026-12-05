@@ -120,11 +120,35 @@ if tool == "ffmpeg":
     Path(args[-1]).write_bytes(b"mock flac chunk")
     sys.exit(0)
 if tool == "elevenlabs":
+    if args[:3] == ["speech-to-text", "transcripts", "get"] and (root/"second-pass-fixture").exists():
+        assert args[-1] == "transcript-fixture"
+        reply(dict(text="", words=[]))
     if "--dry-run" in args:
         sys.exit(0)
     if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
         fail_once("lose-second")
     fail_once("lose-asr")
+    if "--use-multi-channel" in args:
+        words = [
+            dict(text="first track", start=0.1, end=1.7, channel_index=0, type="word"),
+            dict(text=" ", type="spacing"),
+            dict(text="second track", start=0.5, end=2.2, channel_index=1, type="word"),
+        ]
+        if (root/"bad-channel").exists():
+            words[-1]["channel_index"] = 3
+        reply(dict(words=words, text="".join(w["text"] for w in words)))
+    if (root/"second-pass-fixture").exists() and args[args.index("--model-id") + 1] == "scribe_v2":
+        counter = root/"second-pass-counter"
+        attempt = int(counter.read_text()) + 1 if counter.exists() else 1
+        counter.write_text(str(attempt))
+        if attempt == 2:
+            print('{"text":', end='')
+            sys.exit(1)
+        reply(dict(text="If 70", words=[
+            dict(text="If", start=0.1, end=0.2, type="word"),
+            dict(text=" ", type="spacing"),
+            dict(text="70", start=0.4, end=0.7, type="word", logprob=-0.15),
+        ]))
     if (root / "quality").exists():
         words = [
             dict(text="If", type="word", logprob=-0.01, start=0, end=0.3),

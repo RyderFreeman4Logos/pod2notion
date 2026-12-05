@@ -1,0 +1,117 @@
+{
+  "actual_usd": 0,
+  "asr_fingerprint": "blake3:cc2804fc2f0447832ebc90b3796165b77a125172266f5c79f532fac06b6cdd65",
+  "full_source_estimated_usd_at_0_20_per_hour": 0.73340819,
+  "model": "Systran/faster-whisper-base.en@3d3d5dee26484f91867d81cb899cfcf72b96be6c",
+  "publisher_html_sha256": "3de9dd9bbc5fd40edb971856c3ff548578a67741c10fd2a1321e0ff80a1a257c",
+  "publisher_spot_checks": [
+    {
+      "at": 298.46,
+      "auto_selected": false,
+      "canonical_logprob": -0.13860207463464272,
+      "canonical_matches": false,
+      "category": "identifier",
+      "comparison": "Scribe merged the Phase number and identifier as one number",
+      "manual_alternate_matches": true,
+      "manual_selected": true
+    },
+    {
+      "at": 7453.43,
+      "auto_selected": false,
+      "canonical_matches_after_number_format_normalization": true,
+      "category": "number_format",
+      "manual_alternate_matches": true,
+      "manual_selected": true
+    },
+    {
+      "at": 358,
+      "auto_selected": true,
+      "automatic_alternate_matches": false,
+      "canonical_matches": false,
+      "category": "term",
+      "comparison": "whisper and canonical disagree but both differ from publisher"
+    }
+  ],
+  "reports": {
+    "automatic": {
+      "audio_seconds": 36.04,
+      "edits_by_window": [
+        2,
+        2,
+        1,
+        9,
+        2,
+        1
+      ],
+      "raw_response_sha256": [
+        "9beb9bfd99d25c7431848da23846df4039fefa53e297cf1714ca7a250227ca75",
+        "268c48196110b1276917dbb8571500078c14acec548b67a9b87ae811b9cf63ef",
+        "0c01503a4c393e2fa8c0238d79a9f027aec70cf587d62bb421ae9ac2a697452d",
+        "fdbf55fce7364320c8fd056a773d0aacf5883ded0d2c5b64dc9bab16c3862d2c",
+        "8a782d399c1f52559dbc2548eb253a5b2848070fe4c4d266edc20c68a57dfd5c",
+        "c648a68386b816c714acb73f345b17173caf9ae0a08b8120f84b2e581fd47fca"
+      ],
+      "requests": 6,
+      "simulated_usd_at_0_20_per_hour": 0.00200222,
+      "windows": [
+        [
+          43840,
+          49980
+        ],
+        [
+          303200,
+          306340
+        ],
+        [
+          312280,
+          315380
+        ],
+        [
+          317820,
+          326000
+        ],
+        [
+          356920,
+          361440
+        ],
+        [
+          3795328,
+          3806288
+        ]
+      ]
+    },
+    "manual": {
+      "audio_seconds": 19.66,
+      "edits_by_window": [
+        3,
+        2
+      ],
+      "raw_response_sha256": [
+        "24cbaaef6bd5bf5dbbbd5aeb4dc3e410c911ccbc5bb3b2cec5d54886c58ed3f4",
+        "66a826979e44a05dd2a1d6990854f29372bc323d44d96b5d495a7189784164f8"
+      ],
+      "requests": 2,
+      "simulated_usd_at_0_20_per_hour": 0.00109222,
+      "windows": [
+        [
+          295840,
+          305480
+        ],
+        [
+          7449626,
+          7459646
+        ]
+      ]
+    }
+  },
+  "runtime": {
+    "compute_type": "int8",
+    "ctranslate2": "4.9.2",
+    "device": "cpu",
+    "faster_whisper": "1.2.1",
+    "numpy": "2.5.5"
+  },
+  "schema": "lex506-second-pass-v1",
+  "segments_fingerprint": "blake3:f5954241935c5cde468d400a2aea8577468e4354426692d2be4a302744e6a2c1",
+  "source_audio_blake3": "2d0b3ad559234898052b184ef669d45d0879345e5d4091c0fa1ece15a5470e02"
+}
