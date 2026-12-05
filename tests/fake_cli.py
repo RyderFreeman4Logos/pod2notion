@@ -91,6 +91,8 @@ if tool == "yt-dlp":
         )
     if (root / "metadata-duration").is_file():
         data["duration"] = float((root / "metadata-duration").read_text())
+    if (root / "metadata-fixture.json").is_file():
+        data.update(json.loads((root / "metadata-fixture.json").read_text()))
     if (root / "chapters").exists():
         data["chapters"] = [
             {"start_time": 0.0, "end_time": 5.0, "title": "Intro <1>"},
@@ -123,6 +125,20 @@ if tool == "elevenlabs":
     if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
         fail_once("lose-second")
     fail_once("lose-asr")
+    if (root / "quality").exists():
+        words = [
+            dict(text="If", type="word", logprob=-0.01, start=0, end=0.3),
+            dict(text=" ", type="spacing", logprob=0),
+            dict(text="50", type="word", logprob=-0.0001, start=0.4, end=0.8),
+            dict(text=" ", type="spacing"),
+            dict(text="not", type="word", logprob=-1.2, start=0.9, end=1.2),
+            dict(text="!", type="word", start=1.2, end=1.2),
+            dict(text="(laughter)", type="audio_event", logprob=-2, start=2, end=3),
+            dict(text="BERT", type="word", logprob=0.5, start=11, end=12),
+            dict(text="delay", type="word", start=12.1, end=12.5),
+            dict(text="legacy", start=12.6, end=13),
+        ]
+        reply(dict(words=words, text="".join(w["text"] for w in words)))
     if (root / "chapters-same-speaker").exists():
         items = [
             ("First opening line.", 0.0, 1.0),
@@ -179,10 +195,9 @@ if tool == "elevenlabs":
             ("question part two", 14.2, 15.2, "speaker_6"),
             ("mixed after", 16.8, 17.8, "speaker_6"),
         ]
-        words = [
-            dict(text=text, start=start, end=end, speaker_id=speaker)
-            for text, start, end, speaker in items
-        ]
+        words = []
+        for text, start, end, speaker in items:
+            words.extend([dict(text=text, start=start, end=end, speaker_id=speaker), dict(text=" ")])
         reply(dict(text="".join(w["text"] for w in words), words=words))
     if (root / "asr-diff-a").exists() or (root / "asr-diff-b").exists():
         variant_b = (root / "asr-diff-b").exists()

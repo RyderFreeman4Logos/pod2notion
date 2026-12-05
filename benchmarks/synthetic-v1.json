@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "dataset": "pod2notion synthetic fidelity regressions",
+  "version": "1.0",
+  "limitations": "Authored synthetic text pairs, some with fabricated high-confidence scores, without audio recognition. Metrics are regression results, not measured ASR accuracy.",
+  "cases": [
+    {
+      "id": "critical-errors-and-omission",
+      "kind": "synthetic",
+      "reference": "If Akash uses a Kalman filter, do not give all samples 15 milligrams. Pause. The control group stayed awake. I was about to—",
+      "candidate": "If Akash uses a common filter, do give some samples 50 milligrams. Pause. I was about to—",
+      "candidate_logprobs": [[10, -0.0001]],
+      "spans": [
+        {"kind": "conditional", "text": "If Akash uses a Kalman filter", "start": 0, "end": 6},
+        {"kind": "name", "text": "Akash", "start": 1, "end": 2},
+        {"kind": "term", "text": "Kalman filter", "start": 4, "end": 6},
+        {"kind": "negation", "text": "not", "start": 7, "end": 8},
+        {"kind": "quantifier", "text": "all", "start": 9, "end": 10},
+        {"kind": "number", "text": "15", "start": 11, "end": 12},
+        {"kind": "unit", "text": "milligrams", "start": 12, "end": 13},
+        {"kind": "proposition", "text": "The control group stayed awake", "start": 14, "end": 19},
+        {"kind": "interruption", "text": "I was about to", "start": 19, "end": 23}
+      ],
+      "run": {"configuration": "hand-authored candidate, fabricated high confidence on 50", "audio_seconds": null, "wall_seconds": null, "compute": null, "billable_usd": 0}
+    },
+    {
+      "id": "speaker-change-and-punctuation",
+      "kind": "synthetic",
+      "reference": "I might—\n\nI object. Dr. Li said no.",
+      "candidate": "I might.\nI object! Dr Li said no",
+      "spans": [
+        {"kind": "interruption", "text": "I might", "start": 0, "end": 2},
+        {"kind": "objection", "text": "I object", "start": 2, "end": 4},
+        {"kind": "attribution", "text": "Dr. Li said no", "start": 4, "end": 8}
+      ],
+      "variation_tags": ["punctuation", "speaker-boundary"],
+      "run": {"configuration": "hand-authored candidate", "audio_seconds": null, "wall_seconds": null, "compute": null, "billable_usd": 0}
+    }
+  ]
+}

@@ -9,6 +9,7 @@ from pathlib import Path
 APP = Path(sys.argv.pop(1)).resolve()
 URL = "https://example.org/p"
 EXPORT_STEM = "＜Talk＞_id⧸1"
+BENCHMARK = Path(__file__).resolve().parents[1] / "benchmarks"
 
 class Workflow(unittest.TestCase):
     def setUp(self):
@@ -155,15 +156,15 @@ else:
         header_text="".join(r["plain_text"] for r in blocks[0]["paragraph"]["rich_text"])
         tail_text="".join(r["plain_text"] for r in blocks[-1]["paragraph"]["rich_text"])
         self.assertIn("ASR fingerprint: blake3:",header_text)
-        self.assertIn("Schema: compact-v2",header_text)
+        self.assertIn("Schema: compact-v3",header_text)
         self.assertIn("Segments: 130 (S00001–S00130)",header_text)
         self.assertIn("Segments fingerprint: blake3:",header_text)
         asr_fp=next(l.split(": ",1)[1] for l in header_text.splitlines() if l.startswith("ASR fingerprint: "))
         seg_fp=next(l.split(": ",1)[1] for l in header_text.splitlines() if l.startswith("Segments fingerprint: "))
         self.assertNotEqual(asr_fp,seg_fp)
-        self.assertEqual(tail_text,f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | ASR fingerprint: {asr_fp} | Schema: compact-v2 | Segments: 130 (S00001–S00130) | Segments fingerprint: {seg_fp}")
+        self.assertEqual(tail_text,f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | ASR fingerprint: {asr_fp} | Schema: compact-v3 | Segments: 130 (S00001–S00130) | Segments fingerprint: {seg_fp}")
         receipt=json.loads((ep/"notion/verified.json").read_text())
-        self.assertEqual(receipt["schema"],"compact-v2")
+        self.assertEqual(receipt["schema"],"compact-v3")
         self.assertEqual(receipt["segments"],130)
         self.assertEqual(receipt["asr_fingerprint"],asr_fp)
         self.assertEqual(receipt["segments_fingerprint"],seg_fp)
@@ -184,7 +185,7 @@ else:
         self.assertIn("Schema: granular-v2",granular)
         self.assertIn("**S00001 \\[00:00:00.000\\]**",granular)
         self.assertNotIn("speaker_0",granular)
-        self.assertIn("Schema: compact-v2",(ep/"r1/transcript.original.md").read_text())
+        self.assertIn("Schema: compact-v3",(ep/"r1/transcript.original.md").read_text())
         raw=ep/"r1/part-0000/asr.raw.json"
         self.assertEqual(raw.read_bytes(),first)
         raw.write_bytes(first+b" ")
@@ -224,8 +225,9 @@ else:
         rev = self.episode / "r1"
         original = rev / "transcript.original.md"
         modern = original.read_text()
-        head = dict(line.strip().split(": ", 1) for line in modern.split("\n\n")[1].splitlines())
-        legacy = "\n".join(line for line in modern.splitlines() if not line.startswith("ASR fingerprint:"))
+        timed = self.call("render", self.episode.name, "--timestamped", "--stdout", "-o", "timed").stdout
+        head = dict(line.strip().split(": ", 1) for line in timed.split("\n\n")[1].splitlines())
+        legacy = "\n".join(line for line in timed.splitlines() if not line.startswith("ASR fingerprint:"))
         legacy = legacy.replace(f" | ASR fingerprint: {head['ASR fingerprint']}", "")
         legacy = legacy.replace("compact-v2", "compact-v1").replace("Segments fingerprint:", "Source fingerprint:")
         legacy = legacy.replace(" | S000", " | speaker\\_0 | S000")
@@ -254,7 +256,7 @@ else:
                 new = (self.root / "hymt-inputs").read_text().splitlines()[len(calls):]
                 self.assertEqual(list(map(json.loads, new)), ["second line", "third line"])
                 self.assertEqual(original.read_text(), modern)
-                self.assertIn("Schema: translated-v1", saved.read_text())
+                self.assertIn("Schema: translated-v2", saved.read_text())
                 self.assertEqual(self.count_asr(), 1)
                 saved.write_text("arbitrary damage\n")
                 self.call(*args, success=False)
@@ -463,6 +465,45 @@ if "--dry-run" not in args:
         status=json.loads(self.call("status",ep.name).stdout)
         self.assertEqual(status["revision"],2)
 
+    def test_quality_is_offline_revision_bound_and_uses_source_word_positions(self):
+        (self.root / "quality").touch()
+        (self.root / "long").touch()
+        self.call(URL, "--no-notion")
+        ep = self.episode
+        rev = ep / "r1"
+        original = (rev / "transcript.original.md").read_bytes()
+        segments = (rev / "segments.json").read_bytes()
+        saved_raw = {p: p.read_bytes() for p in rev.glob("part-*/asr.raw.json")}
+        self.assertEqual(self.count_asr(), 2)
+        self.env["PATH"] = ""
+        index = self.call("quality", ep.name, "--revision", "1", "--index", "2").stdout
+        self.assertEqual(len(index.splitlines()), 2)
+        self.assertIn("low_native_logprob=1", index)
+        raw_report = (rev / "quality.json").read_bytes()
+        report = json.loads(raw_report)
+        self.assertEqual(report["revision"], 1)
+        for name, value in [("ASR", report["asr_fingerprint"]), ("Segments", report["segments_fingerprint"])]:
+            self.assertIn(f"{name} fingerprint: {value}".encode(), original)
+        for key, value in {"words": 10, "valid_word_logprobs": 6, "invalid_word_logprobs": 2,
+                           "missing_word_logprobs": 2, "spacing": 4, "audio_events": 2,
+                           "unknown_kind": 2, "punctuation": 2}.items():
+            self.assertEqual(report["coverage"][key], value)
+        second_part_negation = next(w for w in report["word_candidates"] if w["part"] == 1 and w["word_index"] == 4)
+        self.assertEqual(second_part_negation["reasons"], ["low_native_logprob", "negation_token"])
+        self.assertEqual(second_part_negation["source_start"], 54001 / 2 + 0.9)
+        numeric = next(w for w in report["word_candidates"] if w["word_index"] == 2)
+        self.assertEqual(numeric["reasons"], ["numeric_token"])
+        self.assertEqual(numeric["logprob"], -0.0001)
+        gaps = report["gap_candidates"]
+        self.assertEqual([g["part"] for g in gaps], [0, 1])
+        self.assertTrue(all(g["reason"] == "long_gap_candidate" for g in gaps))
+        self.call("quality", ep.name)
+        self.assertEqual((rev / "quality.json").read_bytes(), raw_report)
+        self.assertEqual((rev / "segments.json").read_bytes(), segments)
+        self.assertEqual((rev / "transcript.original.md").read_bytes(), original)
+        self.assertTrue(all(p.read_bytes() == raw for p, raw in saved_raw.items()))
+        self.assertEqual(self.count_asr(), 2)
+
     def test_compact_vs_granular_and_in_place_migration(self):
         (self.root/"monologue").touch()
         def plain(block):
@@ -475,7 +516,7 @@ if "--dry-run" not in args:
         self.assertIn("Schema: granular-v2", plain(granular_blocks[0]))
         self.assertIn("Segments: 121 (S00001–S00121)", plain(granular_blocks[0]))
         self.assertIn("Schema: granular-v2", plain(granular_blocks[-1]))
-        self.assertIn("Schema: compact-v2", (ep/"r1/transcript.original.md").read_text())
+        self.assertIn("Schema: compact-v3", (ep/"r1/transcript.original.md").read_text())
         self.assertIn("Schema: granular-v2", (self.root/f"{EXPORT_STEM}.md").read_text())
         asr_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("ASR fingerprint: "))
         seg_fp_line = next(l for l in plain(granular_blocks[0]).splitlines() if l.startswith("Segments fingerprint: "))
@@ -487,19 +528,19 @@ if "--dry-run" not in args:
         compact_blocks = json.loads((self.root/"blocks").read_text())
         readback_blocks = json.loads((ep/"notion/blocks.json").read_text())
         self.assertEqual(compact_blocks, readback_blocks)
-        self.assertEqual(len(compact_blocks), 19)
+        self.assertEqual(len(compact_blocks), 20)
         self.assertLess(len(compact_blocks), len(granular_blocks) // 5)
 
         header = plain(compact_blocks[0])
         tail = plain(compact_blocks[-1])
         self.assertIn(asr_fp_line, header)
-        self.assertIn("Schema: compact-v2", header)
+        self.assertIn("Schema: compact-v3", header)
         self.assertIn("Segments: 121 (S00001–S00121)", header)
         self.assertIn(seg_fp_line, header)
         self.assertEqual(plain(compact_blocks[1]), "Full transcript")
         self.assertEqual(
             tail,
-            f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | {asr_fp_line} | Schema: compact-v2 | Segments: 121 (S00001–S00121) | {seg_fp_line}",
+            f"END OF TRANSCRIPT | Episode: {ep.name} | Revision: r1 | {asr_fp_line} | Schema: compact-v3 | Segments: 121 (S00001–S00121) | {seg_fp_line}",
         )
 
         # Verify contiguous ordered speaker-free ranges and exact lossless spoken text across all compact blocks.
@@ -507,9 +548,7 @@ if "--dry-run" not in args:
         compact_words = []
         for row in compact_blocks[2:-1]:
             locator, body = plain(row).split("\n", 1)
-            parts = locator.split(" | ")
-            self.assertEqual(len(parts), 2, f"expected speaker-free locator, got: {locator}")
-            _, rng = parts
+            rng = locator
             if "–" in rng:
                 a, b = (int(x[1:]) for x in rng.split("–"))
             else:
@@ -532,6 +571,50 @@ if "--dry-run" not in args:
         self.assertIn("END OF TRANSCRIPT | Episode:", compact_md)
         self.assertIn("END OF TRANSCRIPT | Episode:", granular_md)
 
+    def test_timestamp_free_migration_reuses_translation_audio_and_notion_page(self):
+        import re
+
+        (self.root / "chapters-same-speaker").touch()
+        for tool in ["hymt", "md2audio"]:
+            (self.bin / tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        url = self.call(URL, "--timestamped").stdout
+        ep = self.episode
+        rev = ep / "r1"
+        canonical = rev / "transcript.original.md"
+        timed = (self.root / f"{EXPORT_STEM}.md").read_text()
+        self.assertIn("Schema: compact-v2", timed)
+        self.assertIn("Duration: 00:23:20.000", timed)
+        self.assertIn("Schema: compact-v3", canonical.read_text())
+        self.assertNotIn("Duration:", canonical.read_text())
+        args = (URL, "--translate", "zh", "--audio", "--single-voice")
+        self.call(*args, "--no-notion")
+        translated = rev / "translations/zh/t1/transcript.md"
+        modern_translation = translated.read_text()
+        old_translation = re.sub(r"## Chapters\n\n.*?\n\n", "", modern_translation, flags=re.S)
+        old_translation = old_translation.replace("translated-v2", "translated-v1").replace("ASR: ", "Duration: 00:23:20.000  \nASR: ", 1)
+        for timestamp, ids in re.findall(r"\*\*(\d\d:\d\d:\d\d) \| (S[\dS–]+)\*\*", timed):
+            old_translation = old_translation.replace(f"**{ids}**", f"**{timestamp} | {ids}**")
+        self.assertIn("**00:00:00 | S00001–S00002**", old_translation)
+        translated.write_text(old_translation)
+        canonical.write_text(timed)
+        (self.bin / "hymt").unlink()
+        (self.bin / "md2audio").unlink()
+        (self.bin / "elevenlabs").unlink()
+        # This invocation uses the direct cached-Markdown branch.
+        self.call(*args, "--no-notion")
+        self.assertIn("Schema: compact-v3", canonical.read_text())
+        self.assertEqual(translated.read_text(), modern_translation)
+        self.assertIn("- Opening (S00001–S00002)", modern_translation)
+        self.assertEqual((self.root / f"{EXPORT_STEM}.zh.mp3").read_bytes(), b"fake mp3")
+
+        (self.root / "lose-update").touch()
+        self.call(*args, success=False)
+        self.assertEqual(self.call(*args).stdout, url)
+        verified = json.loads((ep / "notion/verified.json").read_text())
+        self.assertEqual(verified["schema"], "compact-v3")
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(json.loads((self.root / "pages").read_text())), 1)
+
     def test_native_chapters_index(self):
         (self.root / "short").touch()
         (self.root / "chapters").touch()
@@ -546,9 +629,9 @@ if "--dry-run" not in args:
 
         expected_md = (
             "## Chapters\n\n"
-            "- 00:00:00 Intro \\<1\\> (S00001–S00002)\n"
-            "- 00:00:05 Main Discussion (S00003)\n"
-            "- 00:00:20 Silent Outro\n\n"
+            "- Intro \\<1\\> (S00001–S00002)\n"
+            "- Main Discussion (S00003)\n"
+            "- Silent Outro\n\n"
             "## Full transcript\n\n"
         )
         self.assertIn(expected_md, (self.root / f"{EXPORT_STEM}.md").read_text())
@@ -563,17 +646,19 @@ if "--dry-run" not in args:
             (blocks[2]["type"], plain(blocks[2])),
             (
                 "paragraph",
-                "- 00:00:00 Intro <1> (S00001–S00002)\n"
-                "- 00:00:05 Main Discussion (S00003)\n"
-                "- 00:00:20 Silent Outro",
+                "- Intro <1> (S00001–S00002)\n"
+                "- Main Discussion (S00003)\n"
+                "- Silent Outro",
             ),
         )
         self.assertEqual((blocks[3]["type"], plain(blocks[3])), ("heading_2", "Full transcript"))
 
         self.env["PATH"] = ""
-        for extra in ([], ["--granular"]):
+        for extra in ([], ["--granular"], ["--timestamped"]):
             rendered = self.call("render", ep.name, *extra, "--stdout", "-o", "replay").stdout
-            self.assertIn(expected_md, rendered)
+            expected = expected_md if not extra else expected_md.replace("- Intro", "- 00:00:00 Intro").replace(
+                "- Main Discussion", "- 00:00:05 Main Discussion").replace("- Silent Outro", "- 00:00:20 Silent Outro")
+            self.assertIn(expected, rendered)
 
     def test_audio_event_only_speaker_excluded_from_tts(self):
         (self.root / "audio-events").touch()
@@ -596,13 +681,13 @@ if "--dry-run" not in args:
 
         zh_md = (self.root / f"{EXPORT_STEM}.zh.md").read_text()
         for marker in [
-            "Schema: translated-v1",
+            "Schema: translated-v2",
             "Language: zh",
             "Translator: hymt",
-            "**00:00:00 | S00001**",
-            "**00:00:04 | S00002**",
-            "**00:00:07 | S00003**",
-            "**00:00:11 | S00004**",
+            "**S00001**",
+            "**S00002**",
+            "**S00003**",
+            "**S00004**",
             "indistinct background chatter",
             "END OF TRANSCRIPT | Episode:",
         ]:
@@ -658,7 +743,7 @@ if "--dry-run" not in args:
         self.call("render", ep.name, "--speakers", str(corrupt_map), success=False)
 
         # 3. Seed an older compact-v1 Notion page (with Source fingerprint, Speaker mapping, speaker labels,
-        #    and extra blocks) and verify in-place migration to compact-v2 with 0 new ASR calls and same URL!
+        #    and extra blocks) and verify in-place migration to compact-v3 with 0 new ASR calls and same URL!
         blocks_db = self.root / "blocks"
         legacy_blocks = [
             {
@@ -720,21 +805,21 @@ if "--dry-run" not in args:
         self.assertEqual(corrupt_map.read_bytes(), corrupt_bytes)
         self.assertEqual((ep / "r1/segments.json").read_bytes(), orig_segments)
 
-        # Migrated Notion page is speaker-free compact-v2 while preserving raw diarization paragraph breaks.
+        # Migrated Notion page is speaker-free compact-v3 while preserving raw diarization paragraph breaks.
         blocks = json.loads(blocks_db.read_text())
         readback = json.loads((ep / "notion/blocks.json").read_text())
         self.assertEqual(blocks, readback)
         header = plain(blocks[0])
-        self.assertIn("Schema: compact-v2", header)
+        self.assertIn("Schema: compact-v3", header)
         self.assertIn("ASR fingerprint: blake3:", header)
         self.assertIn("Segments fingerprint: blake3:", header)
         self.assertNotIn("Speaker mapping:", header)
-        self.assertEqual(plain(blocks[2]), "00:00:00 | S00001\nhost intro")
-        self.assertEqual(plain(blocks[3]), "00:00:03 | S00002\nguest reply")
-        self.assertEqual(plain(blocks[4]), "00:00:06 | S00003\nhost followup")
+        self.assertEqual(plain(blocks[2]), "S00001\nhost intro")
+        self.assertEqual(plain(blocks[3]), "S00002\nguest reply")
+        self.assertEqual(plain(blocks[4]), "S00003\nhost followup")
         self.assertEqual(
             plain(blocks[5]),
-            "00:00:09 | S00004–S00007\nmixed before question part one question part two mixed after",
+            "S00004–S00007\nmixed before question part one question part two mixed after",
         )
         all_notion_text = "\n".join(plain(b) for b in blocks)
         for leaked in ["John Greer", "Eliezer", "speaker_0", "speaker_1", "speaker_2", "speaker_6", "Unattributed"]:
@@ -742,9 +827,9 @@ if "--dry-run" not in args:
 
         # Translated Markdown is speaker-free; TTS uses 4 anonymous Voice slots with zero leaked metadata.
         zh_md = (self.root / f"{EXPORT_STEM}.zh.md").read_text()
-        self.assertIn("Schema: translated-v1", zh_md)
-        self.assertIn("**00:00:00 | S00001**", zh_md)
-        self.assertIn("**00:00:09 | S00004–S00007**", zh_md)
+        self.assertIn("Schema: translated-v2", zh_md)
+        self.assertIn("**S00001**", zh_md)
+        self.assertIn("**S00004–S00007**", zh_md)
         self.assertIn("END OF TRANSCRIPT | Episode:", zh_md)
         for leaked in ["John Greer", "speaker_0", "speaker_1", "speaker_2", "speaker_6", "Unattributed"]:
             self.assertNotIn(leaked, zh_md)
@@ -784,7 +869,7 @@ if "--dry-run" not in args:
         self.env["PATH"] = ""
         compact_md = self.call("render", ep.name, "--stdout", "-o", "off-cmp").stdout
         granular_md = self.call("render", ep.name, "--granular", "--stdout", "-o", "off-grn").stdout
-        self.assertIn("**00:00:00 | S00001**", compact_md)
+        self.assertIn("**S00001**", compact_md)
         self.assertIn("**S00001 \\[00:00:00.000\\]**", granular_md)
         for leaked in ["John Greer", "speaker_0", "speaker_2", "speaker_6", "Speaker mapping:"]:
             self.assertNotIn(leaked, compact_md)
@@ -877,31 +962,79 @@ if "--dry-run" not in args:
         self.assertEqual(blocks, readback)
         self.assertEqual(
             plain(blocks[2]),
-            "- 00:00:00 Opening (S00001–S00002)\n"
-            "- 00:00:05 Deep Dive (S00003–S00004)\n"
-            "- 00:00:14 Closing (S00006)",
+            "- Opening (S00001–S00002)\n"
+            "- Deep Dive (S00003–S00004)\n"
+            "- Closing (S00006)",
         )
         # Transcript blocks start after header, Chapters heading, Chapters body, Full transcript heading.
         transcript_blocks = [plain(b) for b in blocks[4:-1]]
         self.assertEqual(
             transcript_blocks,
             [
-                "00:00:00 | S00001–S00002\nFirst opening line. Second opening line.",
-                "00:00:05 | S00003–S00004\nDeep dive starts. Deep dive continues.",
-                "00:00:11 | S00005\nInterlude in chapter gap.",
-                "00:00:14 | S00006\nClosing remarks.",
+                "S00001–S00002\nFirst opening line. Second opening line.",
+                "S00003–S00004\nDeep dive starts. Deep dive continues.",
+                "S00005\nInterlude in chapter gap.",
+                "S00006\nClosing remarks.",
             ],
         )
 
         # Markdown parity with Notion locators and chapter index.
         md_with_chapters = (self.root / f"{EXPORT_STEM}.md").read_text()
         for expected in [
-            "**00:00:00 | S00001–S00002**",
-            "**00:00:05 | S00003–S00004**",
-            "**00:00:11 | S00005**",
-            "**00:00:14 | S00006**",
+            "**S00001–S00002**",
+            "**S00003–S00004**",
+            "**S00005**",
+            "**S00006**",
         ]:
             self.assertIn(expected, md_with_chapters)
+
+        benchmark = subprocess.run([
+            sys.executable, BENCHMARK / "fidelity.py", BENCHMARK / "synthetic-v1.json",
+            "--markdown", self.root / f"{EXPORT_STEM}.md", "--segments", ep / "r1/segments.json",
+            "--notion", ep / "notion/blocks.json",
+            "--asr-raw", ep / "r1/part-0000/asr.raw.json",
+            "--segment-text", ep / "r1/segment-text.json",
+        ], capture_output=True, text=True)
+        self.assertEqual(benchmark.returncode, 0, benchmark.stderr)
+        report = json.loads(benchmark.stdout)
+        critical, style = report["cases"]
+        self.assertEqual(critical["word"], {
+            "insertion": 0, "deletion": 6, "substitution": 3, "reference_units": 23, "error_rate": 9 / 23,
+        })
+        self.assertEqual({s["kind"]: len(s["errors"]) for s in critical["critical_spans"]}, {
+            "conditional": 1, "name": 0, "term": 1, "negation": 1, "quantifier": 1,
+            "number": 1, "unit": 0, "proposition": 5, "interruption": 0,
+        })
+        numeric = next(s for s in critical["critical_spans"] if s["kind"] == "number")
+        self.assertEqual(numeric["errors"][0]["candidate_logprob"], -0.0001)
+        self.assertEqual(style["word"]["error_rate"], 0)
+        self.assertFalse(style["source_character_checks"]["exact_without_whitespace"])
+        audited = report["export"]
+        self.assertTrue(audited["readback_checked"])
+        self.assertEqual(audited["raw_parts_checked"], 1)
+        self.assertTrue(audited["native_spacing_checked"])
+        self.assertEqual([(r["first"], r["last"]) for r in audited["locators"]], [(1, 2), (3, 4), (5, 5), (6, 6)])
+        self.assertEqual([(r["first"], r["last"]) for r in audited["chapters"]], [(1, 2), (3, 4), (6, 6)])
+        damaged = self.root / "damaged.md"
+        source_segments = ep / "r1/segments.json"
+        for replacement in ["Deep dive ends.", "De ep dive starts.", "Deepdive starts."]:
+            damaged.write_text(md_with_chapters.replace("Deep dive starts.", replacement))
+            negative = subprocess.run([
+                sys.executable, BENCHMARK / "fidelity.py", BENCHMARK / "synthetic-v1.json",
+                "--markdown", damaged, "--segments", source_segments,
+            ], capture_output=True, text=True)
+            self.assertNotEqual(negative.returncode, 0)
+            self.assertIn("locator speech differs from source", negative.stderr)
+        different_speakers = self.root / "different-speakers.json"
+        altered = json.loads(source_segments.read_text())
+        altered[1]["speaker"] = "fixture-other-speaker"
+        different_speakers.write_text(json.dumps(altered))
+        negative = subprocess.run([
+            sys.executable, BENCHMARK / "fidelity.py", BENCHMARK / "synthetic-v1.json",
+            "--markdown", self.root / f"{EXPORT_STEM}.md", "--segments", different_speakers,
+        ], capture_output=True, text=True)
+        self.assertNotEqual(negative.returncode, 0)
+        self.assertIn("locator crosses a source speaker boundary", negative.stderr)
 
         # Offline replay without chapters merges the same-speaker span into 1 block while keeping
         # segments.json, SRT/VTT, ASR fingerprint, and Segments fingerprint byte-identical.
@@ -925,7 +1058,7 @@ if "--dry-run" not in args:
         self.assertEqual(vtt_without, vtt_with)
         self.assertIn(asr_fp_with, md_without)
         self.assertIn(seg_fp_with, md_without)
-        self.assertIn("**00:00:00 | S00001–S00006**", md_without)
+        self.assertIn("**S00001–S00006**", md_without)
         self.assertNotIn("## Chapters", md_without)
         self.assertEqual(self.count_asr(), 1)
 
@@ -941,17 +1074,17 @@ if "--dry-run" not in args:
             p = self.root / "hymt-inputs"
             return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
 
-        # 1. Translate from validated canonical compact-v2 Markdown (no Notion required).
+        # 1. Translate from validated canonical compact-v3 Markdown (no Notion required).
         zh_path = Path(self.call(URL, "--translate", "zh", "--no-notion").stdout.strip())
         self.assertEqual(self.count_asr(), 1)
         ep = self.episode
         canonical_md = (ep / "r1/transcript.original.md").read_text()
-        self.assertIn("Schema: compact-v2", canonical_md)
+        self.assertIn("Schema: compact-v3", canonical_md)
         self.assertIn("## Chapters", canonical_md)
-        self.assertIn("**00:00:00 | S00001–S00015**", canonical_md)
-        self.assertIn("**00:00:32 | S00016**", canonical_md)
-        self.assertIn("**00:00:41 | S00017**", canonical_md)
-        self.assertIn("**00:00:46 | S00018**", canonical_md)
+        self.assertIn("**S00001–S00015**", canonical_md)
+        self.assertIn("**S00016**", canonical_md)
+        self.assertIn("**S00017**", canonical_md)
+        self.assertIn("**S00018**", canonical_md)
 
         # 2. hymt received the exact 4 canonical paragraph bodies (not legacy 12-segment chunks),
         #    preserving quotations, negations, special chars, and audio-event brackets without
@@ -982,17 +1115,19 @@ if "--dry-run" not in args:
         for marker in [
             "Language: zh",
             "Translator: hymt",
-            "Schema: translated-v1",
+            "Schema: translated-v2",
             "Segments: 18 (S00001–S00018)",
-            "**00:00:00 | S00001–S00015**",
-            "**00:00:32 | S00016**",
-            "**00:00:41 | S00017**",
-            "**00:00:46 | S00018**",
+            "**S00001–S00015**",
+            "**S00016**",
+            "**S00017**",
+            "**S00018**",
             "END OF TRANSCRIPT | Episode:",
-            "| Language: zh | Schema: translated-v1 | Segments: 18 (S00001–S00018) | ASR fingerprint: blake3:",
+            "| Language: zh | Schema: translated-v2 | Segments: 18 (S00001–S00018) | ASR fingerprint: blake3:",
         ]:
             self.assertIn(marker, t1_md)
-        for forbidden in ["## Chapters", "Chapter Alpha", "speaker_0", "speaker_1", "speaker_2", "Unattributed"]:
+        self.assertIn("## Chapters\n\n- Chapter Alpha \\<1\\> (S00001–S00016)", t1_md)
+        self.assertNotIn("Duration:", t1_md)
+        for forbidden in ["speaker_0", "speaker_1", "speaker_2", "Unattributed"]:
             self.assertNotIn(forbidden, t1_md)
 
         source_json = json.loads((ep / "r1/translations/zh/t1/source.json").read_text())
@@ -1082,7 +1217,7 @@ if "--dry-run" not in args:
         self.assertIn("zh Edited translated reply.", Path(calls("md2audio")[-1][-1]).read_text())
 
         t1_md_path.write_text(
-            edited_t1.replace("**00:00:46 | S00018**", "**00:00:46 | speaker_1 | S00018**")
+            edited_t1.replace("**S00018**", "**00:00:46 | speaker_1 | S00018**")
         )
         bad_tr = self.call(
             URL, "--translate", "zh", "--audio", "--single-voice",
@@ -1170,7 +1305,7 @@ if "--dry-run" not in args:
 
         # 5. Fail-closed guards: corrupt canonical Markdown, tampered segments.json, mismatched source.json.
         valid_canonical = canonical_path.read_text()
-        canonical_path.write_text(valid_canonical.replace("**00:00:08 | S00003**\n\nthird line\n\n", ""))
+        canonical_path.write_text(valid_canonical.replace("**S00003**\n\nthird line\n\n", ""))
         self.assertIn(
             "incomplete transcript",
             self.call(URL, "--translate", "zh", "--no-notion", success=False).stderr,
@@ -1248,7 +1383,7 @@ if "--dry-run" not in args:
         #    invokes 0 external processes and succeeds cleanly.
         offline_env = {"HOME": self.env["HOME"], "PATH": "", "MOCK_ROOT": self.env["MOCK_ROOT"]}
         for args, marker in [
-            (("render", ep.name, "--stdout", "-o", "scope-off-md"), "Schema: compact-v2"),
+            (("render", ep.name, "--stdout", "-o", "scope-off-md"), "Schema: compact-v3"),
             (("render", ep.name, "--granular", "--stdout", "-o", "scope-off-grn"), "Schema: granular-v2"),
             (("render", ep.name, "--format", "srt", "--stdout", "-o", "scope-off-srt"), "speaker_0: first line"),
             (("render", ep.name, "--format", "vtt", "--stdout", "-o", "scope-off-vtt"), "WEBVTT"),

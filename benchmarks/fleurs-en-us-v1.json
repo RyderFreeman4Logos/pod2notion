@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "dataset": "FLEURS English (US) local baseline excerpt",
+  "version": "1.0",
+  "limitations": "One quality-validated read-speech clip. This local baseline cannot estimate podcast or Scribe accuracy. Digit versus spelled-out number differences count as lexical errors under the benchmark normalization.",
+  "cases": [
+    {
+      "id": "fleurs-en_us-test-1904-1003119935936341070",
+      "kind": "human-audio-verified",
+      "verification": {
+        "dataset": "Google FLEURS, Conneau et al.",
+        "revision": "70bb2e84b976b7e960aa89f1c648e09c59f894dd",
+        "split": "en_us/test",
+        "file": "1003119935936341070.wav",
+        "audio_sha256": "33aca50159ec2e3cbcc894eb26faa916d6badb1b49fb75994973561540a7f012",
+        "method": "FLEURS independent human evaluators rejected recordings that did not match the reference text, as described in section 2.1 of the dataset paper.",
+        "license": "CC BY 4.0",
+        "source": "https://huggingface.co/datasets/google/fleurs/tree/70bb2e84b976b7e960aa89f1c648e09c59f894dd/data/en_us"
+      },
+      "reference": "However, due to the slow communication channels, styles in the west could lag behind by 25 to 30 year.",
+      "candidate": "however universal communication channels styles of in the west can lie behind by twenty five to thirty years",
+      "spans": [
+        {"kind": "number", "text": "25 to 30", "start": 15, "end": 18},
+        {"kind": "clause", "text": "could lag behind", "start": 11, "end": 14},
+        {"kind": "unit", "text": "year", "start": 18, "end": 19}
+      ],
+      "run": {
+        "configuration": "FFmpeg 5.1.9 asr filter, Debian pocketsphinx-en-us 0.8+5prealpha+1-15 default English acoustic model, dictionary and language model; one second of trailing silence flushes the final hypothesis",
+        "audio_seconds": 10.56,
+        "wall_seconds": 2.199,
+        "compute": "CPU, x86-64 Intel i9-12900H; wall time includes local duration probe",
+        "billable_usd": 0
+      }
+    }
+  ]
+}

@@ -91,11 +91,15 @@ pod2notion render "$episode" --format srt -o ./output
 pod2notion render "$episode" --format vtt --stdout -o ./output
 ```
 
-Markdown 与 Notion 默认采用无说话人标注的紧凑段落视图（`compact-v2`）：在不改动原始 `asr.raw.json`、`segments.json` 与字幕段号的前提下，按确定性规则无损合并相邻段落（遇到内部原生说话人 ID 变化、分片说话人前缀变化、原生章节边界、非连续段号、时间回退或 ≥ 2.5 秒停顿时切分；句末标点后达到 700 字符软切分，达到 1500 字符硬切分，超长单段仍完整保留）。跨段拼接采用 CJK 感知空白规范化：相邻 CJK 汉字、假名或全角标点之间不插入空格，其余边界使用单个 ASCII 空格。每段定位头仅保留时间与段号范围，格式为 `HH:MM:SS | S00001–S00012`（单段为 `HH:MM:SS | S00001`），不输出任何说话人姓名、角色或匿名 ID。传入 `--granular` 可在 `ingest`、`resume` 或 `render` 时输出无说话人标注的逐段视图（`granular-v2`，定位头为 `S00001 [HH:MM:SS.mmm]`）；无论是否传入 `--granular`，节目目录下的 `rN/transcript.original.md` 始终保存规范的 `compact-v2` 视图，`-o/--output-dir`、`--stdout` 与本次 Notion 发布则按请求的视图生成。SRT/VTT 字幕继续保留原生说话人 ID 与逐段时间戳。
+Markdown 与 Notion 默认输出 `compact-v3`，译文使用 `translated-v2`。段落定位为 `S00001–S00012` 或 `S00001`。简洁读稿仍保留发布日期、来源、ASR 版次与指纹，以及全文结束标记。原始响应、`segments.json` 和字幕保留时间。`--timestamped` 可显式导出保留时间的紧凑视图（`compact-v2`），`--granular` 输出含逐段时间的 `granular-v2`。这两个选项可用于 `ingest`、`resume` 和 `render`。节目目录中的 `rN/transcript.original.md` 始终保存默认读稿。旧版导出可以从缓存离线重放到新版，维持原有段号与指纹；同一节目重新发布会更新原 Notion 页面。
 
-当 yt-dlp 提供结构化原生章节（`chapters`）时，章节会保存在 `metadata.json`，Markdown 与 Notion 会在来源信息与 `Full transcript` 之间自动插入 `Chapters` 索引（格式为 `- HH:MM:SS 标题 (S00001–S00005)`，Notion 侧按 1500 字符紧凑合块）；没有原生章节时不输出该节，也不会从简介文本猜测章节。章节按段起始时间确定性映射到既有段号（不拆分或重编号原始段落，并对完全重复条目去重、将重叠区间截断至下一章节起点），紧凑段落会严格在映射后的章节起止边界切分（含章节间空隙），确保任一原生章节都可以按完整段落块读取而不跨章溢出。
+默认视图在说话人、源音频分片、原生章节、非连续段号、时间回退或 ≥ 2.5 秒停顿处切分。较长段落优先在 700 字符前后 250 字符内选句末，其次选至少 0.75 秒的停顿。1500 字符为硬上限，单个超长原始段仍完整保留。`rN/segment-text.json` 保留每个 ASR 分片的原生词序和空白，以及从既有段号到 UTF-8 字节范围的映射。默认读稿原样保留段内空格，段首尾去空白，CRLF、CR、LF 各显示为一个空格。显式 `--timestamped` 使用旧版段落拼接，方便比较。yt-dlp 提供结构化章节时，原文和译文保留原始章名及映射的段号范围；章节间的空隙也保留。章节和段落的时间可在显式时间视图及本地数据中查阅。
 
 `render` 只读取本地元数据、请求计划及原始 ASR 响应，校验 BLAKE3，然后重新生成文件。移除派生的 Markdown、字幕或 segments.json 后也可重放。它无需账号、网络、源音频或任何外部程序。`--stdout` 输出所选格式的纯正文。生成目录中同名导出会被替换，人工修改请另存。
+
+`pod2notion quality "$episode"` 从同一份原始响应离线生成 `rN/quality.json`。`--revision` 可指定已缓存的版本，`--index 20` 输出最多 20 行按段号索引的复核线索。报告记录原始词序、映射后的时间、段号、两种指纹和 logprob 的可用范围。疑似低置信词、数字、否定词等词形，以及较长的间隔，只作为人工复核候选。旧响应缺少类型或 logprob 时会计入覆盖统计。
+
+默认阈值 `--logprob-cutoff -0.4` 接近本机现存 Scribe v3 响应的词 logprob 第 1 百分位。词形线索会命中高置信的词，且可能漏掉真正的识别错误。此阈值尚无带音频真值的 Scribe 样本可估计精确率和召回率。`--gap-seconds` 默认 5 秒，仅计入提交给 ASR 的音频。报告不改变默认转录稿或触发新请求。[ElevenLabs 响应示例](https://elevenlabs.io/docs/api-reference/speech-to-text/get/)
 
 ## 中英互译与译文音频
 
@@ -187,6 +191,12 @@ cargo test --locked --no-default-features
 
 测试需要 Python 3、FFmpeg 和 ffprobe。CLI 测试在临时 HOME 下模拟下载、ASR、Notion、hymt 与 md2audio，覆盖有结果但应答丢失的创建与追加、分页、重复运行、校验和损坏、无外部命令与无模型凭据时的离线重放，以及各模式外部进程白名单（普通转录/Notion 发布不调用 hymt/md2audio，缺少所请求工具时显式报错且不回退）。音频测试用双声道低音量信号和真实 FFmpeg 验证静音边界和时间映射。
 
+用离线基准检查识别错误和导出保真度。JSON 报告写到 stdout，可读结果写到 stderr。[基准说明](benchmarks/README.md)
+
+```sh
+python3 benchmarks/fidelity.py benchmarks/synthetic-v1.json
+```
+
 MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。本期按当前默认分配会在合成前提示音色不足。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
 
 节目导出和 Telegram 附件使用 yt-dlp 模板 `%(title).70s_%(id)s.%(ext)s`，例如 `节目标题_视频ID.md`、`.srt`、`.vtt`、`.zh.md` 和 `.zh.mp3`。分卷音频带有 `.part001-of-003` 这样的序号。缓存和 `render`、`status` 仍以稳定的节目 ID 定位；已有节目可从保存的标题和平台 ID 离线生成新文件名。
@@ -209,6 +219,10 @@ Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。扫描
 在已授权的 Telegram 私聊或群里发送文档即可使用同一流程。空说明默认交付译文和译文音频；说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。文档与节目共用一条队列，文档不计 ASR 费用。发送失败后重发同一文档并使用同一说明，可接着交付剩余附件。托管 Bot API 的输入文件默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
 
 ## Telegram transport
+
+After admission and any required cost confirmation, the bot sends the full cached title and description before the episode attachments. Long metadata arrives in numbered text messages in the request's topic. If Telegram would rewrite a character, the bot labels the affected field and uses reversible `\u{...}` escapes and `\\` for a literal backslash. Confirmed metadata is skipped on `/resume URL`. If the response was lost and the text arrived, reply to that metadata message with `/resume URL` to record the delivery. Use `/resend URL` to send a fresh copy of the metadata and attachments.
+
+When audio needs multiple Telegram attachments, the bot preserves the byte-identical full original or translated input before it uploads the first part. The operator log prints the path under `$XDG_CACHE_HOME/pod2notion/telegram/unsplit/<BLAKE3>/`, with `~/.cache` as the default XDG cache. `[telegram] unsplit_cache_bytes` defaults to 5 GB. Set it to `0` to disable new copies. The cache counts towards `max_data_bytes`, including on a separate volume. When making room for a new copy, the bot evicts the oldest cache entries by modification time. If the full file still cannot fit or fails verification, the upload pauses before sending any new part. `retain_audio = false` still cleans the episode download after delivery. Its cache copy persists until eviction or manual removal from `unsplit/` while the worker is idle.
 
 Only an explicit `pod2notion telegram` command connects to the Bot API. Create a private bot using BotFather's `/newbot` and inject its token as `POD2NOTION_TELEGRAM_TOKEN` through your service's secret environment. Run `pod2notion telegram check` to verify the bot ID and effective upload budget. Both modes use the system curl executable and stream files with multipart uploads.
 

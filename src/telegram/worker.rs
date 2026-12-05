@@ -1,6 +1,7 @@
 //! Single poller per bot. Commit each job mutation before acknowledging its update.
 mod control;
 pub(super) mod documents;
+mod metadata;
 mod progress;
 use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
@@ -48,6 +49,8 @@ struct Job {
     status: Status,
     stage: String,
     sent: Vec<Sent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata: Option<metadata::DeliveryState>,
     smaller: Vec<Artifact>,
     #[serde(default)]
     message_id: Option<i64>,
@@ -197,10 +200,19 @@ fn usage(dir: &Path) -> std::io::Result<u64> {
 }
 fn check_space(root: &Path, cfg: &Config) -> Result<()> {
     ensure!(
-        usage(root)? < cfg.max_data_bytes,
+        storage_used(root)? < cfg.max_data_bytes,
         "data directory reached max_data_bytes"
     );
     Ok(())
+}
+fn storage_used(root: &Path) -> Result<u64> {
+    let data = usage(root)?;
+    match audio::unsplit_root()?.canonicalize() {
+        Ok(cache) if !cache.starts_with(root) => Ok(data.saturating_add(usage(&cache)?)),
+        Ok(_) => Ok(data),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(data),
+        Err(e) => Err(e.into()),
+    }
 }
 pub(super) fn json_args(body: Value) -> Vec<String> {
     vec![
@@ -238,7 +250,20 @@ impl Bot {
         reply: Option<i64>,
         topic: Option<i64>,
     ) -> Result<Value> {
+        self.send_text_with(chat, msg, reply, topic, false)
+    }
+    fn send_text_with(
+        &self,
+        chat: i64,
+        msg: &str,
+        reply: Option<i64>,
+        topic: Option<i64>,
+        disable_preview: bool,
+    ) -> Result<Value> {
         let mut body = json!({"chat_id":chat,"text":msg});
+        if disable_preview {
+            body["link_preview_options"] = json!({"is_disabled":true});
+        }
         if let Some(topic) = topic {
             body["message_thread_id"] = json!(topic);
         }
@@ -388,12 +413,37 @@ impl Worker<'_> {
                     &file,
                     budget,
                     &cfg.audio,
-                    cfg.max_data_bytes.saturating_sub(usage(self.root)?),
+                    cfg.max_data_bytes.saturating_sub(storage_used(self.root)?),
                 )?
             } else {
                 vec![file.clone()]
             };
             check_space(self.root, cfg)?;
+            if is_audio && parts.len() > 1 && cfg.unsplit_cache_bytes > 0 {
+                let revision = label
+                    .rsplit_once(' ')
+                    .map_or(label, |(_, revision)| revision);
+                let variant = match kind {
+                    Artifact::OriginalAudio => format!("{revision}-original"),
+                    _ => format!("{revision}-speech-{}", cfg.language.code()),
+                };
+                let title = if kind == Artifact::OriginalAudio {
+                    &job.filename
+                } else {
+                    file.file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&job.filename)
+                };
+                let cached = audio::preserve_unsplit(
+                    &file,
+                    &crate::filename::component(&format!("{title}.{variant}")),
+                    cfg.unsplit_cache_bytes,
+                    cfg.max_data_bytes,
+                    || storage_used(self.root),
+                )
+                .context("preserving the full audio before Telegram delivery")?;
+                eprintln!("Full audio cache: {}", cached.display());
+            }
             let mut resize = false;
             for (index, part) in parts.iter().enumerate() {
                 let caption = format!("{label} {kind:?} ({}/{})", index + 1, parts.len());
@@ -508,7 +558,7 @@ impl Worker<'_> {
         let run = Run {
             download_url,
             downloader: cfg.restricted_downloader.clone(),
-            download_limit: Some(cfg.max_data_bytes.saturating_sub(usage(self.root)?)),
+            download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
             edition: Edition::delivery(
                 cfg.language,
                 &cfg.voices,
@@ -536,6 +586,7 @@ impl Worker<'_> {
                 remaining: 0.0,
                 job,
                 path,
+                meta: &meta,
             })),
         )?;
         job.notice = Some(if publish {
@@ -662,6 +713,10 @@ impl Worker<'_> {
                             "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it."
                         } else if job.document.is_some() {
                             "Check the operator log, then repost the document with the same caption to retry."
+                        } else if job.stage == "episode metadata" && metadata::pending(&job) {
+                            "If the metadata message arrived, reply to it with /resume URL. Otherwise use /resend URL for a fresh set of messages and attachments."
+                        } else if job.stage == "episode metadata" {
+                            "Check the operator log, then send /resume URL. If the source metadata changed, use /resend URL."
                         } else if e.is::<TooLarge>() {
                             if matches!(
                                 job.stage.as_str(),

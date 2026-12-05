@@ -473,3 +473,125 @@ fn largest(parts: &[PathBuf]) -> Result<u64> {
         .iter()
         .try_fold(0, |n, p| Ok(n.max(p.metadata()?.len())))
 }
+
+pub(super) fn unsplit_root() -> Result<PathBuf> {
+    Ok(crate::store::xdg("XDG_CACHE_HOME", ".cache")?.join("telegram/unsplit"))
+}
+
+pub(super) fn preserve_unsplit(
+    source: &Path,
+    stem: &str,
+    cache_limit: u64,
+    storage_limit: u64,
+    storage_used: impl FnOnce() -> Result<u64>,
+) -> Result<PathBuf> {
+    use std::io::Read;
+
+    let root = unsplit_root()?;
+    if let Ok(meta) = fs::symlink_metadata(&root) {
+        ensure!(meta.is_dir(), "full audio cache must be a real directory");
+    }
+    let _lock = lock(&root)?;
+    let size = source.metadata()?.len();
+    let hash = digest(source)?;
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if kind.is_file() && name.starts_with(".unsplit-copy-") {
+            fs::remove_file(entry.path())?;
+        }
+        if kind.is_dir() && name.len() == 64 && name.bytes().all(|c| c.is_ascii_hexdigit()) {
+            let mut files = fs::read_dir(entry.path())?;
+            if let Some(file) = files.next() {
+                let file = file?;
+                ensure!(
+                    file.file_type()?.is_file() && files.next().is_none(),
+                    "invalid full audio cache entry"
+                );
+                let metadata = file.metadata()?;
+                entries.push((
+                    metadata.modified()?,
+                    entry.path(),
+                    file.path(),
+                    metadata.len(),
+                ));
+            }
+        }
+    }
+    let entry_dir = root.join(&hash);
+    let cached = entries.iter().find(|(_, dir, _, _)| dir == &entry_dir);
+    let archive_bytes = entries.iter().fold(0u64, |sum, e| sum.saturating_add(e.3));
+    let other_bytes = storage_used()?.saturating_sub(archive_bytes);
+    let allowed = cache_limit.min(storage_limit.saturating_sub(other_bytes));
+    ensure!(
+        size <= allowed,
+        "full audio needs {size} bytes but at most {allowed} bytes fit in the cache and data limits"
+    );
+    let verified = cached
+        .filter(|(_, _, _, bytes)| *bytes == size)
+        .map(|(_, _, file, _)| digest(file).map(|sum| (sum == hash).then_some(file.clone())))
+        .transpose()?
+        .flatten();
+    let cached_path = cached.map(|(_, _, path, _)| path.clone());
+    let mut needed = archive_bytes;
+    if verified.is_none() {
+        needed = needed.saturating_add(size);
+    }
+    if let Some((_, dir, file, bytes)) = cached
+        && verified.is_none()
+    {
+        // A failed checksum cannot be served. The original is still available at this point.
+        fs::remove_file(file)?;
+        fs::File::open(dir)?.sync_all()?;
+        needed = needed.saturating_sub(*bytes);
+    }
+    entries.sort();
+    for (_, dir, file, bytes) in entries {
+        if needed <= allowed {
+            break;
+        }
+        if dir != entry_dir {
+            fs::remove_file(file)?;
+            fs::remove_dir(dir)?;
+            needed = needed.saturating_sub(bytes);
+        }
+    }
+    ensure!(needed <= allowed, "full audio cache quota exceeded");
+    if let Some(verified) = verified {
+        return Ok(verified);
+    }
+    let ext = source
+        .extension()
+        .and_then(|s| s.to_str())
+        .context("full audio extension is missing")?;
+    ensure!(
+        ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "invalid full audio extension"
+    );
+    let path = cached_path.unwrap_or_else(|| entry_dir.join(format!("{stem}.{ext}")));
+    let mut candidate = tempfile::Builder::new()
+        .prefix(".unsplit-copy-")
+        .tempfile_in(&root)?;
+    let mut input = fs::File::open(source)?.take(size.saturating_add(1));
+    ensure!(
+        std::io::copy(&mut input, &mut candidate)? == size,
+        "full audio changed while caching"
+    );
+    candidate.as_file().sync_all()?;
+    ensure!(
+        digest(candidate.path())? == hash,
+        "full audio cache checksum differs"
+    );
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&entry_dir)?;
+    candidate.persist(&path)?;
+    fs::File::open(&entry_dir)?.sync_all()?;
+    fs::File::open(&root)?.sync_all()?;
+    Ok(path)
+}

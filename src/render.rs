@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const PAUSE_SPLIT_SECS: f64 = 2.5;
 const SOFT_SPLIT_CHARS: usize = 700;
 const HARD_SPLIT_CHARS: usize = 1500;
+const BOUNDARY_WINDOW_CHARS: usize = 250;
 
 #[derive(Clone, Copy, ValueEnum, PartialEq, Eq, Debug)]
 pub enum Format {
@@ -27,24 +28,28 @@ impl Format {
 pub enum View {
     #[default]
     Compact,
+    Timestamped,
     Granular,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SchemaVersion {
     V1,
     V2,
+    V3,
 }
 impl View {
     pub fn schema(self) -> &'static str {
         match self {
-            Self::Compact => "compact-v2",
+            Self::Compact => "compact-v3",
+            Self::Timestamped => "compact-v2",
             Self::Granular => "granular-v2",
         }
     }
 }
 fn parse_schema(s: &str) -> Option<(View, SchemaVersion)> {
     match s {
-        "compact-v2" => Some((View::Compact, SchemaVersion::V2)),
+        "compact-v3" => Some((View::Compact, SchemaVersion::V3)),
+        "compact-v2" => Some((View::Timestamped, SchemaVersion::V2)),
         "granular-v2" => Some((View::Granular, SchemaVersion::V2)),
         "compact-v1" => Some((View::Compact, SchemaVersion::V1)),
         "granular-v1" => Some((View::Granular, SchemaVersion::V1)),
@@ -57,11 +62,19 @@ pub struct Response {
     words: Vec<Word>,
 }
 #[derive(Deserialize)]
-struct Word {
-    text: String,
+pub(crate) struct Word {
+    pub(crate) text: String,
     start: Option<f64>,
     end: Option<f64>,
     speaker_id: Option<String>,
+    #[serde(rename = "type")]
+    pub(crate) kind: Option<serde_json::Value>,
+    pub(crate) logprob: Option<serde_json::Value>,
+}
+pub(crate) struct WordPosition {
+    pub(crate) id: usize,
+    pub(crate) start: f64,
+    pub(crate) end: f64,
 }
 #[derive(Clone, Deserialize, Serialize, Debug)]
 pub struct Segment {
@@ -70,6 +83,19 @@ pub struct Segment {
     pub end: f64,
     pub speaker: Option<String>,
     pub text: String,
+}
+#[derive(Serialize)]
+pub(crate) struct SourceLayout {
+    schema: &'static str,
+    parts: Vec<String>,
+    segment_spans: Vec<SourceSpan>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct SourceSpan {
+    part: usize,
+    start_byte: usize,
+    end_byte: usize,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Paragraph {
@@ -114,12 +140,47 @@ pub struct ParsedDocument {
     pub segments_fingerprint: String,
     pub segment_count: usize,
     pub entries: Vec<ParsedEntry>,
+    pub chapters: Vec<String>,
 }
 
 pub fn segments(parts: Vec<(Response, crate::media::Part)>) -> Result<Vec<Segment>> {
+    segments_with_words(&parts, |_, _, _, _| {})
+}
+
+pub(crate) fn source_layout(
+    parts: Vec<(Response, crate::media::Part)>,
+) -> Result<(Vec<Segment>, SourceLayout)> {
+    let mut layout = SourceLayout {
+        schema: "segment-text-v1",
+        parts: vec![String::new(); parts.len()],
+        segment_spans: Vec::new(),
+    };
+    let segments = segments_with_words(&parts, |part, _, word, pos| {
+        let text = &mut layout.parts[part];
+        let start_byte = text.len();
+        text.push_str(&word.text);
+        if let Some(pos) = pos {
+            if layout.segment_spans.len() < pos.id {
+                layout.segment_spans.push(SourceSpan {
+                    part,
+                    start_byte,
+                    end_byte: text.len(),
+                });
+            } else {
+                layout.segment_spans[pos.id - 1].end_byte = text.len();
+            }
+        }
+    })?;
+    Ok((segments, layout))
+}
+
+pub(crate) fn segments_with_words(
+    parts: &[(Response, crate::media::Part)],
+    mut visit: impl FnMut(usize, usize, &Word, Option<WordPosition>),
+) -> Result<Vec<Segment>> {
     let multiple = parts.len() > 1;
     let mut result = Vec::new();
-    for (i, (p, part)) in parts.into_iter().enumerate() {
+    for (i, (p, part)) in parts.iter().enumerate() {
         let mut current: Option<Segment> = None;
         let mut space = String::new();
         let joined: String = p.words.iter().map(|w| w.text.as_str()).collect();
@@ -127,9 +188,10 @@ pub fn segments(parts: Vec<(Response, crate::media::Part)>) -> Result<Vec<Segmen
             joined.split_whitespace().eq(p.text.split_whitespace()),
             "word list differs from transcript; inspect immutable ASR JSON"
         );
-        for word in p.words {
+        for (word_index, word) in p.words.iter().enumerate() {
             if word.text.trim().is_empty() {
                 space.push_str(&word.text);
+                visit(i, word_index, word, None);
                 continue;
             }
             let a = word.start.context("word has no start")?;
@@ -144,11 +206,11 @@ pub fn segments(parts: Vec<(Response, crate::media::Part)>) -> Result<Vec<Segmen
                 start >= part.start && end >= start && end.is_finite(),
                 "invalid ASR times"
             );
-            let speaker = word.speaker_id.map(|s| {
+            let speaker = word.speaker_id.as_ref().map(|s| {
                 if multiple {
                     format!("part{}-{s}", i + 1)
                 } else {
-                    s
+                    s.clone()
                 }
             });
             if let Some(s) = &current
@@ -173,6 +235,16 @@ pub fn segments(parts: Vec<(Response, crate::media::Part)>) -> Result<Vec<Segmen
             space.clear();
             s.text.push_str(&word.text);
             s.end = s.end.max(end);
+            visit(
+                i,
+                word_index,
+                word,
+                Some(WordPosition {
+                    id: s.id,
+                    start,
+                    end,
+                }),
+            );
         }
         result.extend(current);
     }
@@ -212,6 +284,13 @@ fn ends_with_sentence_punctuation(s: &str) -> bool {
         .next_back()
         .is_some_and(|c| matches!(c, '.' | '?' | '!' | '。' | '？' | '！' | '…'))
 }
+fn hard_paragraph_boundary(prev: &Segment, seg: &Segment, chapters: &BTreeSet<usize>) -> bool {
+    prev.speaker != seg.speaker
+        || chapters.contains(&seg.id)
+        || seg.id != prev.id + 1
+        || seg.start < prev.start
+        || seg.start - prev.end >= PAUSE_SPLIT_SECS
+}
 pub fn paragraphs(segs: &[Segment], chapter_boundaries: &BTreeSet<usize>) -> Vec<Paragraph> {
     let mut out = Vec::new();
     let mut current: Option<(Paragraph, usize, &Segment)> = None;
@@ -220,11 +299,7 @@ pub fn paragraphs(segs: &[Segment], chapter_boundaries: &BTreeSet<usize>) -> Vec
         let next_chars = next.chars().count();
         let split = if let Some((p, chars, prev)) = &current {
             let sep = usize::from(needs_space(&p.text, next));
-            prev.speaker != seg.speaker
-                || chapter_boundaries.contains(&seg.id)
-                || seg.id != prev.id + 1
-                || seg.start < prev.start
-                || seg.start - prev.end >= PAUSE_SPLIT_SECS
+            hard_paragraph_boundary(prev, seg, chapter_boundaries)
                 || (*chars >= SOFT_SPLIT_CHARS && ends_with_sentence_punctuation(&p.text))
                 || *chars + sep + next_chars > HARD_SPLIT_CHARS
         } else {
@@ -261,6 +336,86 @@ pub fn paragraphs(segs: &[Segment], chapter_boundaries: &BTreeSet<usize>) -> Vec
     }
     if let Some((p, _, _)) = current {
         out.push(p);
+    }
+    out
+}
+
+fn end_of_sentence(text: &str) -> bool {
+    let text = text
+        .trim_end()
+        .trim_end_matches(['"', '\'', '”', '’', ')', '）', '】', '」', '』']);
+    if let Some(prefix) = text.strip_suffix('.') {
+        let last = prefix.split_whitespace().next_back().unwrap_or_default();
+        if matches!(
+            last.to_ascii_lowercase().as_str(),
+            "dr" | "mr" | "mrs" | "ms" | "prof" | "st" | "vs" | "jr" | "sr"
+        ) || (!last.is_empty()
+            && last
+                .split('.')
+                .all(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()))
+        {
+            return false;
+        }
+    }
+    ends_with_sentence_punctuation(text)
+}
+
+fn source_paragraphs(
+    segs: &[Segment],
+    chapters: &BTreeSet<usize>,
+    layout: &SourceLayout,
+) -> Vec<Paragraph> {
+    let mut out = Vec::new();
+    let mut first = 0;
+    while first < segs.len() {
+        let span = layout.segment_spans[first];
+        let source = &layout.parts[span.part];
+        let mut last = first;
+        let mut chars = source[span.start_byte..span.end_byte].chars().count();
+        let mut preferred = None;
+        let mut length_limited = false;
+        while last + 1 < segs.len() {
+            let here = layout.segment_spans[last];
+            let next = layout.segment_spans[last + 1];
+            if here.part != next.part
+                || hard_paragraph_boundary(&segs[last], &segs[last + 1], chapters)
+            {
+                break;
+            }
+            if (SOFT_SPLIT_CHARS - BOUNDARY_WINDOW_CHARS..=SOFT_SPLIT_CHARS + BOUNDARY_WINDOW_CHARS)
+                .contains(&chars)
+            {
+                let sentence = end_of_sentence(&source[here.start_byte..here.end_byte]);
+                let pause = segs[last + 1].start - segs[last].end >= 0.75;
+                if sentence || pause {
+                    let rank = (!sentence, chars.abs_diff(SOFT_SPLIT_CHARS), last);
+                    if preferred.is_none_or(|previous| rank < previous) {
+                        preferred = Some(rank);
+                    }
+                }
+            }
+            let after = chars + source[here.end_byte..next.end_byte].chars().count();
+            if after > HARD_SPLIT_CHARS {
+                length_limited = true;
+                break;
+            }
+            chars = after;
+            last += 1;
+        }
+        if (length_limited || chars > SOFT_SPLIT_CHARS + BOUNDARY_WINDOW_CHARS)
+            && let Some((_, _, boundary)) = preferred
+        {
+            last = boundary;
+        }
+        let text = &source[span.start_byte..layout.segment_spans[last].end_byte];
+        out.push(Paragraph {
+            first_id: segs[first].id,
+            last_id: segs[last].id,
+            start: segs[first].start,
+            end: segs[first..=last].iter().map(|s| s.end).fold(0., f64::max),
+            text: text.trim().replace("\r\n", " ").replace(['\r', '\n'], " "),
+        });
+        first = last + 1;
     }
     out
 }
@@ -439,11 +594,22 @@ fn chapter_boundaries(chapters: &[ChapterEntry], seg_count: usize) -> BTreeSet<u
     }
     boundaries
 }
-pub fn document(
+#[cfg(test)]
+pub(crate) fn document(
     meta: &Metadata,
     info: &Provenance<'_>,
     view: View,
     segs: &[Segment],
+) -> Result<Document> {
+    document_with_source(meta, info, view, segs, None)
+}
+
+pub(crate) fn document_with_source(
+    meta: &Metadata,
+    info: &Provenance<'_>,
+    view: View,
+    segs: &[Segment],
+    layout: Option<&SourceLayout>,
 ) -> Result<Document> {
     ensure!(
         is_valid_fingerprint(info.asr_fingerprint),
@@ -458,10 +624,15 @@ pub fn document(
     let expected_source = single_line(&public_source(meta));
     let expected_publisher = single_line(meta.uploader.as_deref().unwrap_or("unknown"));
     let expected_published = single_line(meta.upload_date.as_deref().unwrap_or("unknown"));
-    let expected_duration = time(info.duration, '.');
+    let expected_duration = if view == View::Compact {
+        String::new()
+    } else {
+        time(info.duration, '.')
+    };
+    let duration = duration_line(&expected_duration);
     let expected_asr = format!("ElevenLabs / {}", single_line(info.model));
     let header = format!(
-        "Source: {expected_source}\nEpisode: {episode}\nPublisher: {expected_publisher}\nPublished: {expected_published}\nDuration: {expected_duration}\nASR: {expected_asr}\nASR revision: {revision}\nASR fingerprint: {asr_fp}\nSchema: {}\nSegments: {summary}\nSegments fingerprint: {seg_fp}",
+        "Source: {expected_source}\nEpisode: {episode}\nPublisher: {expected_publisher}\nPublished: {expected_published}\n{duration}ASR: {expected_asr}\nASR revision: {revision}\nASR fingerprint: {asr_fp}\nSchema: {}\nSegments: {summary}\nSegments fingerprint: {seg_fp}",
         view.schema(),
     );
     let footer = format!(
@@ -482,18 +653,22 @@ pub fn document(
         let mut current = String::new();
         let mut current_chars = 0usize;
         for ch in &chapters {
-            let ts = short_time(ch.start_time);
+            let prefix = if view == View::Compact {
+                String::new()
+            } else {
+                format!("{} ", short_time(ch.start_time))
+            };
             let (plain_line, md_line) = match ch.range {
                 Some((first, last)) => {
                     let range = id_range(first, last);
                     (
-                        format!("- {ts} {} ({range})", ch.title),
-                        format!("- {ts} {} ({range})", escape(&ch.title)),
+                        format!("- {prefix}{} ({range})", ch.title),
+                        format!("- {prefix}{} ({range})", escape(&ch.title)),
                     )
                 }
                 None => (
-                    format!("- {ts} {}", ch.title),
-                    format!("- {ts} {}", escape(&ch.title)),
+                    format!("- {prefix}{}", ch.title),
+                    format!("- {prefix}{}", escape(&ch.title)),
                 ),
             };
             markdown.push_str(&md_line);
@@ -519,12 +694,20 @@ pub fn document(
     markdown.push_str("## Full transcript\n\n");
     let mut compact_entries = Vec::new();
     match view {
-        View::Compact => {
-            for p in paragraphs(segs, &chapter_breaks) {
-                let ts = short_time(p.start);
-                let range = id_range(p.first_id, p.last_id);
-                blocks.push(("paragraph", format!("{ts} | {range}\n{}", p.text)));
-                markdown.push_str(&format!("**{ts} | {range}**\n\n{}\n\n", escape(&p.text)));
+        View::Compact | View::Timestamped => {
+            let paragraphs = match (view, layout) {
+                (View::Compact, Some(layout)) => source_paragraphs(segs, &chapter_breaks, layout),
+                _ => paragraphs(segs, &chapter_breaks),
+            };
+            for p in paragraphs {
+                let ts = if view == View::Compact {
+                    String::new()
+                } else {
+                    short_time(p.start)
+                };
+                let locator = compact_locator(&ts, p.first_id, p.last_id);
+                blocks.push(("paragraph", format!("{locator}\n{}", p.text)));
+                markdown.push_str(&format!("**{locator}**\n\n{}\n\n", escape(&p.text)));
                 compact_entries.push(ParsedEntry {
                     start: ts,
                     first_id: p.first_id,
@@ -551,7 +734,7 @@ pub fn document(
     ));
     let refs: Vec<(&str, &str)> = blocks.iter().map(|(k, v)| (*k, v.as_str())).collect();
     verify_blocks(&refs, &episode, &revision, asr_fp, &seg_fp)?;
-    if view == View::Compact {
+    if view != View::Granular {
         let parsed = parse_canonical_markdown(&markdown, &episode, &revision, asr_fp, &seg_fp)?;
         ensure!(
             parsed.title == expected_title
@@ -678,23 +861,33 @@ fn looks_like_segment_ref(s: &str) -> bool {
         is_s_digits(s, 5)
     }
 }
-fn verify_chapter_line(line: &str, expected_count: usize, prev_ts: &mut Option<u64>) -> Result<()> {
+fn verify_chapter_line(
+    line: &str,
+    expected_count: usize,
+    prev_ts: &mut Option<u64>,
+    timestamped: bool,
+) -> Result<()> {
     ensure!(!line.contains('\r'), "malformed chapter line: {line}");
     let body = line
         .strip_prefix("- ")
         .with_context(|| format!("malformed chapter line: {line}"))?;
-    let (ts_str, rest) = body
-        .split_once(' ')
-        .with_context(|| format!("malformed chapter line: {line}"))?;
-    let secs = parse_short_time_secs(ts_str)
-        .with_context(|| format!("invalid chapter timestamp in line: {line}"))?;
-    if let Some(prev) = *prev_ts {
-        ensure!(
-            secs >= prev,
-            "chapter timestamps are not non-decreasing: {line}"
-        );
-    }
-    *prev_ts = Some(secs);
+    let rest = if timestamped {
+        let (ts_str, rest) = body
+            .split_once(' ')
+            .with_context(|| format!("malformed chapter line: {line}"))?;
+        let secs = parse_short_time_secs(ts_str)
+            .with_context(|| format!("invalid chapter timestamp in line: {line}"))?;
+        if let Some(prev) = *prev_ts {
+            ensure!(
+                secs >= prev,
+                "chapter timestamps are not non-decreasing: {line}"
+            );
+        }
+        *prev_ts = Some(secs);
+        rest
+    } else {
+        body
+    };
     ensure!(
         !rest.is_empty() && rest.trim() == rest,
         "malformed chapter title in line: {line}"
@@ -794,15 +987,16 @@ fn verify_blocks_inner(
     let schema_str = field("Schema")?;
     let (header_view, header_version) =
         parse_schema(schema_str).context("unknown Schema in provenance header")?;
-    if header_version != expected_version {
-        match header_version {
-            SchemaVersion::V1 => bail!(
+    if (header_version == SchemaVersion::V1) != (expected_version == SchemaVersion::V1) {
+        if header_version == SchemaVersion::V1 {
+            bail!(
                 "legacy schema {schema_str} contains speaker labels; re-render as {}",
                 header_view.schema()
-            ),
-            SchemaVersion::V2 => bail!("unexpected v2 schema {schema_str} in legacy check"),
+            );
         }
+        bail!("unexpected modern schema {schema_str} in legacy check");
     }
+    let timestamped = header_version != SchemaVersion::V3;
     ensure!(!field("Source")?.is_empty(), "empty Source in header");
     ensure!(
         field("Episode")? == expected_episode,
@@ -810,10 +1004,17 @@ fn verify_blocks_inner(
     );
     let _ = field("Publisher")?;
     let _ = field("Published")?;
-    ensure!(
-        is_valid_full_time(field("Duration")?),
-        "invalid Duration in header"
-    );
+    if timestamped {
+        ensure!(
+            is_valid_full_time(field("Duration")?),
+            "invalid Duration in header"
+        );
+    } else {
+        ensure!(
+            !fields.contains_key("Duration"),
+            "unexpected Duration in compact provenance header"
+        );
+    }
     ensure!(
         field("ASR")?.starts_with("ElevenLabs / "),
         "invalid ASR in header"
@@ -824,7 +1025,7 @@ fn verify_blocks_inner(
     );
     let expected_count = parse_segments_summary(field("Segments")?)?;
     match header_version {
-        SchemaVersion::V2 => {
+        SchemaVersion::V2 | SchemaVersion::V3 => {
             ensure!(
                 !multipart_notice,
                 "unexpected speaker notice in v2 provenance header"
@@ -850,7 +1051,10 @@ fn verify_blocks_inner(
                     && header_seg_fp == expected_segments_fingerprint,
                 "provenance header segments fingerprint mismatch"
             );
-            ensure!(fields.len() == 11, "unexpected provenance header fields");
+            ensure!(
+                fields.len() == 10 + usize::from(timestamped),
+                "unexpected provenance header fields"
+            );
         }
         SchemaVersion::V1 => {
             let header_fp = field("Source fingerprint")?;
@@ -886,7 +1090,7 @@ fn verify_blocks_inner(
                 pos - chapter_start + 1
             );
             for line in text.split('\n') {
-                verify_chapter_line(line, expected_count, &mut prev_ts)?;
+                verify_chapter_line(line, expected_count, &mut prev_ts, timestamped)?;
             }
             pos += 1;
         }
@@ -904,7 +1108,7 @@ fn verify_blocks_inner(
     );
     let parts: Vec<_> = tail_text.split(" | ").collect();
     match header_version {
-        SchemaVersion::V2 => {
+        SchemaVersion::V2 | SchemaVersion::V3 => {
             ensure!(
                 parts.len() == 7 && parts[0] == "END OF TRANSCRIPT",
                 "missing or malformed END OF TRANSCRIPT marker"
@@ -1015,7 +1219,8 @@ fn verify_blocks_inner(
             idx + 1
         );
         let (first, last) = match (header_view, header_version) {
-            (View::Compact, SchemaVersion::V2) => {
+            (View::Compact, SchemaVersion::V3) => parse_id_range(locator)?,
+            (View::Timestamped, SchemaVersion::V2) => {
                 let (ts, range_str) = locator
                     .split_once(" | ")
                     .with_context(|| format!("invalid compact locator in entry {}", idx + 1))?;
@@ -1078,6 +1283,7 @@ fn verify_blocks_inner(
                 let id = parse_segment_id(id_str)?;
                 (id, id)
             }
+            _ => bail!("invalid transcript view and schema version"),
         };
         ensure!(
             first == next_id,
@@ -1164,22 +1370,49 @@ fn unescape_pipe_record(raw: &str) -> Result<String> {
     }
     Ok(out.join(" | "))
 }
-fn parse_bold_compact_locator(raw: &str) -> Result<(&str, usize, usize)> {
+fn duration_line(duration: &str) -> String {
+    if duration.is_empty() {
+        String::new()
+    } else {
+        format!("Duration: {duration}\n")
+    }
+}
+fn verified_duration<'a>(fields: &BTreeMap<&str, &'a str>, timestamped: bool) -> Result<&'a str> {
+    match fields.get("Duration").copied() {
+        Some(duration) if timestamped && is_valid_full_time(duration) => Ok(duration),
+        None if !timestamped => Ok(""),
+        _ => bail!("invalid Duration in provenance header"),
+    }
+}
+fn compact_locator(ts: &str, first: usize, last: usize) -> String {
+    let range = id_range(first, last);
+    if ts.is_empty() {
+        range
+    } else {
+        format!("{ts} | {range}")
+    }
+}
+fn parse_bold_compact_locator(raw: &str, timestamped: bool) -> Result<(&str, usize, usize)> {
     ensure!(!raw.contains('\n'), "compact locator must be a single line");
     let inner = raw
         .strip_prefix("**")
         .and_then(|s| s.strip_suffix("**"))
         .with_context(|| format!("expected bold compact locator, got: {raw}"))?;
-    let (ts, range_str) = inner
-        .split_once(" | ")
-        .with_context(|| format!("invalid compact locator: {inner}"))?;
+    let (ts, range_str) = if timestamped {
+        let (ts, range_str) = inner
+            .split_once(" | ")
+            .with_context(|| format!("invalid compact locator: {inner}"))?;
+        ensure!(
+            is_valid_short_time(ts),
+            "invalid timestamp in compact locator: {inner}"
+        );
+        (ts, range_str)
+    } else {
+        ("", inner)
+    };
     ensure!(
         !range_str.contains(" | "),
         "speaker label not allowed in compact locator: {inner}"
-    );
-    ensure!(
-        is_valid_short_time(ts),
-        "invalid timestamp in compact locator: {inner}"
     );
     let (first_id, last_id) = parse_id_range(range_str)?;
     Ok((ts, first_id, last_id))
@@ -1300,23 +1533,21 @@ pub fn parse_canonical_markdown(
     );
     let title = parse_markdown_title(&chunks[0])?;
     let header_plain = unescape_header_block(&chunks[1]);
-    if let Some(schema_line) = header_plain
+    let schema_line = header_plain
         .lines()
         .find_map(|l| l.strip_prefix("Schema: "))
-    {
-        match parse_schema(schema_line) {
-            Some((View::Compact, SchemaVersion::V2)) => {}
-            Some((view, SchemaVersion::V1)) => bail!(
-                "legacy schema {schema_line} contains speaker labels; re-render as {}",
-                view.schema()
-            ),
-            Some((View::Granular, SchemaVersion::V2)) => {
-                bail!("expected canonical compact-v2 Markdown, found {schema_line}");
-            }
-            None => bail!("unknown Schema {schema_line} in canonical Markdown provenance header"),
-        }
-    }
+        .context("missing Schema in canonical Markdown provenance header")?;
+    let timestamped = match parse_schema(schema_line) {
+        Some((View::Compact, SchemaVersion::V3)) => false,
+        Some((View::Timestamped, SchemaVersion::V2)) => true,
+        Some((view, SchemaVersion::V1)) => bail!(
+            "legacy schema {schema_line} contains speaker labels; re-render as {}",
+            view.schema()
+        ),
+        _ => bail!("expected canonical compact Markdown, found {schema_line}"),
+    };
     let mut blocks: Vec<(&'static str, String)> = vec![("paragraph", header_plain.clone())];
+    let mut chapters = Vec::new();
     let mut pos = 2usize;
     let last_idx = chunks.len() - 1;
     if chunks.get(pos).map(String::as_str) == Some("## Chapters") {
@@ -1328,6 +1559,7 @@ pub fn parse_canonical_markdown(
                 .map(unescape)
                 .collect::<Vec<_>>()
                 .join("\n");
+            chapters.extend(plain_chapters.lines().map(str::to_owned));
             blocks.push(("paragraph", plain_chapters));
             pos += 1;
         }
@@ -1346,10 +1578,10 @@ pub fn parse_canonical_markdown(
     );
     let mut entries = Vec::with_capacity(entry_pairs.len());
     for (idx, [raw_loc, raw_body]) in entry_pairs.iter().enumerate() {
-        let (ts, first_id, last_id) = parse_bold_compact_locator(raw_loc)
+        let (ts, first_id, last_id) = parse_bold_compact_locator(raw_loc, timestamped)
             .with_context(|| format!("invalid locator in canonical Markdown entry {}", idx + 1))?;
         ensure!(
-            parse_bold_compact_locator(raw_body).is_err(),
+            parse_bold_compact_locator(raw_body, timestamped).is_err(),
             "missing body text before next locator in canonical Markdown entry {}",
             idx + 1
         );
@@ -1359,7 +1591,7 @@ pub fn parse_canonical_markdown(
             "empty body text in canonical Markdown entry {}",
             idx + 1
         );
-        let locator = format!("{ts} | {}", id_range(first_id, last_id));
+        let locator = compact_locator(ts, first_id, last_id);
         blocks.push(("paragraph", format!("{locator}\n{text}")));
         entries.push(ParsedEntry {
             start: ts.to_owned(),
@@ -1388,23 +1620,20 @@ pub fn parse_canonical_markdown(
             .map(str::to_owned)
             .with_context(|| format!("missing provenance header field {name}"))
     };
-    ensure!(
-        field("Schema")? == "compact-v2",
-        "expected canonical compact-v2 Markdown"
-    );
     Ok(ParsedDocument {
         title,
         source: field("Source")?,
         episode: field("Episode")?,
         publisher: field("Publisher")?,
         published: field("Published")?,
-        duration: field("Duration")?,
+        duration: verified_duration(&fields, timestamped)?.to_owned(),
         asr: field("ASR")?,
         revision: field("ASR revision")?,
         asr_fingerprint: field("ASR fingerprint")?,
         segments_fingerprint: field("Segments fingerprint")?,
         segment_count,
         entries,
+        chapters,
     })
 }
 pub fn render_translated_markdown(
@@ -1428,20 +1657,34 @@ pub fn render_translated_markdown(
     let episode = single_line(&source_doc.episode);
     let publisher = single_line(&source_doc.publisher);
     let published = single_line(&source_doc.published);
-    let duration = single_line(&source_doc.duration);
+    let duration = duration_line(&source_doc.duration);
+    let schema = if duration.is_empty() {
+        "translated-v2"
+    } else {
+        "translated-v1"
+    };
     let asr = single_line(&source_doc.asr);
     let revision = single_line(&source_doc.revision);
     let lang = single_line(lang);
     let summary = segments_summary(source_doc.segment_count);
     let header = format!(
-        "Source: {source}\nEpisode: {episode}\nPublisher: {publisher}\nPublished: {published}\nDuration: {duration}\nASR: {asr}\nASR revision: {revision}\nASR fingerprint: {}\nSegments fingerprint: {}\nLanguage: {lang}\nTranslator: {translator}\nSchema: translated-v1\nSegments: {summary}",
+        "Source: {source}\nEpisode: {episode}\nPublisher: {publisher}\nPublished: {published}\n{duration}ASR: {asr}\nASR revision: {revision}\nASR fingerprint: {}\nSegments fingerprint: {}\nLanguage: {lang}\nTranslator: {translator}\nSchema: {schema}\nSegments: {summary}",
         source_doc.asr_fingerprint, source_doc.segments_fingerprint,
     );
     let mut markdown = format!(
-        "# {}\n\n{}\n\n## Full transcript\n\n",
+        "# {}\n\n{}\n\n",
         escape(&title),
         header.lines().map(escape).collect::<Vec<_>>().join("  \n"),
     );
+    if schema == "translated-v2" && !source_doc.chapters.is_empty() {
+        markdown.push_str("## Chapters\n\n");
+        for chapter in &source_doc.chapters {
+            markdown.push_str(&escape(chapter));
+            markdown.push('\n');
+        }
+        markdown.push('\n');
+    }
+    markdown.push_str("## Full transcript\n\n");
     for (idx, entry) in translated_entries.iter().enumerate() {
         ensure!(
             !entry.text.contains('\r') && !entry.text.contains("\n\n"),
@@ -1453,15 +1696,11 @@ pub fn render_translated_markdown(
             "translated entry {} has empty body",
             idx + 1
         );
-        let range = id_range(entry.first_id, entry.last_id);
-        markdown.push_str(&format!(
-            "**{} | {range}**\n\n{}\n\n",
-            entry.start,
-            escape(&entry.text)
-        ));
+        let locator = compact_locator(&entry.start, entry.first_id, entry.last_id);
+        markdown.push_str(&format!("**{locator}**\n\n{}\n\n", escape(&entry.text)));
     }
     markdown.push_str(&format!(
-        "END OF TRANSCRIPT | Episode: {} | Revision: {} | Language: {} | Schema: translated-v1 | Segments: {summary} | ASR fingerprint: {} | Segments fingerprint: {}\n",
+        "END OF TRANSCRIPT | Episode: {} | Revision: {} | Language: {} | Schema: {schema} | Segments: {summary} | ASR fingerprint: {} | Segments fingerprint: {}\n",
         escape(&episode),
         escape(&revision),
         escape(&lang),
@@ -1514,11 +1753,12 @@ pub fn parse_translated_markdown(
             .copied()
             .with_context(|| format!("missing translated provenance header field {name}"))
     };
-    ensure!(
-        field("Schema")? == "translated-v1",
-        "unexpected Schema in translated Markdown header: {}",
-        field("Schema")?
-    );
+    let schema = field("Schema")?;
+    let timestamped = match schema {
+        "translated-v1" => true,
+        "translated-v2" => false,
+        _ => bail!("unexpected Schema in translated Markdown header: {schema}"),
+    };
     let source = field("Source")?;
     ensure!(!source.is_empty(), "empty Source in translated header");
     ensure!(
@@ -1527,11 +1767,7 @@ pub fn parse_translated_markdown(
     );
     let publisher = field("Publisher")?;
     let published = field("Published")?;
-    let duration = field("Duration")?;
-    ensure!(
-        is_valid_full_time(duration),
-        "invalid Duration in translated header"
-    );
+    let duration = verified_duration(&fields, timestamped)?;
     let asr = field("ASR")?;
     ensure!(
         asr.starts_with("ElevenLabs / "),
@@ -1561,12 +1797,29 @@ pub fn parse_translated_markdown(
     );
     let expected_count = parse_segments_summary(field("Segments")?)?;
     ensure!(
-        fields.len() == 13,
+        fields.len() == 12 + usize::from(timestamped),
         "unexpected provenance header fields in translated Markdown"
     );
 
+    let mut pos = 2;
+    let mut chapters = Vec::new();
+    if !timestamped && chunks[pos] == "## Chapters" {
+        pos += 1;
+        while pos < chunks.len() - 1 && chunks[pos] != "## Full transcript" {
+            for line in chunks[pos].lines() {
+                let line = unescape(line);
+                verify_chapter_line(&line, expected_count, &mut None, false)?;
+                chapters.push(line);
+            }
+            pos += 1;
+        }
+        ensure!(
+            !chapters.is_empty(),
+            "translated Chapters section has no chapter lines"
+        );
+    }
     ensure!(
-        chunks[2] == "## Full transcript",
+        chunks[pos] == "## Full transcript",
         "missing '## Full transcript' heading in translated Markdown"
     );
 
@@ -1590,7 +1843,7 @@ pub fn parse_translated_markdown(
         "translated terminal marker language mismatch"
     );
     ensure!(
-        tail_parts[4] == "Schema: translated-v1",
+        tail_parts[4].strip_prefix("Schema: ") == Some(schema),
         "translated terminal marker schema mismatch"
     );
     let tail_count = parse_segments_summary(
@@ -1617,7 +1870,7 @@ pub fn parse_translated_markdown(
         "translated terminal marker segments fingerprint mismatch"
     );
 
-    let (entry_pairs, remainder) = chunks[3..last_idx].as_chunks::<2>();
+    let (entry_pairs, remainder) = chunks[pos + 1..last_idx].as_chunks::<2>();
     ensure!(
         remainder.is_empty(),
         "unpaired locator/body entries in translated Markdown"
@@ -1640,16 +1893,17 @@ pub fn parse_translated_markdown(
             segments_fingerprint: expected_segments_fp.to_owned(),
             segment_count: 0,
             entries: Vec::new(),
+            chapters,
         });
     }
 
     let mut entries = Vec::with_capacity(entry_pairs.len());
     let mut next_id = 1usize;
     for (idx, [raw_loc, raw_body]) in entry_pairs.iter().enumerate() {
-        let (ts, first_id, last_id) = parse_bold_compact_locator(raw_loc)
+        let (ts, first_id, last_id) = parse_bold_compact_locator(raw_loc, timestamped)
             .with_context(|| format!("invalid locator in translated Markdown entry {}", idx + 1))?;
         ensure!(
-            parse_bold_compact_locator(raw_body).is_err(),
+            parse_bold_compact_locator(raw_body, timestamped).is_err(),
             "missing body text before next locator in translated Markdown entry {}",
             idx + 1
         );
@@ -1695,6 +1949,7 @@ pub fn parse_translated_markdown(
         segments_fingerprint: expected_segments_fp.to_owned(),
         segment_count: covered,
         entries,
+        chapters,
     })
 }
 pub fn export_format(fmt: Format, doc: &Document, segs: &[Segment]) -> String {
@@ -1867,7 +2122,7 @@ mod tests {
         assert_eq!(mp[0].text, "我用了 Rust 来写 CLI 工具。非常快。");
 
         for fixture in [&english, &zh, &ja, &mixed] {
-            for view in [View::Compact, View::Granular] {
+            for view in [View::Timestamped, View::Granular] {
                 let doc = document(&meta(), &prov(), view, fixture)?;
                 assert_eq!(doc.view, view);
                 assert_eq!(export_format(Format::Md, &doc, fixture), doc.markdown);
@@ -1887,7 +2142,7 @@ mod tests {
                 );
             }
         }
-        let doc = document(&meta(), &prov(), View::Compact, &english)?;
+        let doc = document(&meta(), &prov(), View::Timestamped, &english)?;
         let srt = export_format(Format::Srt, &doc, &english);
         assert!(srt.contains("00:00:00,000 --> 00:00:02,000\nspeaker_0: Hello there,"));
         let vtt = export_format(Format::Vtt, &doc, &english);
@@ -1924,7 +2179,7 @@ mod tests {
         assert_eq!((up[0].first_id, up[0].last_id), (1, 2));
         assert_eq!((up[1].first_id, up[1].last_id), (3, 3));
         assert_eq!((up[2].first_id, up[2].last_id), (4, 4));
-        let udoc = document(&meta(), &prov(), View::Compact, &unknown)?;
+        let udoc = document(&meta(), &prov(), View::Timestamped, &unknown)?;
         assert!(udoc.blocks[2].1.starts_with("00:00:00 | S00001–S00002\n"));
         assert!(udoc.blocks[3].1.starts_with("00:00:02 | S00003\n"));
         assert!(!udoc.markdown.contains("Unattributed"));
@@ -1938,7 +2193,7 @@ mod tests {
         let mp = paragraphs(&multipart, &none);
         assert_lossless_coverage(&multipart, &mp);
         assert_eq!(mp.len(), 2);
-        let mdoc = document(&meta(), &prov(), View::Compact, &multipart)?;
+        let mdoc = document(&meta(), &prov(), View::Timestamped, &multipart)?;
         assert_eq!(mdoc.blocks[2].1, "00:00:00 | S00001\nEnd of part one.");
         assert_eq!(mdoc.blocks[3].1, "00:00:02 | S00002\nStart of part two.");
         assert!(!mdoc.markdown.contains("part1-speaker_0"));
@@ -1998,7 +2253,7 @@ mod tests {
 
     #[test]
     fn empty_and_single_segment_documents_verify() -> Result<()> {
-        for view in [View::Compact, View::Granular] {
+        for view in [View::Compact, View::Timestamped, View::Granular] {
             let empty_doc = document(&meta(), &prov(), view, &[])?;
             assert_eq!(empty_doc.blocks.len(), 3);
             assert!(empty_doc.blocks[0].1.contains("Segments: 0 (none)"));
@@ -2010,7 +2265,8 @@ mod tests {
             assert!(one_doc.blocks[0].1.contains("Segments: 1 (S00001)"));
             assert!(one_doc.blocks[3].1.contains("Segments: 1 (S00001)"));
             match view {
-                View::Compact => {
+                View::Compact => assert_eq!(one_doc.blocks[2].1, "S00001\nOnly line."),
+                View::Timestamped => {
                     assert_eq!(one_doc.blocks[2].1, "00:00:00 | S00001\nOnly line.");
                 }
                 View::Granular => {
@@ -2018,6 +2274,92 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn source_layout_preserves_unicode_spacing_and_picks_a_nearby_sentence() -> Result<()> {
+        use serde_json::json;
+
+        let words = json!([
+            {"text":"\t "},
+            {"text":"中", "start":0.0, "end":0.7},
+            {"text":"\u{3000}  "},
+            {"text":"English's", "start":2.4, "end":2.7},
+            {"text":",", "start":4.3, "end":4.3},
+            {"text":"\r\n"},
+            {"text":"[laughing]", "start":4.6, "end":4.8},
+            {"text":"  "}
+        ]);
+        let source_text = "\t 中\u{3000}  English's,\r\n[laughing]  ";
+        let part = crate::media::Part {
+            start: 0.,
+            end: 4.9,
+            kept: vec![],
+        };
+        let later = crate::media::Part {
+            start: 4.9,
+            end: 9.9,
+            kept: vec![],
+        };
+        let later_words = json!({"text":"後", "words":[{"text":"後","start":0.0,"end":0.5}]});
+        let response = json!({"text":source_text,"words":words});
+        let legacy = segments(vec![
+            (serde_json::from_value(response.clone())?, part.clone()),
+            (serde_json::from_value(later_words.clone())?, later.clone()),
+        ])?;
+        let (segs, layout) = source_layout(vec![
+            (serde_json::from_value(response)?, part),
+            (serde_json::from_value(later_words)?, later),
+        ])?;
+        assert_eq!(fingerprint(&legacy)?, fingerprint(&segs)?);
+        assert_eq!(layout.parts, [source_text, "後"]);
+        assert_eq!(layout.segment_spans.len(), segs.len());
+        let paragraphs = source_paragraphs(&segs, &BTreeSet::new(), &layout);
+        assert_eq!(paragraphs.len(), 2);
+        assert_eq!(paragraphs[0].text, "中\u{3000}  English's, [laughing]");
+        assert_eq!(paragraphs[1].text, "後");
+        let chapter = BTreeSet::from([2]);
+        assert_eq!(source_paragraphs(&segs, &chapter, &layout)[0].last_id, 1);
+
+        let mut raw_words = Vec::new();
+        let mut raw_text = String::new();
+        for ord in 0..20 {
+            let tail = match ord {
+                4 => " Dr.",
+                5 | 19 => ".",
+                _ => "",
+            };
+            let block = format!("{}{tail}", "abcdefghij".repeat(10));
+            raw_text.push_str(&block);
+            raw_text.push(' ');
+            raw_words
+                .push(json!({"text":block,"start":f64::from(ord)*2.,"end":f64::from(ord)*2.+1.7}));
+            raw_words.push(json!({"text":" "}));
+        }
+        let response = serde_json::from_value(json!({"text":raw_text,"words":raw_words}))?;
+        let (segs, layout) = source_layout(vec![(
+            response,
+            crate::media::Part {
+                start: 0.,
+                end: 40.,
+                kept: vec![],
+            },
+        )])?;
+        let without_chapters = BTreeSet::new();
+        let old = super::paragraphs(&segs, &without_chapters);
+        let new = source_paragraphs(&segs, &without_chapters, &layout);
+        assert_eq!((old.len(), new.len()), (2, 2));
+        assert!(!end_of_sentence(&old[0].text));
+        assert!(end_of_sentence(&new[0].text));
+        assert_eq!(new[0].last_id, 6);
+        assert_eq!(
+            new.iter()
+                .map(|p| p.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+            raw_text.trim()
+        );
         Ok(())
     }
 
@@ -2032,7 +2374,7 @@ mod tests {
             seg(6, 5.5, 6.0, Some("s1"), "Six."),
         ];
         let ep = "Example-ep1-1234567890ab";
-        for view in [View::Compact, View::Granular] {
+        for view in [View::Timestamped, View::Granular] {
             let doc = document(&meta(), &prov(), view, &segs)?;
             let asr_fp = doc.asr_fingerprint.as_str();
             let seg_fp = doc.segments_fingerprint.as_str();
@@ -2139,7 +2481,7 @@ mod tests {
 
             // Schema mismatch between header and footer
             let mut bad_schema = doc.blocks.clone();
-            let other_schema = if view == View::Compact {
+            let other_schema = if view == View::Timestamped {
                 "granular-v2"
             } else {
                 "compact-v2"
@@ -2178,7 +2520,7 @@ mod tests {
         }
 
         // Overlapping range in compact-v2 (S00001–S00002 followed by S00002–S00003)
-        let compact = document(&meta(), &prov(), View::Compact, &segs)?;
+        let compact = document(&meta(), &prov(), View::Timestamped, &segs)?;
         let mut overlap = compact.blocks.clone();
         overlap[3].1 = "00:00:02 | S00002–S00003\nThree.".into();
         let refs: Vec<(&str, &str)> = overlap.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -2273,7 +2615,7 @@ mod tests {
         let ep = "Example-ep1-1234567890ab";
 
         // None, empty, and all-invalid chapters produce identical output with no Chapters section.
-        let baseline = document(&meta(), &prov(), View::Compact, &segs)?;
+        let baseline = document(&meta(), &prov(), View::Timestamped, &segs)?;
         for bad in [
             Some(vec![]),
             Some(vec![
@@ -2306,7 +2648,7 @@ mod tests {
         ] {
             let mut m = meta();
             m.chapters = bad;
-            let doc = document(&m, &prov(), View::Compact, &segs)?;
+            let doc = document(&m, &prov(), View::Timestamped, &segs)?;
             assert_eq!(doc.markdown, baseline.markdown);
             assert_eq!(doc.blocks, baseline.blocks);
         }
@@ -2340,7 +2682,7 @@ mod tests {
                 title: Some("Ignored".into()),
             },
         ]);
-        for view in [View::Compact, View::Granular] {
+        for view in [View::Timestamped, View::Granular] {
             let doc = document(&m, &prov(), view, &segs)?;
             assert_eq!(doc.blocks[1], ("heading_2", "Chapters".into()));
             assert_eq!(
@@ -2390,7 +2732,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let long_doc = document(&long_meta, &prov(), View::Compact, &segs)?;
+        let long_doc = document(&long_meta, &prov(), View::Timestamped, &segs)?;
         let full_idx = long_doc
             .blocks
             .iter()
@@ -2419,7 +2761,7 @@ mod tests {
         );
 
         // verify_blocks rejections for chapters.
-        let doc = document(&m, &prov(), View::Compact, &segs)?;
+        let doc = document(&m, &prov(), View::Timestamped, &segs)?;
         let asr_fp = doc.asr_fingerprint.as_str();
         let seg_fp = doc.segments_fingerprint.as_str();
         let check = |blks: &[(&str, String)]| {
@@ -2500,7 +2842,7 @@ mod tests {
         assert_lossless_coverage(&fragmented, &paras);
         assert_eq!(paras.len(), 4);
 
-        let compact = document(&meta(), &prov(), View::Compact, &fragmented)?;
+        let compact = document(&meta(), &prov(), View::Timestamped, &fragmented)?;
         assert_eq!(compact.blocks[2].1, "00:00:00 | S00001\nWelcome back.");
         assert_eq!(compact.blocks[3].1, "00:00:01 | S00002\nLet's begin.");
         assert_eq!(compact.blocks[4].1, "00:00:02 | S00003\nGlad to be here.");
@@ -2659,9 +3001,9 @@ mod tests {
             "expected multi-segment split across 1.5s pauses and speaker change"
         );
 
-        let compact = document(&meta(), &prov(), View::Compact, &segs1)?;
+        let compact = document(&meta(), &prov(), View::Timestamped, &segs1)?;
         let granular = document(&meta(), &prov(), View::Granular, &segs1)?;
-        let compact_repeat = document(&meta(), &prov(), View::Compact, &segs2)?;
+        let compact_repeat = document(&meta(), &prov(), View::Timestamped, &segs2)?;
 
         assert_eq!(compact.markdown, compact_repeat.markdown);
         assert_eq!(compact.blocks, compact_repeat.blocks);
@@ -2743,7 +3085,7 @@ mod tests {
         let alt_asr_fp = format!("blake3:{}", "2".repeat(64));
         let mut alt_prov = prov();
         alt_prov.asr_fingerprint = &alt_asr_fp;
-        let alt_doc = document(&meta(), &alt_prov, View::Compact, &alt_segs)?;
+        let alt_doc = document(&meta(), &alt_prov, View::Timestamped, &alt_segs)?;
         assert_ne!(alt_doc.asr_fingerprint, compact.asr_fingerprint);
         assert_ne!(alt_doc.segments_fingerprint, compact.segments_fingerprint);
         Ok(())
@@ -2760,7 +3102,7 @@ mod tests {
             seg(3, 4.0, 5.8, Some("speaker_0"), "Main topic starts."),
             seg(4, 6.0, 7.8, Some("speaker_0"), "Main topic continues."),
         ];
-        let no_chap_doc = document(&meta(), &prov(), View::Compact, &span)?;
+        let no_chap_doc = document(&meta(), &prov(), View::Timestamped, &span)?;
         assert_eq!(no_chap_doc.blocks.len(), 4);
         assert_eq!(
             no_chap_doc.blocks[2].1,
@@ -2780,7 +3122,7 @@ mod tests {
                 title: Some("Main Topic".into()),
             },
         ]);
-        let split_doc = document(&split_meta, &prov(), View::Compact, &span)?;
+        let split_doc = document(&split_meta, &prov(), View::Timestamped, &span)?;
         // Fingerprints and SRT/VTT stay identical to the no-chapter baseline.
         assert_eq!(split_doc.asr_fingerprint, no_chap_doc.asr_fingerprint);
         assert_eq!(
@@ -2941,7 +3283,7 @@ mod tests {
         let ov_ranges: Vec<(usize, usize)> =
             ov_paras.iter().map(|p| (p.first_id, p.last_id)).collect();
         assert_eq!(ov_ranges, vec![(1, 2), (3, 4), (5, 5)]); // seg 5 also splits on >=2.5s pause (10.02 - 7.5)
-        let ov_doc = document(&ov_meta, &eof_prov, View::Compact, &overlap_segs)?;
+        let ov_doc = document(&ov_meta, &eof_prov, View::Timestamped, &overlap_segs)?;
         let refs: Vec<(&str, &str)> = ov_doc
             .blocks
             .iter()
@@ -3012,7 +3354,7 @@ mod tests {
         ];
         let mut p = prov();
         p.episode = ep;
-        let doc = document(&m, &p, View::Compact, &segs)?;
+        let doc = document(&m, &p, View::Timestamped, &segs)?;
         let parsed = parse_canonical_markdown(
             &doc.markdown,
             ep,
@@ -3065,7 +3407,7 @@ mod tests {
         assert_eq!(reparsed, parsed);
 
         // Empty and single-segment canonical Markdown round-trip cleanly.
-        let empty = document(&meta(), &p, View::Compact, &[])?;
+        let empty = document(&meta(), &p, View::Timestamped, &[])?;
         let empty_parsed = parse_canonical_markdown(
             &empty.markdown,
             ep,
@@ -3079,7 +3421,7 @@ mod tests {
         let single = document(
             &meta(),
             &p,
-            View::Compact,
+            View::Timestamped,
             &[seg(1, 0.0, 1.0, None, "Only line.")],
         )?;
         let single_parsed = parse_canonical_markdown(
@@ -3221,7 +3563,7 @@ mod tests {
         ];
         let mut p = prov();
         p.episode = ep;
-        let canonical = document(&m, &p, View::Compact, &segs)?;
+        let canonical = document(&m, &p, View::Timestamped, &segs)?;
         let src_doc = parse_canonical_markdown(
             &canonical.markdown,
             ep,
@@ -3283,7 +3625,7 @@ mod tests {
         );
 
         // Empty episode translates and parses cleanly.
-        let empty = document(&meta(), &p, View::Compact, &[])?;
+        let empty = document(&meta(), &p, View::Timestamped, &[])?;
         let empty_src = parse_canonical_markdown(
             &empty.markdown,
             ep,
