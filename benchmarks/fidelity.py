@@ -74,6 +74,10 @@ def evaluate(case):
     reference = words(case["reference"])
     candidate = words(case["candidate"])
     operations = align(reference, candidate)
+    scores = {index: score for index, score in case.get("candidate_logprobs", ())}
+    if any(not 0 <= index < len(candidate) or not math.isfinite(score) or score > 0
+           for index, score in scores.items()):
+        raise ValueError(f"invalid candidate logprob in {case['id']}")
     spans = []
     for span in case.get("spans", []):
         start, end = span["start"], span["end"]
@@ -87,6 +91,9 @@ def evaluate(case):
             if (op in {"substitution", "deletion"} and start <= i < end)
             or (op == "insertion" and start < i < end)
         ]
+        for error in errors:
+            if error["operation"] != "deletion" and (index := error["candidate_index"]) in scores:
+                error["candidate_logprob"] = scores[index]
         spans.append({**span, "errors": errors})
     ref_chars, hyp_chars = "".join(reference), "".join(candidate)
     retention = {}
@@ -104,10 +111,27 @@ def evaluate(case):
         "source_character_checks": retention,
         "variation_tags": case.get("variation_tags", []),
         "run": case.get("run"),
+        "verification": case.get("verification"),
     }
 
 
-def locator_audit(markdown, segments, notion=None, tokenizer=None, raw_parts=()):
+def matches_source(text, segments):
+    """Normalize whitespace runs; allow a separator only at an old segment boundary."""
+    text = " ".join(text.split())
+    offset = 0
+    for segment in segments:
+        chunk = " ".join(segment["text"].split())
+        if not chunk:
+            continue
+        if offset and text.startswith(" ", offset):
+            offset += 1
+        if not text.startswith(chunk, offset):
+            return False
+        offset += len(chunk)
+    return offset == len(text)
+
+
+def locator_audit(markdown, segments, notion=None, tokenizer=None, raw_parts=(), segment_text=None):
     """Independent compact export check over saved Markdown, segments and optional readback."""
     header, heading, body = markdown.partition("\n## Full transcript\n\n")
     if not heading:
@@ -118,6 +142,13 @@ def locator_audit(markdown, segments, notion=None, tokenizer=None, raw_parts=())
         raise ValueError("missing completeness marker or malformed transcript")
     if [s["id"] for s in segments] != list(range(1, len(segments) + 1)):
         raise ValueError("source segment IDs are not contiguous")
+    if segment_text is not None:
+        if segment_text["schema"] != "segment-text-v1" or len(segment_text["segment_spans"]) != len(segments):
+            raise ValueError("invalid segment text sidecar")
+        spans = segment_text["segment_spans"]
+        parts = [text.encode("utf-8") for text in segment_text["parts"]]
+        if raw_parts and parts != ["".join(w["text"] for w in p["words"]).encode("utf-8") for p in raw_parts]:
+            raise ValueError("segment text sidecar differs from native words")
     next_id = 1
     rows = []
     for index in range(0, len(blocks), 2):
@@ -129,24 +160,30 @@ def locator_audit(markdown, segments, notion=None, tokenizer=None, raw_parts=())
         first, last = int(first), int(last or first)
         if first != next_id or not first <= last <= len(segments):
             raise ValueError(f"noncontiguous compact locator: {locator}")
-        start = segments[first - 1]["start"]
-        end = max(s["end"] for s in segments[first - 1:last])
+        source = segments[first - 1:last]
+        start = source[0]["start"]
+        end = max(s["end"] for s in source)
+        if any(seg["speaker"] != source[0]["speaker"] for seg in source):
+            raise ValueError(f"locator crosses a source speaker boundary: {locator}")
         if timestamp and sum(int(p) * 60**i for i, p in enumerate(reversed(timestamp.split(":")))) != math.floor(start * 1000 + 0.5) // 1000:
             raise ValueError(f"locator time disagrees with source: {locator}")
         text = ESCAPE.sub(r"\1", blocks[index + 1])
-        if "".join(text.split()) != "".join(
-            token for s in segments[first - 1:last] for token in s["text"].split()
-        ):
+        if not matches_source(text, source):
             raise ValueError(f"locator speech differs from source: {locator}")
+        if segment_text is not None:
+            a, b = spans[first - 1], spans[last - 1]
+            if a["part"] != b["part"]:
+                raise ValueError(f"locator crosses a source part boundary: {locator}")
+            expected = parts[a["part"]][a["start_byte"]:b["end_byte"]].decode("utf-8")
+            expected = expected.strip().replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+            if text != expected:
+                raise ValueError(f"locator spacing differs from source: {locator}")
         rows.append({"first": first, "last": last, "start": start, "end": end, "plain": f"{locator[2:-2]}\n{text}"})
         next_id = last + 1
     if next_id != len(segments) + 1:
         raise ValueError("locators do not cover all segments")
-    if raw_parts:
-        raw_chars = "".join(token for part in raw_parts for token in part["text"].split())
-        segment_chars = "".join(token for seg in segments for token in seg["text"].split())
-        if raw_chars != segment_chars:
-            raise ValueError("segments differ from saved ASR characters")
+    if raw_parts and not matches_source(" ".join(part["text"] for part in raw_parts), segments):
+        raise ValueError("segments differ from saved ASR characters")
     chapters = []
     _, chapter_heading, chapter_body = header.partition("\n## Chapters\n\n")
     if chapter_heading:
@@ -184,6 +221,7 @@ def locator_audit(markdown, segments, notion=None, tokenizer=None, raw_parts=())
         "tokens": len(tokenizer.encode_ordinary(markdown)) if tokenizer else None,
         "readback_checked": notion is not None,
         "raw_parts_checked": len(raw_parts),
+        "native_spacing_checked": segment_text is not None,
         "chapters": chapters,
         "locators": [{k: v for k, v in row.items() if k != "plain"} for row in rows],
     }
@@ -223,6 +261,7 @@ def main():
     parser.add_argument("--segments", type=Path)
     parser.add_argument("--notion", type=Path)
     parser.add_argument("--asr-raw", type=Path, action="append", default=[], help="raw response in source part order")
+    parser.add_argument("--segment-text", type=Path, help="segment-text.json for the default compact view")
     parser.add_argument("--tokenizer", help="optional local tiktoken encoding with pre-cached data")
     args = parser.parse_args()
     try:
@@ -237,7 +276,7 @@ def main():
                 raise ValueError("human-audio-verified cases require verification provenance")
         report = {k: manifest[k] for k in ("schema", "dataset", "version", "limitations")}
         report["cases"] = [evaluate(case) for case in cases]
-        if args.markdown or args.segments or args.notion or args.tokenizer or args.asr_raw:
+        if args.markdown or args.segments or args.notion or args.tokenizer or args.asr_raw or args.segment_text:
             if not args.markdown or not args.segments:
                 raise ValueError("export audit needs both --markdown and --segments")
             tokenizer = local_tokenizer(args.tokenizer) if args.tokenizer else None
@@ -247,6 +286,7 @@ def main():
                 json.loads(args.notion.read_text(encoding="utf-8")) if args.notion else None,
                 tokenizer,
                 [json.loads(part.read_text(encoding="utf-8")) for part in args.asr_raw],
+                json.loads(args.segment_text.read_text(encoding="utf-8")) if args.segment_text else None,
             )
         summarize(report)
         print(json.dumps(report, ensure_ascii=False, indent=2))

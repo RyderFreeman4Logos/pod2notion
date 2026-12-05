@@ -1,5 +1,8 @@
 //! Admission, confirmations, and the last authorization check at the ASR submission boundary.
-use super::{Job, Status, Worker, authorized, documents, json_args, source, unix_seconds, usage};
+use super::{
+    Job, Status, Worker, authorized, documents, json_args, metadata, source, storage_used,
+    unix_seconds,
+};
 use crate::{
     Artifact, StageEvents, store,
     telegram::{Config, Rejected, limits},
@@ -244,9 +247,21 @@ impl Worker<'_> {
             match (cmd, j.status) {
                 (_, Status::Failed) if document.is_some() => { j.document = document; }
                 _ if document.is_some() => return Ok(()),
-                ("/resume", Status::Failed) => {}
+                ("/resume", Status::Failed) => {
+                    if j.metadata.is_some() && j.topic != topic {
+                        self.bot.send_text(chat, "Resume in the original topic, or use /resend URL.", reply, topic)?;
+                        return Ok(());
+                    }
+                    if metadata::pending(&j)
+                        && !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id)
+                    {
+                        self.bot.send_text(chat, "Reply to the metadata message with /resume URL, or use /resend URL.", reply, topic)?;
+                        return Ok(());
+                    }
+                }
                 ("/resend", Status::Done | Status::Failed) => {
                     j.smaller.clear();
+                    j.metadata = None;
                     for part in &mut j.sent { part.delivered = false; }
                 }
                 _ => return self.bot.message(chat,
@@ -287,6 +302,7 @@ impl Worker<'_> {
                 status: Status::Pending,
                 stage: "download".into(),
                 sent: vec![],
+                metadata: None,
                 smaller: vec![],
                 message_id,
                 topic,
@@ -330,7 +346,7 @@ impl Worker<'_> {
             self.bot.send_text(chat, hint, reply, topic)?;
             return Ok(());
         }
-        let available = cfg.max_data_bytes.saturating_sub(usage(self.root)?);
+        let available = cfg.max_data_bytes.saturating_sub(storage_used(self.root)?);
         if available == 0
             || !existing
                 && job
@@ -354,6 +370,7 @@ pub(super) struct Delivery<'a, 'b> {
     pub(super) worker: &'a Worker<'b>,
     pub(super) job: &'a mut Job,
     pub(super) path: &'a Path,
+    pub(super) meta: &'a crate::media::Metadata,
     pub(super) duration: f64,
     pub(super) remaining: f64,
 }
@@ -432,6 +449,10 @@ impl StageEvents for Delivery<'_, '_> {
             .set(format!("{stage} ({index}/{total})"));
     }
     fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
+        if kind == Artifact::OriginalAudio {
+            self.worker
+                .deliver_metadata(self.job, self.path, self.meta)?;
+        }
         self.worker.deliver(
             self.job,
             self.path,

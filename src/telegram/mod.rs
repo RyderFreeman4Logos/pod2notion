@@ -51,6 +51,7 @@ pub struct Config {
     max_queued: usize,
     max_jobs: usize,
     max_data_bytes: u64,
+    unsplit_cache_bytes: u64,
     retry_upload_bytes: Option<u64>,
     language: crate::edition::Language,
     voices: Vec<String>,
@@ -82,6 +83,7 @@ impl Default for Config {
             max_queued: 8,
             max_jobs: 128,
             max_data_bytes: 20_000_000_000,
+            unsplit_cache_bytes: 5_000_000_000,
             retry_upload_bytes: None,
             language: Default::default(),
             voices: vec![],
@@ -268,15 +270,10 @@ impl Bot {
                     method != "sendChatAction",
                     "Telegram upload indicator rate limited"
                 );
-                ensure!(
-                    attempt == 0,
-                    "Telegram {method} rate limit persisted after retry"
-                );
                 let delay = reply["parameters"]["retry_after"].as_u64().unwrap_or(1);
-                ensure!(
-                    delay <= 5,
-                    "Telegram {method} retry delay exceeds five seconds"
-                );
+                if attempt > 0 || delay > 5 {
+                    return Err(Rejected(429).into());
+                }
                 std::thread::sleep(std::time::Duration::from_secs(delay));
                 continue;
             }

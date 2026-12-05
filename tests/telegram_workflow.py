@@ -185,6 +185,9 @@ class TelegramFixture(unittest.TestCase):
                                 result["text"] = fields["text"]
                                 case.text_messages[chat, ident] = result
                                 case.messages.append(fields["text"])
+                                if method == "sendMessage" and fields["text"].startswith(case.interrupt or "\0"):
+                                    case.interrupt = None
+                                    os.kill(case.process.pid, signal.SIGKILL)
                         else:
                             key = {"sendAudio":"audio", "sendDocument":"document"}[method]
                             file = fields[key]
@@ -279,6 +282,14 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
         self.last_id[chat] = self.last_id.get(chat, 20000) + 1
         return self.last_id[chat]
 
+    def status_messages(self):
+        return (msg for msg in self.text_messages.values()
+                if not msg["text"].startswith(("Episode title (", "Episode description (")))
+
+    def metadata_messages(self):
+        return [fields for method, fields in self.wire if method == "sendMessage"
+                and fields["text"].startswith(("Episode title (", "Episode description ("))]
+
     def calls(self):
         log = self.root/"calls"
         return [json.loads(l) for l in log.read_text().splitlines()] if log.exists() else []
@@ -322,6 +333,77 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
 
 class Delivery(TelegramFixture):
+    def test_episode_metadata_receipts_recover_and_resend_full_text(self):
+        self.groups()
+        topic = 91
+        title = " 標題 🦦 " * 93
+        source = (" <b>節目</b> *_* 🦦\nhttps://example.org/" + "x" * 4767
+                  + "\r\n" + "延伸閱讀🦦" * 1100 + "\t\\u{d}\n ")
+        (self.root/"metadata-fixture.json").write_text(json.dumps({"title": title, "description": source}))
+        self.interrupt = "Episode description (1/"
+        self.poll(group(1, topic=topic), expected=-signal.SIGKILL)
+        receipts = self.job()["metadata"]["receipts"]
+        self.assertEqual(len(receipts), 2)
+        self.assertTrue(receipts[0]["message_id"])
+        self.assertIsNone(receipts[1]["message_id"])
+        self.assertFalse(self.media)
+        self.assertFalse(self.paid())
+        quote = next(m for m in self.text_messages.values() if m["text"].startswith("Episode description"))
+        self.poll(group(1, topic=topic))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(len(self.metadata_messages()), 2)
+        self.poll(group(2, "/resume " + URL, topic=topic, reply=dict(quote, forward_origin={})),
+                  group(3, "/resume " + URL, topic=topic + 1, reply=quote),
+                  group(4, "/resume " + URL, topic=topic, reply=quote, user=24))
+        self.assertFalse(self.media)
+        self.assertEqual(len(self.metadata_messages()), 2)
+        self.poll(group(5, "/resume " + URL, topic=topic, reply=quote))
+        self.assertEqual(self.job()["status"], "Done")
+        sent = self.metadata_messages()
+        self.assertGreaterEqual(len(sent), 4)
+        self.assertEqual(sent[0]["text"].split("\n", 1)[1][:-2], title)
+        expected = source.replace("\\", "\\\\").replace("\r", r"\u{d}").replace("\t", r"\u{9}")
+        self.assertEqual("".join(row["text"].split("\n", 1)[1][:-2] for row in sent[1:]), expected)
+        for row in sent:
+            self.assertLessEqual(len(row["text"].encode("utf-16-le")) // 2, 4096)
+            self.assertNotIn("parse_mode", row)
+            self.assertEqual(row["chat_id"], GROUP)
+            self.assertEqual(row["message_thread_id"], topic)
+            self.assertTrue(row["link_preview_options"]["is_disabled"])
+        self.assertEqual([row["reply_parameters"]["message_id"] for row in sent],
+                         [1001, 1001] + [1005] * (len(sent) - 2))
+        receipts = self.job()["metadata"]["receipts"]
+        self.assertEqual(len(receipts), len(sent))
+        self.assertEqual(receipts[1]["message_id"], quote["message_id"])
+        self.assertEqual(len({r["digest"] for r in receipts}), len(sent))
+        calls = self.calls()
+        self.poll(group(6, topic=topic))
+        self.assertEqual(self.metadata_messages(), sent)
+        self.poll(group(7, "/resend " + URL, topic=topic))
+        self.assertEqual(len(self.metadata_messages()), 2 * len(sent))
+        self.assertNotEqual(receipts[0]["digest"], self.job()["metadata"]["receipts"][0]["digest"])
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_episode_metadata_definite_rejection_resumes_missing_description(self):
+        def reject(method, fields):
+            if method == "sendMessage" and fields["text"].startswith("Episode description"):
+                return 400
+            return 200
+        self.delivery_status = reject
+        self.poll(update(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertFalse(self.paid())
+        self.assertEqual(len(self.job()["metadata"]["receipts"]), 1)
+        self.delivery_status = lambda *_: 200
+        self.poll(update(2, "/resume " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        sent = self.metadata_messages()
+        self.assertEqual(len(sent), 3)
+        self.assertEqual(sent[1], sent[2])
+        self.assertIn("No description was provided by the source.", sent[2]["text"])
+        self.assertEqual(len(self.paid()), 1)
+
     def test_idle_poller_resumes_legacy_job_in_new_update_sequence(self):
         (self.root/"lose-audio").touch()
         self.poll(update(900))
@@ -448,7 +530,7 @@ class Delivery(TelegramFixture):
         transcript, translation = self.media[-2:]
         self.assertIn(b"END OF TRANSCRIPT", transcript[2])
         self.assertNotIn("hymt", [row[0] for row in transcript[3]])
-        self.assertIn(b"Schema: translated-v1", translation[2])
+        self.assertIn(b"Schema: translated-v2", translation[2])
         self.assertNotIn("md2audio", [row[0] for row in translation[3]])
         retries = [t for s,t in self.times if s=="Translation"]
         self.assertGreaterEqual(retries[1]-retries[0], 1)
@@ -539,7 +621,7 @@ class Delivery(TelegramFixture):
         self.poll()
         self.assertFalse(source.exists())
         self.assertIsNone(self.job().get("notice"))
-        (status,) = self.text_messages.values()
+        (status,) = self.status_messages()
         self.assertEqual(set(attempts), {status["message_id"]})
         self.assertRegex(status["text"], r"^Completed\.\nhttps://notion\.so/\S+$")
         self.assertEqual(len(self.media), 5)
@@ -698,12 +780,13 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         for interval in (refreshes[0] - first, refreshes[1] - refreshes[0]):
             self.assertGreaterEqual(interval, 3)
             self.assertLess(interval, 5.5)
-        (status,) = self.text_messages.values()
+        (status,) = self.status_messages()
         self.assertEqual(status["chat"]["id"], GROUP)
         sends = [i for i, (m, _) in enumerate(self.wire) if m == "sendMessage"]
         edits = [(i, f) for i, (m, f) in enumerate(self.wire) if m == "editMessageText"]
         media = [i for i, (m, _) in enumerate(self.wire) if m in ("sendAudio", "sendDocument")]
-        self.assertEqual(len(sends), 1)
+        self.assertEqual(len(sends), 3)
+        self.assertLess(sends[-1], media[0])
         self.assertLess(sends[0], media[0])
         self.assertTrue(any(media[0] < i < media[-1] for i, _ in edits))
         self.assertGreater(edits[-1][0], media[-1])
@@ -722,7 +805,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.poll(update(1))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
-        (status,) = self.text_messages.values()
+        (status,) = self.status_messages()
         self.assertEqual(set(denied), {status["message_id"]})
         self.assertEqual(len(self.paid()), 1)
 
@@ -1086,6 +1169,64 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
         self.assertTrue(all(len(m[2]) <= self.cap for m in resent if isinstance(m[2], bytes)))
         self.assertEqual(len(self.paid()), 1)
 
+
+    def test_split_delivery_preserves_complete_audio_before_upload_and_cleanup(self):
+        self.cap = 14000
+        self.top = "retain_audio=false\n"
+        self.extra = "unsplit_cache_bytes=1000\n"
+        self.env["XDG_CACHE_HOME"] = str(self.root / "custom-cache")
+        cache = self.root / "custom-cache/pod2notion/telegram/unsplit"
+        result = self.poll(update(1))
+        self.assertIn("at most 1000 bytes fit", result.stderr)
+        self.assertEqual(self.media, [])
+        self.assertEqual(len(self.paid()), 0)
+        source = next((self.data / "episodes").glob("*/download/*.m4a"))
+        self.assertTrue(source.is_file())
+        limit = source.stat().st_size + (self.root / "tts.mp3").stat().st_size
+        self.extra = f"unsplit_cache_bytes={limit}\n"
+        victim = cache / ("1" * 64) / "old.mp3"
+        victim.parent.mkdir()
+        victim.write_bytes(bytes(source.stat().st_size))
+
+        def reject_second(method, fields):
+            if method == "sendAudio" and b"OriginalAudio (2/" in fields.get("caption", b""):
+                return 413
+            return 200
+
+        self.delivery_status = reject_second
+        self.poll(update(2, "/resume " + URL))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertFalse(victim.exists())
+        cached_original, = cache.glob("*/*.m4a")
+        expected = source.read_bytes()
+        self.assertEqual(cached_original.read_bytes(), expected)
+        self.assertNotEqual(cached_original.stat().st_ino, source.stat().st_ino)
+        self.assertEqual(cached_original.stat().st_mode & 0o777, 0o600)
+        self.assertIn("original", cached_original.name)
+        cached_original.write_bytes(b"corrupt")
+        (cache / ".unsplit-copy-test-interrupted").write_bytes(b"incomplete")
+
+        self.delivery_status = lambda *_: 200
+        self.poll(update(3, "/resume " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(cached_original.read_bytes(), expected)
+        self.assertFalse(source.exists())
+        self.assertFalse((cache / ".unsplit-copy-test-interrupted").exists())
+        speech, = cache.glob("*/*.mp3")
+        self.assertEqual(speech.read_bytes(), (self.root / "tts.mp3").read_bytes())
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_single_audio_and_disabled_cache_do_not_materialize_full_copies(self):
+        cache = self.root / ".cache/pod2notion/telegram/unsplit"
+        self.poll(update(1))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertFalse(cache.exists())
+        self.cap = 14000
+        self.extra = "unsplit_cache_bytes=0\n"
+        self.poll(update(2, "/resend " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertFalse(cache.exists())
+
     def test_expired_file_id_falls_back_only_on_bad_request(self):
         self.poll(update(1))
         def expired(method, fields):
@@ -1133,7 +1274,7 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
         self.assertTrue(failed["notice"])
         self.assertNotIn(failed["notice"], self.messages)
         self.assertTrue(rejected)
-        self.assertEqual(len(self.text_messages), 2)
+        self.assertEqual(len(list(self.status_messages())), 2)
         self.assertEqual(len(self.paid()), 2)
         self.delivery_status = lambda *_: 200
         self.poll()

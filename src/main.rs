@@ -4,6 +4,7 @@ mod edition;
 mod filename;
 mod media;
 mod notion;
+mod quality;
 mod render;
 mod store;
 #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
@@ -73,6 +74,14 @@ enum Action {
         #[arg(long)]
         revision: Option<u32>,
     },
+    /// Build an uncertainty report from a saved ASR revision without external tools
+    Quality {
+        episode: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[command(flatten)]
+        options: quality::Options,
+    },
     Status {
         episode: String,
     },
@@ -135,6 +144,9 @@ struct Export {
     /// Use legacy per-segment Markdown and Notion blocks instead of compact paragraphs
     #[arg(long)]
     granular: bool,
+    /// Include playback times in the original-language compact Markdown and Notion blocks
+    #[arg(long, conflicts_with = "granular")]
+    timestamped: bool,
 }
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,7 +245,7 @@ struct Transcript {
 }
 fn export(ep: &Path, rev: &Path, id: &str, options: &Export) -> Result<Transcript> {
     let plan: Plan = read(&rev.join("plan.json"))?;
-    let segs = render::segments(asr::replay(rev, &plan)?)?;
+    let (segs, layout) = render::source_layout(asr::replay(rev, &plan)?)?;
     let asr_fp = asr::source_fingerprint(rev, &plan)?;
     let meta: media::Metadata = read(&ep.join("metadata.json"))?;
     let rev_name = rev
@@ -248,17 +260,35 @@ fn export(ep: &Path, rev: &Path, id: &str, options: &Export) -> Result<Transcrip
         duration: plan.duration,
         asr_fingerprint: &asr_fp,
     };
-    let (canonical_md, doc) = if options.granular {
-        let compact = render::document(&meta, &info, render::View::Compact, &segs)?;
-        let granular = render::document(&meta, &info, render::View::Granular, &segs)?;
-        (Some(compact.markdown), granular)
+    let (canonical_md, doc) = if options.granular || options.timestamped {
+        let compact = render::document_with_source(
+            &meta,
+            &info,
+            render::View::Compact,
+            &segs,
+            Some(&layout),
+        )?;
+        let view = if options.granular {
+            render::View::Granular
+        } else {
+            render::View::Timestamped
+        };
+        let projection = render::document_with_source(&meta, &info, view, &segs, None)?;
+        (Some(compact.markdown), projection)
     } else {
         (
             None,
-            render::document(&meta, &info, render::View::Compact, &segs)?,
+            render::document_with_source(
+                &meta,
+                &info,
+                render::View::Compact,
+                &segs,
+                Some(&layout),
+            )?,
         )
     };
     save(&rev.join("segments.json"), &segs)?;
+    save(&rev.join("segment-text.json"), &layout)?;
     atomic(
         &rev.join("transcript.original.md"),
         canonical_md.as_deref().unwrap_or(&doc.markdown).as_bytes(),
@@ -497,17 +527,18 @@ fn process_stages(
     if let Some(lang) = r.edition.translate
         && (r.no_notion || defer_publication)
         && !r.export.granular
+        && !r.export.timestamped
         && r.export.format.unwrap_or(Format::Md) == Format::Md
         && dir.join("transcript.original.md").is_file()
     {
         let asr_fp = asr::source_fingerprint(&dir, &plan)?;
         let seg_fp = render::fingerprint(&render::segments(asr::replay(&dir, &plan)?)?)?;
-        if render::legacy_compact(
-            &fs::read_to_string(dir.join("transcript.original.md"))?,
-            id,
-            &rev_name,
-            &seg_fp,
-        )? {
+        let canonical = fs::read_to_string(dir.join("transcript.original.md"))?;
+        if render::legacy_compact(&canonical, id, &rev_name, &seg_fp)?
+            || !render::parse_canonical_markdown(&canonical, id, &rev_name, &asr_fp, &seg_fp)?
+                .duration
+                .is_empty()
+        {
             export(&ep, &dir, id, &r.export)?;
         }
         let source = edition::SourceProvenance {
@@ -711,6 +742,25 @@ fn run() -> Result<()> {
                 println!("{}", t.path.display());
                 Ok(())
             }
+        }
+        Action::Quality {
+            episode: id,
+            revision: version,
+            options,
+        } => {
+            let ep = episode(&root, &id)?;
+            let _lock = lock(&ep)?;
+            let num = match version {
+                Some(n) => n,
+                None => revision(&ep)?,
+            };
+            quality::run(
+                &ep.join(format!("r{num}")),
+                &id,
+                num,
+                options,
+                &mut io::stdout().lock(),
+            )
         }
         Action::Status { episode: id } => {
             let ep = episode(&root, &id)?;

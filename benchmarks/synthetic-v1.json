@@ -9,6 +9,7 @@
       "kind": "synthetic",
       "reference": "If Akash uses a Kalman filter, do not give all samples 15 milligrams. Pause. The control group stayed awake. I was about to—",
       "candidate": "If Akash uses a common filter, do give some samples 50 milligrams. Pause. I was about to—",
+      "candidate_logprobs": [[10, -0.0001]],
       "spans": [
         {"kind": "conditional", "text": "If Akash uses a Kalman filter", "start": 0, "end": 6},
         {"kind": "name", "text": "Akash", "start": 1, "end": 2},

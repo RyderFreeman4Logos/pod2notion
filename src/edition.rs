@@ -123,12 +123,13 @@ fn translated_matches_canonical(
     canonical: &render::ParsedDocument,
     translated: &render::ParsedDocument,
 ) -> bool {
+    let migrate_timestamps = canonical.duration.is_empty() && !translated.duration.is_empty();
     canonical.title == translated.title
         && canonical.source == translated.source
         && canonical.episode == translated.episode
         && canonical.publisher == translated.publisher
         && canonical.published == translated.published
-        && canonical.duration == translated.duration
+        && (migrate_timestamps || canonical.duration == translated.duration)
         && canonical.asr == translated.asr
         && canonical.revision == translated.revision
         && canonical.asr_fingerprint == translated.asr_fingerprint
@@ -139,7 +140,11 @@ fn translated_matches_canonical(
             .entries
             .iter()
             .zip(&translated.entries)
-            .all(|(a, b)| a.start == b.start && a.first_id == b.first_id && a.last_id == b.last_id)
+            .all(|(a, b)| {
+                (migrate_timestamps || a.start == b.start)
+                    && a.first_id == b.first_id
+                    && a.last_id == b.last_id
+            })
 }
 
 fn translate_turn(dir: &Path, lang: Language, source: &str, fresh: bool) -> Result<String> {
@@ -512,7 +517,7 @@ fn translate_canonical_document(
     lang: Language,
     fresh: bool,
     stages: &mut crate::Stages<'_>,
-) -> Result<(String, render::ParsedDocument)> {
+) -> Result<String> {
     let mut entries = Vec::with_capacity(canonical_doc.entries.len());
     for (i, entry) in canonical_doc.entries.iter().enumerate() {
         if let Some(events) = &mut stages.0 {
@@ -528,17 +533,7 @@ fn translate_canonical_document(
             text,
         });
     }
-    let md = render::render_translated_markdown(canonical_doc, lang.code(), "hymt", &entries)?;
-    let doc = render::parse_translated_markdown(
-        &md,
-        &canonical_doc.episode,
-        &canonical_doc.revision,
-        &canonical_doc.asr_fingerprint,
-        &canonical_doc.segments_fingerprint,
-        lang.code(),
-    )?;
-    atomic(&dir.join("transcript.md"), md.as_bytes())?;
-    Ok((md, doc))
+    render::render_translated_markdown(canonical_doc, lang.code(), "hymt", &entries)
 }
 
 fn build_audio_plan(
@@ -678,7 +673,7 @@ pub fn generate(
         if render::legacy_translation(&saved, &canonical_doc, lang.code())? {
             None
         } else {
-            let parsed = render::parse_translated_markdown(
+            let mut parsed = render::parse_translated_markdown(
                 &saved,
                 source.episode,
                 source.revision,
@@ -692,7 +687,28 @@ pub fn generate(
                     transcript_path.display()
                 )
             })?;
-            translated_matches_canonical(&canonical_doc, &parsed).then_some(saved)
+            let same_passages = parsed.duration.is_empty()
+                || canonical_doc.entries.iter().all(|entry| {
+                    dir.join(format!(
+                        "{}.json",
+                        hash(normalize_paragraph(&entry.text).as_bytes())
+                    ))
+                    .is_file()
+                });
+            if same_passages && translated_matches_canonical(&canonical_doc, &parsed) {
+                for (entry, source) in parsed.entries.iter_mut().zip(&canonical_doc.entries) {
+                    entry.start.clone_from(&source.start);
+                }
+                Some(render::render_translated_markdown(
+                    &canonical_doc,
+                    lang.code(),
+                    "hymt",
+                    &parsed.entries,
+                )?)
+            } else {
+                eprintln!("Transcript passages changed; reusing translation for matching passages");
+                None
+            }
         }
     } else {
         None
@@ -700,8 +716,9 @@ pub fn generate(
     ensure_translation_source(&dir, &expected_source)?;
     let markdown = match cached {
         Some(saved) => saved,
-        None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1, stages)?.0,
+        None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1, stages)?,
     };
+    atomic(&transcript_path, markdown.as_bytes())?;
 
     let filename = format!("{}.{}", source.filename, lang.code());
     let path = dest.join(format!("{filename}.md"));
@@ -951,7 +968,7 @@ mod tests {
                 duration: 10.0,
                 asr_fingerprint: &asr_fp,
             },
-            render::View::Compact,
+            render::View::Timestamped,
             &segs,
         )?;
         let canonical = render::parse_canonical_markdown(

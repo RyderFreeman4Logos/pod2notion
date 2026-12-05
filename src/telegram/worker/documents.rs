@@ -1,5 +1,5 @@
 //! Authorized document jobs share the episode queue and delivery receipts.
-use super::{Job, Worker, check_space, store, usage};
+use super::{Job, Worker, check_space, storage_used, store};
 use crate::{
     doc::{self, Options, Target},
     filename::component,
@@ -288,7 +288,7 @@ impl Worker<'_> {
         if incoming.try_exists()? {
             fs::remove_dir_all(&incoming)?;
         }
-        let limit = cap.min(cfg.max_data_bytes.saturating_sub(usage(self.root)?));
+        let limit = cap.min(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?));
         let expected_bytes = pinned.as_ref().map(|r| r.bytes).or(doc.size);
         ensure!(
             limit > 0 && expected_bytes.is_none_or(|n| n <= limit),
