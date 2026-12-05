@@ -9,6 +9,7 @@ from pathlib import Path
 APP = Path(sys.argv.pop(1)).resolve()
 URL = "https://example.org/p"
 EXPORT_STEM = "＜Talk＞_id⧸1"
+BENCHMARK = Path(__file__).resolve().parents[1] / "benchmarks"
 
 class Workflow(unittest.TestCase):
     def setUp(self):
@@ -902,6 +903,38 @@ if "--dry-run" not in args:
             "**00:00:14 | S00006**",
         ]:
             self.assertIn(expected, md_with_chapters)
+
+        benchmark = subprocess.run([
+            sys.executable, BENCHMARK / "fidelity.py", BENCHMARK / "synthetic-v1.json",
+            "--markdown", self.root / f"{EXPORT_STEM}.md", "--segments", ep / "r1/segments.json",
+            "--notion", ep / "notion/blocks.json",
+            "--asr-raw", ep / "r1/part-0000/asr.raw.json",
+        ], capture_output=True, text=True)
+        self.assertEqual(benchmark.returncode, 0, benchmark.stderr)
+        report = json.loads(benchmark.stdout)
+        critical, style = report["cases"]
+        self.assertEqual(critical["word"], {
+            "insertion": 0, "deletion": 6, "substitution": 3, "reference_units": 23, "error_rate": 9 / 23,
+        })
+        self.assertEqual({s["kind"]: len(s["errors"]) for s in critical["critical_spans"]}, {
+            "conditional": 1, "name": 0, "term": 1, "negation": 1, "quantifier": 1,
+            "number": 1, "unit": 0, "proposition": 5, "interruption": 0,
+        })
+        self.assertEqual(style["word"]["error_rate"], 0)
+        self.assertFalse(style["source_character_checks"]["exact_without_whitespace"])
+        audited = report["export"]
+        self.assertTrue(audited["readback_checked"])
+        self.assertEqual(audited["raw_parts_checked"], 1)
+        self.assertEqual([(r["first"], r["last"]) for r in audited["locators"]], [(1, 2), (3, 4), (5, 5), (6, 6)])
+        self.assertEqual([(r["first"], r["last"]) for r in audited["chapters"]], [(1, 2), (3, 4), (6, 6)])
+        damaged = self.root / "damaged.md"
+        damaged.write_text(md_with_chapters.replace("Deep dive starts.", "Deep dive ends."))
+        negative = subprocess.run([
+            sys.executable, BENCHMARK / "fidelity.py", BENCHMARK / "synthetic-v1.json",
+            "--markdown", damaged, "--segments", ep / "r1/segments.json",
+        ], capture_output=True, text=True)
+        self.assertNotEqual(negative.returncode, 0)
+        self.assertIn("locator speech differs from source", negative.stderr)
 
         # Offline replay without chapters merges the same-speaker span into 1 block while keeping
         # segments.json, SRT/VTT, ASR fingerprint, and Segments fingerprint byte-identical.
