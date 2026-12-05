@@ -7,6 +7,7 @@ mod media;
 mod notion;
 mod quality;
 mod render;
+mod second_pass;
 mod store;
 #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
 mod telegram;
@@ -82,6 +83,14 @@ enum Action {
         revision: Option<u32>,
         #[command(flatten)]
         options: quality::Options,
+    },
+    /// Preview or run selective second-pass ASR using cached source audio
+    SecondPass {
+        episode: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[command(flatten)]
+        options: second_pass::Options,
     },
     Status {
         episode: String,
@@ -606,7 +615,15 @@ fn process_stages(
             &ep.join(&audio.file),
         )?;
         if !complete {
-            asr::transcribe(&dir, estimate, &audio, &plan, (id, &rev_name), r, stages)?;
+            asr::transcribe(
+                &dir,
+                estimate,
+                (&audio, &ep.join(&audio.file)),
+                &plan,
+                (id, &rev_name),
+                r,
+                stages,
+            )?;
         }
     }
     if complete {
@@ -852,6 +869,23 @@ fn run() -> Result<()> {
                 options,
                 &mut io::stdout().lock(),
             )
+        }
+        Action::SecondPass {
+            episode: id,
+            revision: version,
+            options,
+        } => {
+            let ep = episode(&root, &id)?;
+            let _lock = lock(&ep)?;
+            let num = match version {
+                Some(n) => n,
+                None => revision(&ep)?,
+            };
+            #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+            let rate = cfg.telegram.asr_usd_per_hour;
+            #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
+            let rate = 0.20;
+            second_pass::run(&ep, &id, num, options, rate)
         }
         Action::Status { episode: id } => {
             let ep = episode(&root, &id)?;

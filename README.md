@@ -105,6 +105,22 @@ Markdown 与 Notion 默认输出 `compact-v3`，译文使用 `translated-v2`。�
 
 `pod2notion quality "$episode"` 从同一份原始响应离线生成 `rN/quality.json`。`--revision` 可指定已缓存的版本，`--index 20` 输出最多 20 行按段号索引的复核线索。报告记录原始词序、映射后的时间、段号、两种指纹和 logprob 的可用范围。疑似低置信词、数字、否定词等词形，以及较长的间隔，只作为人工复核候选。旧响应缺少类型或 logprob 时会计入覆盖统计。
 
+### 二次转录复核
+
+`second-pass` 使用当前 ASR 版本对应的缓存原始音频。按原始时间挑出低置信词、数字、否定词、术语形态和可能遗漏的间隔。可用 `--segment S00123` 补充段号，或配合 `--only-segments` 只复核指定段落。默认最多 6 段、合计 60 秒，每段上限 30 秒。预览会列出实际区间、理由、模型和费用上限。
+
+```bash
+pod2notion second-pass "$episode" --local-cli /path/to/adapter --local-model model@revision
+pod2notion second-pass "$episode" --local-cli /path/to/adapter --local-model model@revision \
+  --apply PREVIEW_ID --stdout | your-review-tool
+```
+
+本地可执行程序只收到一个 FLAC 路径，返回 JSON `{"text":"…","words":[{"text":"…","start":0.2,"end":0.4,"logprob":-0.1}]}`。词列表、相对于片段的起止时间和 logprob 可省略。请在模型或配置更新后同步更新 `--local-model`。可参考 [本地 Whisper 适配器](benchmarks/whisper_window.py)。
+
+使用 ElevenLabs 时把本地选项换成 `--cloud-model scribe_v3`。显式执行还须提供 `--max-usd`，上限按完整预览计入已提交片段。每次提交单独落盘。重新运行相同预览会复用已完成响应，未知结果会停住。拿到提供方转录 ID 后可用 `--apply PREVIEW_ID --recover-id REQUEST_KEY=PROVIDER_ID` 取回该区间，之后继续执行。该命令从 CLI 手动触发，预算由本次显式限额控制。
+
+完整报告保存在原版本的 `second-pass/` 下，含两份词证据、原始段号和时间、差异及响应哈希。`--stdout` 输出紧凑的差异 JSON。差异可供人工复核，两次结果一致也可能同时识别错。原转录和字幕保持原样。
+
 默认阈值 `--logprob-cutoff -0.4` 接近本机现存 Scribe v3 响应的词 logprob 第 1 百分位。词形线索会命中高置信的词，且可能漏掉真正的识别错误。此阈值尚无带音频真值的 Scribe 样本可估计精确率和召回率。`--gap-seconds` 默认 5 秒，仅计入提交给 ASR 的音频。报告不改变默认转录稿或触发新请求。[ElevenLabs 响应示例](https://elevenlabs.io/docs/api-reference/speech-to-text/get/)
 
 ## 中英互译与译文音频

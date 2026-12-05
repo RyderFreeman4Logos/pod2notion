@@ -522,13 +522,12 @@ pub(crate) fn recover_only(dir: &Path, plan: &Plan, id: &str) -> Result<()> {
 pub fn transcribe(
     dir: &Path,
     estimate: Submissions,
-    audio: &Audio,
+    (audio, source): (&Audio, &Path),
     plan: &Plan,
     (id, revision): (&str, &str),
     run: &crate::Run,
     stages: &mut crate::Stages<'_>,
 ) -> Result<()> {
-    let episode = dir.parent().context("revision has no episode directory")?;
     let mut recover = run.recover_id.as_deref();
     for (i, p) in plan.parts.iter().enumerate() {
         let part = dir.join(format!("part-{i:04}"));
@@ -557,7 +556,6 @@ pub fn transcribe(
             }
             continue;
         }
-        let source = episode.join(&audio.file);
         ensure!(
             !pending.exists() || run.retry_unknown,
             "part {i} has an unknown ASR outcome; use --recover-id ID or --retry-unknown (may bill again)"
@@ -567,15 +565,15 @@ pub fn transcribe(
             i < estimate.end,
             "ASR checkpoints changed; resume to check remaining submissions"
         );
-        let input = if media::provider_format(&source)
+        let input = if media::provider_format(source)
             && plan.parts.len() == 1
             && p.kept.is_empty()
             && p.start == 0.
             && p.end == audio.duration
         {
-            &source
+            source
         } else {
-            media::chunk(&source, &temp, p)?;
+            media::chunk(source, &temp, p)?;
             &temp
         };
         media::verify_channels(input, plan.settings.native.multi_channel)?;

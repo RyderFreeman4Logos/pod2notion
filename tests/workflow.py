@@ -103,6 +103,20 @@ class Workflow(unittest.TestCase):
             "--model", "scribe_v1", "--context-keyterms", success=False).stderr)
         self.assertEqual(self.count_asr(), 1)
 
+    def test_contextual_terms_ignore_url_and_cross_separator_tokens(self):
+        (self.root/"metadata-fixture.json").write_text(json.dumps({
+            "title":"An Interview | Alice Smith",
+            "description":"Project https://example.org/QA4W?token=ARC8 Project\n"
+                          "Read [www.example.org/XTP8] and email Creator@Example.NET",
+            "tags":["https://example.org/KB5C", "NLP"],
+        }))
+        glossary = self.root/"terms.txt"
+        glossary.write_text("ARC8\nQA4W\nXTP8\nKB5C\nInterview Alice\nAlice Smith\n")
+        opt = json.loads(self.call(URL, "--asr-preview", "--context-keyterms",
+                                   "--keyterm-glossary", str(glossary)).stdout)
+        self.assertEqual(set(opt["settings"]["keyterms"]), {"Alice Smith", "NLP", "An Interview"})
+        self.assertEqual(self.count_asr(), 0)
+
     def test_true_channel_cost_and_overlapping_word_timelines(self):
         import shutil
         source = self.root/"input.m4a"
@@ -659,6 +673,101 @@ if "--dry-run" not in args:
         self.assertEqual((rev / "transcript.original.md").read_bytes(), original)
         self.assertTrue(all(p.read_bytes() == raw for p, raw in saved_raw.items()))
         self.assertEqual(self.count_asr(), 2)
+
+    def test_second_pass_preview_cloud_budget_resume_and_recovery(self):
+        (self.root/"second-pass-fixture").touch()
+        (self.root/"quality").touch()
+        (self.root/"long").touch()
+        self.call(URL, "--no-notion")
+        ep = self.episode
+        original = {p: p.read_bytes() for p in (ep/"r1").glob("**/*") if p.is_file()}
+        args = ["second-pass", ep.name, "--cloud-model", "scribe_v2", "--segment", "S00001",
+                "--segment", "S00001", "--segment", "S00003", "--only-segments", "--context-seconds", "0.3"]
+        preview = json.loads(self.call(*args).stdout)
+        self.assertEqual(self.count_asr(), 2)
+        p = preview["preview"]
+        self.assertEqual(len(p["windows"]), 2)
+        self.assertEqual(p["windows"][0]["start_ms"], 0)
+        self.assertEqual(p["windows"][1]["start_ms"], 27000_200)
+        self.assertGreater(p["estimated_usd_upper_bound"], 0)
+        self.assertFalse((ep/"second-pass-cache").exists())
+        self.assertIn("exceed", self.call(*args, "--max-requests", "1", success=False).stderr)
+        self.assertIn("preview changed", self.call(*args, "--apply", "fake", "--max-usd", "2", success=False).stderr)
+        apply = [*args, "--apply", preview["preview_id"]]
+        self.assertIn("requires --max-usd", self.call(*apply, success=False).stderr)
+        self.assertIn("exceeds", self.call(*apply, "--max-usd", "0", success=False).stderr)
+        self.assertEqual(self.count_asr(), 2)
+        approved = [*apply, "--max-usd", "0.001"]
+        self.assertIn("request retained", self.call(*approved, success=False).stderr)
+        self.assertEqual(self.count_asr(), 4)
+        self.assertIn("unknown ASR outcome", self.call(*approved, success=False).stderr)
+        self.assertEqual(self.count_asr(), 4)
+        key = p["request_keys"][1]
+        self.call(*apply, "--recover-id", "bad=transcript-fixture", success=False)
+        self.call(*apply, "--recover-id", f"{key}=transcript-fixture")
+        report = json.loads(self.call(*approved, "--stdout").stdout)
+        self.assertEqual(report["preview_id"], preview["preview_id"])
+        first, second = report["windows"]
+        self.assertTrue(any(d["op"] == "replace" and d["source"]["text"] == "50"
+                            and d["alternate"]["text"] == "70" and d["alternate"]["logprob"] == -0.15
+                            for d in first["differences"]))
+        self.assertTrue(any(d["op"] == "omission" and d["source"]["text"] == "not"
+                            and d["source"]["origin"] == {"part":1, "segment_id":3, "word_index":4}
+                            and d["source"]["start"] > 27001 for d in second["differences"]))
+        saved = Path(self.call(*approved).stdout.strip())
+        self.assertEqual(saved.parent.parent, ep/"r1")
+        self.assertEqual(self.count_asr(), 4)
+        actions = [json.loads(row)[0] for row in (self.root/"calls").read_text().splitlines()]
+        self.assertTrue(set(actions) <= {"ffmpeg", "ffprobe", "elevenlabs", "yt-dlp"})
+        self.assertTrue(all(p.read_bytes() == data for p, data in original.items()))
+        next((ep/"download").iterdir()).unlink()
+        self.assertIn("original audio is missing", self.call(*args, success=False).stderr)
+
+    def test_second_pass_local_vad_original_timing_and_repeat_cache(self):
+        import shutil
+        source = self.root/"input.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            r"aevalsrc=if(between(t\,3\,15)\,0\,0.1*sin(2*PI*440*t)):s=16000:d=23",
+            "-c:a", "alac", source], check=True)
+        for name in ("ffprobe", "ffmpeg"):
+            (self.bin/name).unlink()
+            (self.bin/name).symlink_to(shutil.which(name))
+        (self.root/"quality").touch()
+        self.call(URL, "--vad", "--no-notion")
+        ep = self.episode
+        adapter = self.root/"adapter"
+        receipt = self.root/"adapter-call"
+        real_ffprobe = shutil.which("ffprobe")
+        adapter.write_text(f"""#!{sys.executable}
+import json, pathlib, subprocess, sys
+with pathlib.Path({str(receipt)!r}).open('a') as log:
+    print(subprocess.check_output([{real_ffprobe!r}, '-v', 'error', '-show_entries',
+        'format=duration', '-of', 'csv=p=0', sys.argv[1]]).decode().strip(), file=log)
+print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"end":0.6}},
+    {{"text":"changed","start":1.0,"end":1.2}}]}}))
+""")
+        adapter.chmod(0o700)
+        args = ["second-pass", ep.name, "--local-cli", str(adapter), "--local-model", "fixture/v1",
+                "--segment", "S00002", "--only-segments", "--context-seconds", "0"]
+        merged_args = [*args[:-2], "--context-seconds", "9", "--segment", "S00001"]
+        merged = json.loads(self.call(*merged_args).stdout)["preview"]["windows"]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["segment_ids"], [1, 2])
+        self.assertIn("exceed", self.call(*merged_args, "--max-seconds", "20", success=False).stderr)
+        preview = json.loads(self.call(*args).stdout)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(preview["preview"]["estimated_usd_upper_bound"], 0)
+        self.assertEqual(preview["preview"]["windows"][0]["start_ms"], 20000)
+        apply = [*args, "--apply", preview["preview_id"], "--stdout"]
+        report = json.loads(self.call(*apply).stdout)
+        difference = next(d for d in report["windows"][0]["differences"] if d["op"] == "replace")
+        self.assertEqual(difference["source"]["text"], "delay")
+        self.assertAlmostEqual(difference["source"]["start"], 21.1, places=3)
+        self.assertAlmostEqual(difference["alternate"]["start"], 21.0)
+        self.assertEqual(report, json.loads(self.call(*apply).stdout))
+        self.assertEqual(len(receipt.read_text().splitlines()), 1)
+        self.assertAlmostEqual(float(receipt.read_text()), 2.0, places=2)
+        self.assertEqual(self.count_asr(), 1)
 
     def test_compact_vs_granular_and_in_place_migration(self):
         (self.root/"monologue").touch()

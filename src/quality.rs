@@ -9,13 +9,27 @@ use std::{collections::BTreeMap, io::Write, path::Path};
 pub(crate) struct Options {
     /// Native word logprob cutoff used to flag candidates for review
     #[arg(long, default_value_t = -0.4, allow_negative_numbers = true)]
-    logprob_cutoff: f64,
+    pub(crate) logprob_cutoff: f64,
     /// Minimum gap on audio actually submitted to the provider, in seconds
     #[arg(long, default_value_t = 5.)]
-    gap_seconds: f64,
+    pub(crate) gap_seconds: f64,
     /// Display a compact index using segment IDs (up to 100 entries)
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
-    index: Option<u32>,
+    pub(crate) index: Option<u32>,
+}
+
+impl Options {
+    pub(crate) fn validate(self) -> Result<()> {
+        ensure!(
+            self.logprob_cutoff.is_finite() && self.logprob_cutoff <= 0.,
+            "logprob cutoff must be finite and at most zero"
+        );
+        ensure!(
+            self.gap_seconds.is_finite() && self.gap_seconds > 0.,
+            "gap duration must be finite and positive"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Default)]
@@ -33,7 +47,7 @@ struct Coverage {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Reason {
+pub(crate) enum Reason {
     LowNativeLogprob,
     NumericToken,
     NegationToken,
@@ -43,7 +57,7 @@ enum Reason {
 }
 
 impl Reason {
-    fn code(self) -> &'static str {
+    pub(crate) fn code(self) -> &'static str {
         match self {
             Self::LowNativeLogprob => "low_native_logprob",
             Self::NumericToken => "numeric_token",
@@ -56,27 +70,27 @@ impl Reason {
 }
 
 #[derive(Serialize)]
-struct Finding {
+pub(crate) struct Finding {
     part: usize,
     word_index: usize,
-    segment_id: usize,
-    source_start: f64,
-    source_end: f64,
+    pub(crate) segment_id: usize,
+    pub(crate) source_start: f64,
+    pub(crate) source_end: f64,
     logprob: Option<f64>,
-    reasons: Vec<Reason>,
+    pub(crate) reasons: Vec<Reason>,
 }
 
 #[derive(Serialize)]
-struct Gap {
+pub(crate) struct Gap {
     part: usize,
     after_word_index: usize,
     before_word_index: usize,
     after_segment_id: usize,
-    before_segment_id: usize,
-    source_start: f64,
-    source_end: f64,
+    pub(crate) before_segment_id: usize,
+    pub(crate) source_start: f64,
+    pub(crate) source_end: f64,
     submitted_seconds: f64,
-    reason: &'static str,
+    pub(crate) reason: &'static str,
 }
 
 fn lexical_reasons(text: &str, reasons: &mut Vec<Reason>) {
@@ -110,16 +124,17 @@ fn lexical_reasons(text: &str, reasons: &mut Vec<Reason>) {
     }
 }
 
-struct Analysis {
+#[derive(Default)]
+pub(crate) struct Analysis {
     coverage: Coverage,
     logprob_sum: f64,
-    findings: Vec<Finding>,
-    gaps: Vec<Gap>,
+    pub(crate) findings: Vec<Finding>,
+    pub(crate) gaps: Vec<Gap>,
     previous: Option<(usize, usize, render::WordPosition)>,
 }
 
 impl Analysis {
-    fn visit(
+    pub(crate) fn visit(
         &mut self,
         part: usize,
         word_index: usize,
@@ -226,24 +241,11 @@ pub(crate) fn run(
     options: Options,
     mut output: impl Write,
 ) -> Result<()> {
-    ensure!(
-        options.logprob_cutoff.is_finite() && options.logprob_cutoff <= 0.,
-        "logprob cutoff must be finite and at most zero"
-    );
-    ensure!(
-        options.gap_seconds.is_finite() && options.gap_seconds > 0.,
-        "gap duration must be finite and positive"
-    );
+    options.validate()?;
     let plan: asr::Plan = store::read(&dir.join("plan.json"))?;
     let parts = asr::replay(dir, &plan)?;
     let asr_fingerprint = asr::source_fingerprint(dir, &plan)?;
-    let mut analysis = Analysis {
-        coverage: Coverage::default(),
-        logprob_sum: 0.,
-        findings: Vec::new(),
-        gaps: Vec::new(),
-        previous: None,
-    };
+    let mut analysis = Analysis::default();
     let segments = render::segments_with_words(&parts, |part, index, word, pos| {
         analysis.visit(part, index, word, pos, &plan.parts[part].kept, options);
     })?;

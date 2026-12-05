@@ -181,26 +181,50 @@ pub(crate) fn select(meta: &crate::media::Metadata, options: &Options) -> Result
                 .chars()
                 .take(if from == "description" { 24_000 } else { 4096 })
                 .collect::<String>();
-            let normalized = normal(&text);
-            evidence.push(format!(
-                " {} ",
-                tokens(&normalized).collect::<Vec<_>>().join(" ")
-            ));
-            if from == "tag" {
-                add(&mut choices, text.trim(), from, weight);
-            }
-            let words = tokens(&text).collect::<Vec<_>>();
-            for (i, word) in words.iter().enumerate() {
-                if word.chars().filter(|c| c.is_uppercase()).count() >= 2 {
-                    add(&mut choices, word, from, weight);
+            let safe = text
+                .lines()
+                .map(|line| {
+                    line.split_whitespace()
+                        .map(|word| {
+                            let token = normal(word);
+                            let plain = token.trim_start_matches(|c: char| !c.is_alphanumeric());
+                            if token.contains("://")
+                                || plain.starts_with("www.")
+                                || plain.starts_with("mailto:")
+                                || (token.contains('@') && token.contains('.'))
+                            {
+                                "|"
+                            } else {
+                                word
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            for phrase in safe.split(['|', '｜', ';', '；', '。', '!', '！', '?', '？']) {
+                let normalized = normal(phrase);
+                evidence.push(format!(
+                    " {} ",
+                    tokens(&normalized).collect::<Vec<_>>().join(" ")
+                ));
+                if from == "tag" && safe == phrase {
+                    add(&mut choices, phrase.trim(), from, weight);
                 }
-                if name(word) && words.get(i + 1).is_some_and(|next| name(next)) {
-                    add(
-                        &mut choices,
-                        &format!("{} {}", word, words[i + 1]),
-                        from,
-                        weight,
-                    );
+                let words = tokens(phrase).collect::<Vec<_>>();
+                for (i, word) in words.iter().enumerate() {
+                    if word.chars().filter(|c| c.is_uppercase()).count() >= 2 {
+                        add(&mut choices, word, from, weight);
+                    }
+                    if name(word) && words.get(i + 1).is_some_and(|next| name(next)) {
+                        add(
+                            &mut choices,
+                            &format!("{} {}", word, words[i + 1]),
+                            from,
+                            weight,
+                        );
+                    }
                 }
             }
         }

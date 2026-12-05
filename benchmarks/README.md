@@ -34,4 +34,41 @@ The receipt pins the inputs and the five non-overlapping excerpts. Each excerpt 
 | −0.7 | 50.0% / 2.1% | 66.7% / 0.9% |
 | −1.0 | 100% / 1.0% | 100% / 0.5% |
 
-At −0.4, the holdout yielded 10 true positives, 25 false positives, and 203 false negatives against the publisher text, plus 19 deleted tokens outside the confidence denominator. The reference can differ in filler, number formatting, and editorial wording. Six eight-second clips were also checked with local CPU Whisper base.en INT8 at model revision `3d3d5dee26484f91867d81cb899cfcf72b96be6c`. In the clip containing 298.46 seconds, the local recognizer agreed with the publisher numeral and Scribe inserted an extra digit. Scribe assigned the word a logprob of −0.139, above the default cutoff. Another apparent numeral discrepancy at 7453.43 seconds was attributable to number formatting. The checks cost USD 0 and establish neither a global error probability nor multi-episode accuracy. Use the confidence flags and lexical reasons as candidates for review or selective second-pass ASR (issue #38). [Pinned model](https://huggingface.co/Systran/faster-whisper-base.en/tree/3d3d5dee26484f91867d81cb899cfcf72b96be6c)
+At −0.4, the holdout yielded 10 true positives, 25 false positives, and 203 false negatives against the publisher text, plus 19 deleted tokens outside the confidence denominator. The reference can differ in filler, number formatting, and editorial wording. Six eight-second clips were also checked with local CPU Whisper base.en INT8 at model revision `3d3d5dee26484f91867d81cb899cfcf72b96be6c`. In the clip containing 298.46 seconds, the local recognizer agreed with the publisher numeral boundary, while Scribe joined the phase number and identifier. Scribe assigned the word a logprob of −0.139, above the default cutoff. Another apparent numeral discrepancy at 7453.43 seconds was attributable to number formatting. The checks cost USD 0 and establish neither a global error probability nor multi-episode accuracy. Use the confidence flags and lexical reasons as candidates for review or selective second-pass ASR (issue #38). [Pinned model](https://huggingface.co/Systran/faster-whisper-base.en/tree/3d3d5dee26484f91867d81cb899cfcf72b96be6c)
+
+
+## Selective second-pass ASR on Lex #506
+
+The [experiment receipt](lex506-second-pass-v1.json) records source and response hashes, exact windows, recognition settings, and the publisher spot checks. Run the README local-adapter example on a copy of the Lex #506 episode cache with the pinned model and Python environment from the receipt. Apply the default preview, then repeat with `--segment S00066 --segment S01923 --only-segments`. Use [whisper_window.py](whisper_window.py) as the local adapter. It decodes the selected FLAC to the mono 16 kHz samples that Whisper expects, disables its VAD, and returns local word timestamps. The source was the original cached Opus. [Publisher reference](https://lexfridman.com/daniel-kokotajlo-transcript/)
+
+The default selected 6 windows totaling 36.04 seconds (0.273% of a 13,201-second episode). That would be about USD 0.0020 at the example single-channel Scribe base rate, compared with USD 0.7334 for a full pass. The manual selection used 19.66 seconds. Both local passes cost USD 0.
+
+- At 298.46 seconds, the high-confidence Scribe result merged the phase number with the following identifier. The default budget missed it. The explicitly selected window let the local model separate the phase and identifier, agreeing with the publisher reference.
+- At about 358 seconds, the automated window exposed a term disagreement. Both recognizers differed from the publisher. Rechecking the same clip produced evidence for review.
+- At 7453.43 seconds, the apparent discrepancy was a percent-spacing difference. Both readings gave the same numeric value after normalization.
+
+These three targeted checks include one correctly recovered identifier on explicit selection and one automatically surfaced term discrepancy with no verified correction. The results do not estimate episode-wide sensitivity or justify changing the canonical transcript.
+
+## Optional preprocessing experiment
+
+Run `python3 benchmarks/preprocess.py 1003119935936341070.wav > report.json`. This uses the frozen FLEURS clip above, generates a fixed quiet fixture, seeded pink noise, and overlapping audio with a libflite voice. The stereo fixtures deliberately differ. Both speakers are present on each track of the mixed fixture. Each track has only one speaker in the isolated fixture. Recognition by track runs only on the isolated fixture. All mixed hypotheses are scored against the two reference utterances in fixed speaker order, so the score can penalize a different ordering. The recognizer is local FFmpeg PocketSphinx.
+
+The [experiment receipt](preprocess-v1.json) includes the exact treatment filters, source and derivative SHA-256 values, channel counts and durations, wall times, WER, CER, omissions, and critical-span edit counts. Gain is capped at 6 dB with at least 1 dB of headroom. The denoise variant pads and compensates for a 25 ms filter delay. Two markers at both tested input sample rates verified offsets within one output sample. The resample alternative uses 22.05 kHz and keeps the input channel layout. Each treatment starts from the same condition input. The baseline reads that input as-is. The recognizer does its own internal resampling and channel selection.
+
+| Input | Untouched WER | Bounded gain | Denoise | Resample | Per isolated track |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Clean FLEURS reader | 58% | 47% | 63% | 58% | — |
+| Clean Lex #506 studio | 13% | 13% | 26% | 13% | — |
+| Quiet | 95% | 74% | 100% | 74% | — |
+| Seeded noise | 100% | 100% | 100% | 100% | — |
+| Overlap in mono | 93% | 93% | 97% | 97% | — |
+| Mixed stereo | 93% | 90% | 93% | 93% | — |
+| Isolated stereo | 97% | 93% | 97% | 97% | 53% |
+
+On quiet audio, denoising raised deletions from 3 to 18. Gain and resampling helped the short quiet fixture, and independently recognizing isolated channels helped the constructed stereo recording. The severe seeded noise remained difficult. The clean studio check confirmed degradation with denoise even though the critical-span count alone fell. All runs spent USD 0. These are small PocketSphinx comparisons, with digit versus word formatting included in lexical WER. Keep preprocessing opt-in pending broader audio and recognizer-specific evidence.
+
+For the optional studio row, extract exactly 45.20–52.32 seconds from cached Lex #506 Opus with restricted file-only FFmpeg input and convert to stereo PCM WAV at the source sample rate. Use `-ss 45.20 -t 7.12` with `-c:a pcm_s16le -flags:a +bitexact -fflags +bitexact`. Match the studio SHA-256 in the receipt. Supply `--studio WAV --studio-reference JSON` with the matching two sentences from the first publisher turn (23 normalized words), the critical spans `[5,8)` and `[16,23)`, and the WAV hash in `verification.audio_sha256`. Keep licensed source audio and reference text in the local experiment directory. [Publisher reference](https://lexfridman.com/daniel-kokotajlo-transcript/)
+
+## Contextual glossary preview on Lex #506
+
+Two offline previews on the exact original cache produced equal shortlists without creating an ASR revision. A seven-entry glossary included the guest name, AI Futures Project, AI 2027, superintelligence, and three distractors: Transformer, neural codec, and interstellar dust. Only the four locally matched terms entered through the glossary. Link fragments seen in the earlier preview were removed before the final shortlist. At the example Scribe rate, the whole-episode preview was USD 0.7334 without terms and USD 0.8801 with terms. Actual spend was zero. This measures candidate selection and estimated cost. The paired ASR test for recognition gains and false insertions remains open in #35.

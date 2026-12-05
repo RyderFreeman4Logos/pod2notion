@@ -1,0 +1,2933 @@
+{
+  "conditions": {
+    "clean_read_speech": {
+      "fixture_filter": null,
+      "input": {
+        "channels": 1,
+        "frames": 168960,
+        "rate": 16000,
+        "seconds": 10.56,
+        "sha256": "33aca50159ec2e3cbcc894eb26faa916d6badb1b49fb75994973561540a7f012"
+      },
+      "variants": [
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 5,
+            "error_rate": 0.43209876543209874,
+            "insertion": 15,
+            "reference_units": 81,
+            "substitution": 15
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 16,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 17,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "1418700e2f737204fc5e129e31b1c4cd1f96b7732a7681ea784b1bfcf2458f0b",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "33aca50159ec2e3cbcc894eb26faa916d6badb1b49fb75994973561540a7f012"
+          },
+          "peak_dbfs": -28.4,
+          "preprocess_wall_seconds": 0.0,
+          "recognition_wall_seconds": [
+            3.072586
+          ],
+          "treatment": null,
+          "variant": "untouched",
+          "word": {
+            "deletion": 3,
+            "error_rate": 0.5789473684210527,
+            "insertion": 2,
+            "reference_units": 19,
+            "substitution": 6
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 2,
+            "error_rate": 0.37037037037037035,
+            "insertion": 15,
+            "reference_units": 81,
+            "substitution": 13
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 16,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 19,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "8a462a9500653032073e73edf3134147c4ee8e98b4e67d3717bbb9fc69a3e4ce",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "1e6976f43b5a99dcccaeb7b7b04a37b5b40606e0141897116e6d81c331070346"
+          },
+          "peak_dbfs": -22.4,
+          "preprocess_wall_seconds": 0.153224,
+          "recognition_wall_seconds": [
+            2.924046
+          ],
+          "treatment": "volume=6.0dB",
+          "variant": "gain",
+          "word": {
+            "deletion": 1,
+            "error_rate": 0.47368421052631576,
+            "insertion": 2,
+            "reference_units": 19,
+            "substitution": 6
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 11,
+            "error_rate": 0.5432098765432098,
+            "insertion": 17,
+            "reference_units": 81,
+            "substitution": 16
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 16,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 19,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "78ca4fd03539b78685c2458137c8a28034fc0c233be25683df94e6772738d659",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "83d3f33601a19b6128f56161246e9e91f8927a2aeba4781413bd56413b6b9db7"
+          },
+          "peak_dbfs": -30.1,
+          "preprocess_wall_seconds": 0.133259,
+          "recognition_wall_seconds": [
+            2.928063
+          ],
+          "treatment": "apad=pad_dur=0.025,afftdn=nf=-35:tn=0,atrim=start=0.025,asetpts=PTS-STARTPTS",
+          "variant": "denoise",
+          "word": {
+            "deletion": 1,
+            "error_rate": 0.631578947368421,
+            "insertion": 2,
+            "reference_units": 19,
+            "substitution": 9
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 1,
+            "error_rate": 0.41975308641975306,
+            "insertion": 16,
+            "reference_units": 81,
+            "substitution": 17
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 17,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 19,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 20,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "75a2773cc658b2a1e37780a4dc83908388b39407f1c21f3488788259876d606a",
+          "media": {
+            "channels": 1,
+            "frames": 232848,
+            "rate": 22050,
+            "seconds": 10.56,
+            "sha256": "ea340bdd2ec0446c9ba8752acc830d834678a725e4ab2310045c67479b3d4fb9"
+          },
+          "peak_dbfs": -28.4,
+          "preprocess_wall_seconds": 0.127108,
+          "recognition_wall_seconds": [
+            2.9297
+          ],
+          "treatment": "aresample=22050",
+          "variant": "resample",
+          "word": {
+            "deletion": 0,
+            "error_rate": 0.5789473684210527,
+            "insertion": 2,
+            "reference_units": 19,
+            "substitution": 9
+          }
+        }
+      ]
+    },
+    "clean_studio": {
+      "fixture_filter": null,
+      "input": {
+        "channels": 2,
+        "frames": 341760,
+        "rate": 48000,
+        "seconds": 7.12,
+        "sha256": "7b563232d16f7438d0bf29129786cccab01d037128a2a05a4645913ae90b7f4a"
+      },
+      "variants": [
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 3,
+            "error_rate": 0.06578947368421052,
+            "insertion": 0,
+            "reference_units": 76,
+            "substitution": 2
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 6
+                }
+              ],
+              "kind": "term",
+              "reference_indices": [
+                5,
+                8
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 16
+                }
+              ],
+              "kind": "proposition",
+              "reference_indices": [
+                16,
+                23
+              ]
+            }
+          ],
+          "hypothesis_sha256": "fc56cb86f4b4c4e903977473a91cb44ea770a9cf64e812aa8ea2549c427b6974",
+          "media": {
+            "channels": 2,
+            "frames": 341760,
+            "rate": 48000,
+            "seconds": 7.12,
+            "sha256": "7b563232d16f7438d0bf29129786cccab01d037128a2a05a4645913ae90b7f4a"
+          },
+          "peak_dbfs": -0.9,
+          "preprocess_wall_seconds": 0.0,
+          "recognition_wall_seconds": [
+            1.317477
+          ],
+          "treatment": null,
+          "variant": "untouched",
+          "word": {
+            "deletion": 1,
+            "error_rate": 0.13043478260869565,
+            "insertion": 0,
+            "reference_units": 23,
+            "substitution": 2
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 3,
+            "error_rate": 0.06578947368421052,
+            "insertion": 0,
+            "reference_units": 76,
+            "substitution": 2
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 6
+                }
+              ],
+              "kind": "term",
+              "reference_indices": [
+                5,
+                8
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 16
+                }
+              ],
+              "kind": "proposition",
+              "reference_indices": [
+                16,
+                23
+              ]
+            }
+          ],
+          "hypothesis_sha256": "fc56cb86f4b4c4e903977473a91cb44ea770a9cf64e812aa8ea2549c427b6974",
+          "media": {
+            "channels": 2,
+            "frames": 341760,
+            "rate": 48000,
+            "seconds": 7.12,
+            "sha256": "7b563232d16f7438d0bf29129786cccab01d037128a2a05a4645913ae90b7f4a"
+          },
+          "peak_dbfs": -0.9,
+          "preprocess_wall_seconds": 0.110412,
+          "recognition_wall_seconds": [
+            1.291138
+          ],
+          "treatment": "volume=0.0dB",
+          "variant": "gain",
+          "word": {
+            "deletion": 1,
+            "error_rate": 0.13043478260869565,
+            "insertion": 0,
+            "reference_units": 23,
+            "substitution": 2
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 2,
+            "error_rate": 0.2236842105263158,
+            "insertion": 5,
+            "reference_units": 76,
+            "substitution": 10
+          },
+          "critical_spans": [
+            {
+              "errors": [],
+              "kind": "term",
+              "reference_indices": [
+                5,
+                8
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 16,
+                  "operation": "substitution",
+                  "reference_index": 16
+                }
+              ],
+              "kind": "proposition",
+              "reference_indices": [
+                16,
+                23
+              ]
+            }
+          ],
+          "hypothesis_sha256": "037a951da5ef4fd23ed8d9142db09fc4fa243b50bf29a320ebdd87007bb7eecd",
+          "media": {
+            "channels": 2,
+            "frames": 341760,
+            "rate": 48000,
+            "seconds": 7.12,
+            "sha256": "1251a5e6e939c158bc7dd9b025b671daa3d23001b8707d7b15c656f651f9b6fe"
+          },
+          "peak_dbfs": -0.9,
+          "preprocess_wall_seconds": 0.1744,
+          "recognition_wall_seconds": [
+            1.251846
+          ],
+          "treatment": "apad=pad_dur=0.025,afftdn=nf=-35:tn=0,atrim=start=0.025,asetpts=PTS-STARTPTS",
+          "variant": "denoise",
+          "word": {
+            "deletion": 1,
+            "error_rate": 0.2608695652173913,
+            "insertion": 1,
+            "reference_units": 23,
+            "substitution": 4
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 3,
+            "error_rate": 0.09210526315789473,
+            "insertion": 2,
+            "reference_units": 76,
+            "substitution": 2
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 6
+                }
+              ],
+              "kind": "term",
+              "reference_indices": [
+                5,
+                8
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 16
+                }
+              ],
+              "kind": "proposition",
+              "reference_indices": [
+                16,
+                23
+              ]
+            }
+          ],
+          "hypothesis_sha256": "3666127968852deb1454439ee4bdac447cf7318fbd07a9e1581fbe2f0e2e8b2e",
+          "media": {
+            "channels": 2,
+            "frames": 156996,
+            "rate": 22050,
+            "seconds": 7.12,
+            "sha256": "77a4959f01cfa15459ab44847efa7f0d150fc0dba427049d0764faeed0353f66"
+          },
+          "peak_dbfs": -0.9,
+          "preprocess_wall_seconds": 0.083813,
+          "recognition_wall_seconds": [
+            1.398403
+          ],
+          "treatment": "aresample=22050",
+          "variant": "resample",
+          "word": {
+            "deletion": 1,
+            "error_rate": 0.13043478260869565,
+            "insertion": 0,
+            "reference_units": 23,
+            "substitution": 2
+          }
+        }
+      ]
+    },
+    "isolated_stereo": {
+      "fixture_filter": "flite=voice=slt:text=Do not send the blue folder until Jill confirms the code.,aresample=16000,adelay=2100,apad=whole_len=168960,atrim=end_sample=168960[voice];[0:a][voice]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR",
+      "input": {
+        "channels": 2,
+        "frames": 168960,
+        "rate": 16000,
+        "seconds": 10.56,
+        "sha256": "8834eec0bb88cfb1b4ed10817f1076e15adfc684e7b5ca8259dc4283caf78fd5"
+      },
+      "variants": [
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 37,
+            "error_rate": 0.7480314960629921,
+            "insertion": 3,
+            "reference_units": 127,
+            "substitution": 55
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 5,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 7,
+                  "operation": "substitution",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "6c148f384ec489e886af60783eada142a13136dec6483777a3cebdba9db4df54",
+          "media": {
+            "channels": 2,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "8834eec0bb88cfb1b4ed10817f1076e15adfc684e7b5ca8259dc4283caf78fd5"
+          },
+          "peak_dbfs": -3.9,
+          "preprocess_wall_seconds": 0.0,
+          "recognition_wall_seconds": [
+            2.502343
+          ],
+          "treatment": null,
+          "variant": "untouched",
+          "word": {
+            "deletion": 6,
+            "error_rate": 0.9666666666666667,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 23
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 37,
+            "error_rate": 0.6929133858267716,
+            "insertion": 6,
+            "reference_units": 127,
+            "substitution": 45
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 5,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 5,
+                  "operation": "substitution",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "03361fa805ca773f1a88e6ed30960a82e51483b7a3a61fc089ce237c0e8876a2",
+          "media": {
+            "channels": 2,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "5d59cb2bd7c91a024010d3680eca8aa41f3b2323aba1f93db7b0e4398ba00930"
+          },
+          "peak_dbfs": -1.0,
+          "preprocess_wall_seconds": 0.129071,
+          "recognition_wall_seconds": [
+            2.574392
+          ],
+          "treatment": "volume=2.9dB",
+          "variant": "gain",
+          "word": {
+            "deletion": 7,
+            "error_rate": 0.9333333333333333,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 21
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 81,
+            "error_rate": 0.7952755905511811,
+            "insertion": 0,
+            "reference_units": 127,
+            "substitution": 20
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 1,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 2,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 3,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 4,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 5,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "a836775d5a48661d6ce8bb68b20549aab7c3cafcb09e1afff1b4324fccea455c",
+          "media": {
+            "channels": 2,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "05f73b03eadff759cd87409abc02c5c2fbd1c36e29fabbee5d5a13c4bfadb90b"
+          },
+          "peak_dbfs": -3.9,
+          "preprocess_wall_seconds": 0.156371,
+          "recognition_wall_seconds": [
+            2.239044
+          ],
+          "treatment": "apad=pad_dur=0.025,afftdn=nf=-35:tn=0,atrim=start=0.025,asetpts=PTS-STARTPTS",
+          "variant": "denoise",
+          "word": {
+            "deletion": 16,
+            "error_rate": 0.9666666666666667,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 13
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 38,
+            "error_rate": 0.7401574803149606,
+            "insertion": 1,
+            "reference_units": 127,
+            "substitution": 55
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 5,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 7,
+                  "operation": "substitution",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "d5babbc197db12da120db8a6d345df2d63e4e7397adf6b54a91d3019db8a45e1",
+          "media": {
+            "channels": 2,
+            "frames": 232848,
+            "rate": 22050,
+            "seconds": 10.56,
+            "sha256": "6e4d1bb5e2bd18902a61dcea5fde5049c1b7753ac96c1997f7787545ee5f1016"
+          },
+          "peak_dbfs": -3.9,
+          "preprocess_wall_seconds": 0.137941,
+          "recognition_wall_seconds": [
+            2.427946
+          ],
+          "treatment": "aresample=22050",
+          "variant": "resample",
+          "word": {
+            "deletion": 6,
+            "error_rate": 0.9666666666666667,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 23
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 6,
+            "error_rate": 0.3700787401574803,
+            "insertion": 18,
+            "reference_units": 127,
+            "substitution": 23
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 16,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 17,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "9fd62746ac0193c4344f53b5ce3efcf6ebcfd610273ec68bd05c552e87e416de",
+          "preprocess_wall_seconds": 0.251022,
+          "recognition_wall_seconds": [
+            2.749444,
+            0.770226
+          ],
+          "tracks": [
+            {
+              "channels": 1,
+              "frames": 168960,
+              "rate": 16000,
+              "seconds": 10.56,
+              "sha256": "b438b60eb4e9fddbcaa303e27070c2458c3daac42f0b08d5d8622c47335d24f7",
+              "treatment": "pan=mono|c0=c0"
+            },
+            {
+              "channels": 1,
+              "frames": 168960,
+              "rate": 16000,
+              "seconds": 10.56,
+              "sha256": "ca5d0fb837b2a12c1bc93860dd3748f85328990902f31623470204c975065482",
+              "treatment": "pan=mono|c0=c1"
+            }
+          ],
+          "variant": "independent_channels",
+          "word": {
+            "deletion": 3,
+            "error_rate": 0.5333333333333333,
+            "insertion": 3,
+            "reference_units": 30,
+            "substitution": 10
+          }
+        }
+      ]
+    },
+    "mixed_stereo": {
+      "fixture_filter": "flite=voice=slt:text=Do not send the blue folder until Jill confirms the code.,aresample=16000,adelay=2100,apad=whole_len=168960,atrim=end_sample=168960[voice];[0:a]asplit[main_a][main_b];[voice]asplit[voice_a][voice_b];[main_a][voice_a]amix=inputs=2:duration=first:weights='0.8 0.35':normalize=0[left];[main_b][voice_b]amix=inputs=2:duration=first:weights='0.6 0.75':normalize=0[right];[left][right]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR",
+      "input": {
+        "channels": 2,
+        "frames": 168960,
+        "rate": 16000,
+        "seconds": 10.56,
+        "sha256": "bdae8f347f78f03d57dba7589cfd1e5b11cfe7f16b52cc7f3ca677e13d52a843"
+      },
+      "variants": [
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 40,
+            "error_rate": 0.7007874015748031,
+            "insertion": 7,
+            "reference_units": 127,
+            "substitution": 42
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "0f22fab98071a681c70992534a08cc1fb9960702c0bbc75a917191035e3aebe6",
+          "media": {
+            "channels": 2,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "bdae8f347f78f03d57dba7589cfd1e5b11cfe7f16b52cc7f3ca677e13d52a843"
+          },
+          "peak_dbfs": -6.4,
+          "preprocess_wall_seconds": 0.0,
+          "recognition_wall_seconds": [
+            2.553689
+          ],
+          "treatment": null,
+          "variant": "untouched",
+          "word": {
+            "deletion": 6,
+            "error_rate": 0.9333333333333333,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 22
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 30,
+            "error_rate": 0.7086614173228346,
+            "insertion": 1,
+            "reference_units": 127,
+            "substitution": 59
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 19,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 21,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 23,
+                  "operation": "deletion",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 23,
+                  "operation": "deletion",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "f73e17a016dbf273e442d232359cfdc0b838983fe4f376e105b45bcd330cd309",
+          "media": {
+            "channels": 2,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "19d8dde56f7af5685f64ccf1f0f9d5621d9f22636c31d0b20222600496e73fbd"
+          },
+          "peak_dbfs": -1.0,
+          "preprocess_wall_seconds": 0.129231,
+          "recognition_wall_seconds": [
+            2.533805
+          ],
+          "treatment": "volume=5.4dB",
+          "variant": "gain",
+          "word": {
+            "deletion": 11,
+            "error_rate": 0.9,
+            "insertion": 4,
+            "reference_units": 30,
+            "substitution": 12
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 67,
+            "error_rate": 0.7952755905511811,
+            "insertion": 0,
+            "reference_units": 127,
+            "substitution": 34
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "deletion",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "e81d1cae5f9d50904456b2b3f4e9ec099d1415bb53ae261c6ca8336e30087f17",
+          "media": {
+            "channels": 2,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "e2dc09750e74b191fe4c5542931b93c6698c8dbcb4e4c3085de69cc133902d2a"
+          },
+          "peak_dbfs": -6.4,
+          "preprocess_wall_seconds": 0.164877,
+          "recognition_wall_seconds": [
+            2.004746
+          ],
+          "treatment": "apad=pad_dur=0.025,afftdn=nf=-35:tn=0,atrim=start=0.025,asetpts=PTS-STARTPTS",
+          "variant": "denoise",
+          "word": {
+            "deletion": 14,
+            "error_rate": 0.9333333333333333,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 14
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 31,
+            "error_rate": 0.7244094488188977,
+            "insertion": 2,
+            "reference_units": 127,
+            "substitution": 59
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 7,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 7,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 7,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "e117a90310461744be91e4f6ea20506db5c70ecb20e707d7baa8a0636d89d767",
+          "media": {
+            "channels": 2,
+            "frames": 232848,
+            "rate": 22050,
+            "seconds": 10.56,
+            "sha256": "c14c43c96bb576a5d0a5625c835f4df1fde02f00bccf75876caa2e1de0b4ceff"
+          },
+          "peak_dbfs": -6.4,
+          "preprocess_wall_seconds": 0.147234,
+          "recognition_wall_seconds": [
+            2.523155
+          ],
+          "treatment": "aresample=22050",
+          "variant": "resample",
+          "word": {
+            "deletion": 7,
+            "error_rate": 0.9333333333333333,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 21
+          }
+        }
+      ]
+    },
+    "noisy": {
+      "fixture_filter": "anoisesrc=r=16000:a=0.085:d=10.56:c=pink:s=4506[n];[0:a][n]amix=inputs=2:duration=first:normalize=0",
+      "input": {
+        "channels": 1,
+        "frames": 168960,
+        "rate": 16000,
+        "seconds": 10.56,
+        "sha256": "abe6cbb802cadcc1af4c88f2296c5e9c68bcb57a618bc706bb1eafd746204786"
+      },
+      "variants": [
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 76,
+            "error_rate": 0.9382716049382716,
+            "insertion": 0,
+            "reference_units": 81,
+            "substitution": 0
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "8981a7d50d5581c0700a307cc0fddd3ecd97f320b149ebca3a8c16ee2932cbd1",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "abe6cbb802cadcc1af4c88f2296c5e9c68bcb57a618bc706bb1eafd746204786"
+          },
+          "peak_dbfs": -23.4,
+          "preprocess_wall_seconds": 0.0,
+          "recognition_wall_seconds": [
+            0.543142
+          ],
+          "treatment": null,
+          "variant": "untouched",
+          "word": {
+            "deletion": 18,
+            "error_rate": 1.0,
+            "insertion": 0,
+            "reference_units": 19,
+            "substitution": 1
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 76,
+            "error_rate": 0.9382716049382716,
+            "insertion": 0,
+            "reference_units": 81,
+            "substitution": 0
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "8981a7d50d5581c0700a307cc0fddd3ecd97f320b149ebca3a8c16ee2932cbd1",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "1a331005a25f7c2ca6508a90619401bbc17cfc58d369a9b368864e586defa99f"
+          },
+          "peak_dbfs": -17.4,
+          "preprocess_wall_seconds": 0.088531,
+          "recognition_wall_seconds": [
+            0.518093
+          ],
+          "treatment": "volume=6.0dB",
+          "variant": "gain",
+          "word": {
+            "deletion": 18,
+            "error_rate": 1.0,
+            "insertion": 0,
+            "reference_units": 19,
+            "substitution": 1
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 74,
+            "error_rate": 0.9135802469135802,
+            "insertion": 0,
+            "reference_units": 81,
+            "substitution": 0
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 1,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "306f4a365f3af5903f0eb7202f4e71ae9660df9276051e6856cae66fe9d6dfc7",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "6973025d8a232e50ce33d849cdc81350844703e9441aeae32632b745865e908b"
+          },
+          "peak_dbfs": -25.0,
+          "preprocess_wall_seconds": 0.187266,
+          "recognition_wall_seconds": [
+            5.826029
+          ],
+          "treatment": "apad=pad_dur=0.025,afftdn=nf=-35:tn=0,atrim=start=0.025,asetpts=PTS-STARTPTS",
+          "variant": "denoise",
+          "word": {
+            "deletion": 17,
+            "error_rate": 1.0,
+            "insertion": 0,
+            "reference_units": 19,
+            "substitution": 2
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 76,
+            "error_rate": 0.9382716049382716,
+            "insertion": 0,
+            "reference_units": 81,
+            "substitution": 0
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "8981a7d50d5581c0700a307cc0fddd3ecd97f320b149ebca3a8c16ee2932cbd1",
+          "media": {
+            "channels": 1,
+            "frames": 232848,
+            "rate": 22050,
+            "seconds": 10.56,
+            "sha256": "a3c9f44b6487fc13be2a9aa23d3049f28b65e5297d556d48eebffb6534a95e65"
+          },
+          "peak_dbfs": -23.2,
+          "preprocess_wall_seconds": 0.087807,
+          "recognition_wall_seconds": [
+            0.495779
+          ],
+          "treatment": "aresample=22050",
+          "variant": "resample",
+          "word": {
+            "deletion": 18,
+            "error_rate": 1.0,
+            "insertion": 0,
+            "reference_units": 19,
+            "substitution": 1
+          }
+        }
+      ]
+    },
+    "overlap_mono": {
+      "fixture_filter": "flite=voice=slt:text=Do not send the blue folder until Jill confirms the code.,aresample=16000,adelay=2100,apad=whole_len=168960,atrim=end_sample=168960[voice];[0:a][voice]amix=inputs=2:duration=first:weights='0.75 0.65':normalize=0",
+      "input": {
+        "channels": 1,
+        "frames": 168960,
+        "rate": 16000,
+        "seconds": 10.56,
+        "sha256": "1626648618e3adb2301b7b7ca959893762c78d74a659e8580e08680f19cbd29c"
+      },
+      "variants": [
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 44,
+            "error_rate": 0.7086614173228346,
+            "insertion": 11,
+            "reference_units": 127,
+            "substitution": 35
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "46b13397a43b568b6c36d4c52e4e04717be36357c8558a9f143a5ce651b0bb68",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "1626648618e3adb2301b7b7ca959893762c78d74a659e8580e08680f19cbd29c"
+          },
+          "peak_dbfs": -7.6,
+          "preprocess_wall_seconds": 0.0,
+          "recognition_wall_seconds": [
+            2.559943
+          ],
+          "treatment": null,
+          "variant": "untouched",
+          "word": {
+            "deletion": 10,
+            "error_rate": 0.9333333333333333,
+            "insertion": 3,
+            "reference_units": 30,
+            "substitution": 15
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 44,
+            "error_rate": 0.7086614173228346,
+            "insertion": 11,
+            "reference_units": 127,
+            "substitution": 35
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 18,
+                  "operation": "deletion",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "46b13397a43b568b6c36d4c52e4e04717be36357c8558a9f143a5ce651b0bb68",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "242f4109db9a77e16745c45f484ee046f706d2945fb1422f23ad3c9f3e410fa8"
+          },
+          "peak_dbfs": -1.6,
+          "preprocess_wall_seconds": 0.146769,
+          "recognition_wall_seconds": [
+            2.536596
+          ],
+          "treatment": "volume=6.0dB",
+          "variant": "gain",
+          "word": {
+            "deletion": 10,
+            "error_rate": 0.9333333333333333,
+            "insertion": 3,
+            "reference_units": 30,
+            "substitution": 15
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 76,
+            "error_rate": 0.8031496062992126,
+            "insertion": 0,
+            "reference_units": 127,
+            "substitution": 26
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 3,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 4,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 5,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "substitution",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 1,
+                  "operation": "substitution",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 7,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 8,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "03b2ef45bb7d592d47e78680e76e9f27d04e9c241cdd563d071f8b107e8d15b0",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "3f3b07047bb06db63f4e013133a09258e8b5d9154d77ac86ef0e258afe47dce0"
+          },
+          "peak_dbfs": -7.6,
+          "preprocess_wall_seconds": 0.171995,
+          "recognition_wall_seconds": [
+            2.121515
+          ],
+          "treatment": "apad=pad_dur=0.025,afftdn=nf=-35:tn=0,atrim=start=0.025,asetpts=PTS-STARTPTS",
+          "variant": "denoise",
+          "word": {
+            "deletion": 13,
+            "error_rate": 0.9666666666666667,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 16
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 33,
+            "error_rate": 0.7244094488188977,
+            "insertion": 0,
+            "reference_units": 127,
+            "substitution": 59
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 4,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 5,
+                  "operation": "substitution",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 6,
+                  "operation": "substitution",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 19
+                },
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 20
+                }
+              ],
+              "kind": "negation",
+              "reference_indices": [
+                19,
+                21
+              ]
+            }
+          ],
+          "hypothesis_sha256": "7109c2f82176d3044ed860e08bf00f0f71969f5b0ff9d82d5d28683064caa744",
+          "media": {
+            "channels": 1,
+            "frames": 232848,
+            "rate": 22050,
+            "seconds": 10.56,
+            "sha256": "2577ae16a3295a34e5de42ef2f24ac3a1ecb545d5b0d67dca9a34be2cfb05f0a"
+          },
+          "peak_dbfs": -7.6,
+          "preprocess_wall_seconds": 0.148737,
+          "recognition_wall_seconds": [
+            2.410251
+          ],
+          "treatment": "aresample=22050",
+          "variant": "resample",
+          "word": {
+            "deletion": 7,
+            "error_rate": 0.9666666666666667,
+            "insertion": 0,
+            "reference_units": 30,
+            "substitution": 22
+          }
+        }
+      ]
+    },
+    "quiet": {
+      "fixture_filter": "volume=-24dB",
+      "input": {
+        "channels": 1,
+        "frames": 168960,
+        "rate": 16000,
+        "seconds": 10.56,
+        "sha256": "5bbc7ad5ec3bfd30b1f3d5f6fc18cb380f99dee0620207bd829d65741cbd6796"
+      },
+      "variants": [
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 11,
+            "error_rate": 0.7283950617283951,
+            "insertion": 3,
+            "reference_units": 81,
+            "substitution": 45
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "79fa2c2cceb6454bf252e3c8e612d0de4ad8c2a49b684180793d300bbe912005",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "5bbc7ad5ec3bfd30b1f3d5f6fc18cb380f99dee0620207bd829d65741cbd6796"
+          },
+          "peak_dbfs": -52.5,
+          "preprocess_wall_seconds": 0.0,
+          "recognition_wall_seconds": [
+            3.757649
+          ],
+          "treatment": null,
+          "variant": "untouched",
+          "word": {
+            "deletion": 3,
+            "error_rate": 0.9473684210526315,
+            "insertion": 0,
+            "reference_units": 19,
+            "substitution": 15
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 13,
+            "error_rate": 0.6049382716049383,
+            "insertion": 10,
+            "reference_units": 81,
+            "substitution": 26
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 15,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 17,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 10,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 11,
+                  "operation": "substitution",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 18,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "ddd23eff6a07753cbb84eb19689c61b6a4a4ae57ebdeb8d62ef33f4e80c59972",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "25229f675a5da67f5d9af3fc793f7c6bfcae24443e7c63fe0a9246dd96b990c9"
+          },
+          "peak_dbfs": -46.4,
+          "preprocess_wall_seconds": 0.125076,
+          "recognition_wall_seconds": [
+            3.17664
+          ],
+          "treatment": "volume=6.0dB",
+          "variant": "gain",
+          "word": {
+            "deletion": 1,
+            "error_rate": 0.7368421052631579,
+            "insertion": 1,
+            "reference_units": 19,
+            "substitution": 12
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 79,
+            "error_rate": 0.9876543209876543,
+            "insertion": 0,
+            "reference_units": 81,
+            "substitution": 1
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 12
+                },
+                {
+                  "candidate_index": 0,
+                  "operation": "deletion",
+                  "reference_index": 13
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 0,
+                  "operation": "substitution",
+                  "reference_index": 18
+                }
+              ],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "28391d3bc64ec15cbb090426b04aa6b7649c3cc85f11230bb0105e02d15e3624",
+          "media": {
+            "channels": 1,
+            "frames": 168960,
+            "rate": 16000,
+            "seconds": 10.56,
+            "sha256": "6e6fec3864a2dba3d4cc2df08c072ab5eecc634fe590db961709ecf55b751b3b"
+          },
+          "peak_dbfs": -64.3,
+          "preprocess_wall_seconds": 0.117235,
+          "recognition_wall_seconds": [
+            4.989066
+          ],
+          "treatment": "apad=pad_dur=0.025,afftdn=nf=-35:tn=0,atrim=start=0.025,asetpts=PTS-STARTPTS",
+          "variant": "denoise",
+          "word": {
+            "deletion": 18,
+            "error_rate": 1.0,
+            "insertion": 0,
+            "reference_units": 19,
+            "substitution": 1
+          }
+        },
+        {
+          "billed_usd": 0,
+          "character": {
+            "deletion": 24,
+            "error_rate": 0.6049382716049383,
+            "insertion": 7,
+            "reference_units": 81,
+            "substitution": 18
+          },
+          "critical_spans": [
+            {
+              "errors": [
+                {
+                  "candidate_index": 12,
+                  "operation": "substitution",
+                  "reference_index": 15
+                },
+                {
+                  "candidate_index": 13,
+                  "operation": "substitution",
+                  "reference_index": 16
+                },
+                {
+                  "candidate_index": 14,
+                  "operation": "substitution",
+                  "reference_index": 17
+                }
+              ],
+              "kind": "number",
+              "reference_indices": [
+                15,
+                18
+              ]
+            },
+            {
+              "errors": [
+                {
+                  "candidate_index": 8,
+                  "operation": "substitution",
+                  "reference_index": 11
+                },
+                {
+                  "candidate_index": 9,
+                  "operation": "substitution",
+                  "reference_index": 12
+                }
+              ],
+              "kind": "clause",
+              "reference_indices": [
+                11,
+                14
+              ]
+            },
+            {
+              "errors": [],
+              "kind": "unit",
+              "reference_indices": [
+                18,
+                19
+              ]
+            }
+          ],
+          "hypothesis_sha256": "e4613770b612c992317e903c99dfd3f760193f0a56c27e057486c6afccb34138",
+          "media": {
+            "channels": 1,
+            "frames": 232848,
+            "rate": 22050,
+            "seconds": 10.56,
+            "sha256": "cb8cd5a221772b98b85689b72b8b9acfae440e307a731aedf441610190b89feb"
+          },
+          "peak_dbfs": -52.5,
+          "preprocess_wall_seconds": 0.164021,
+          "recognition_wall_seconds": [
+            3.736031
+          ],
+          "treatment": "aresample=22050",
+          "variant": "resample",
+          "word": {
+            "deletion": 3,
+            "error_rate": 0.7368421052631579,
+            "insertion": 0,
+            "reference_units": 19,
+            "substitution": 11
+          }
+        }
+      ]
+    }
+  },
+  "ffmpeg": "ffmpeg version 5.1.9-0+deb12u1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "recognizer": {
+    "assets_sha256": {
+      "cmudict-en-us.dict": "9de99dd2a24b63c653c1c30ab39388d05185cae36d0875f15c319b4ad6dc43af",
+      "en-us.lm.bin": "db21d0642286677699e6dbc859d2e5395570222361999387ce60f6e1d01995d6",
+      "en-us/README": "8b88de980568509c646d0527b8414beef136964391903b40996d32f737bf752e",
+      "en-us/feat.params": "9f8058c107ebbc42abef6d39c67c6aedbcf60ac371332e550994e12a0392cb02",
+      "en-us/mdef": "2360f9a86889c1cfee8bd618a0269387911e5fb2920a594f506b18b8c79683b0",
+      "en-us/means": "832019e32cac12eb318964f96f469034acb12d0348eeddc3831831a100cb4dd4",
+      "en-us/noisedict": "7295b07df2c204c4f87c6782b6be1a3859d7006d4e3864181c955d6dab105a33",
+      "en-us/sendump": "8c9564c0d5bef69ca9d9bf1014abe162f071644cf02cf1fa8a483c3dc165a7a8",
+      "en-us/transition_matrices": "c1f7f28ea43177be734be1f88bd7f1b9a853d0e660f8599c67c6eaeca8bb539a",
+      "en-us/variances": "b00d696f85e96834fc10f8e5f06428d8c4db6bffdbe5845b6f69bf6efbc48fa5"
+    },
+    "filter": "apad=pad_dur=1,asr=hmm=/usr/share/pocketsphinx/model/en-us/en-us:dict=/usr/share/pocketsphinx/model/en-us/cmudict-en-us.dict:lm=/usr/share/pocketsphinx/model/en-us/en-us.lm.bin,ametadata=mode=print:key=lavfi.asr.text:file=-",
+    "name": "FFmpeg PocketSphinx"
+  },
+  "schema": "preprocess-v1",
+  "studio_reference_sha256": "4c13ae0d59a8805371cab21d55c860c53acf911b7e118602235009b1797f6dc4",
+  "timing_marker_offsets_seconds": {
+    "16000": {
+      "denoise": [
+        0.0,
+        0.0
+      ],
+      "gain": [
+        0.0,
+        0.0
+      ],
+      "resample": [
+        -2.2676e-05,
+        -2.2676e-05
+      ]
+    },
+    "48000": {
+      "denoise": [
+        0.0,
+        0.0
+      ],
+      "gain": [
+        0.0,
+        0.0
+      ],
+      "resample": [
+        -2.2676e-05,
+        -2.2676e-05
+      ]
+    }
+  }
+}
