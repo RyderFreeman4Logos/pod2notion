@@ -1,7 +1,7 @@
 //! Admission, confirmations, and the last authorization check at the ASR submission boundary.
 use super::{
-    Job, Status, Worker, authorized, documents, json_args, message_topic, metadata, source,
-    storage_used, unix_seconds,
+    Job, Status, VoiceMode, Worker, authorized, documents, json_args, message_topic, metadata,
+    source, storage_used, unix_seconds,
 };
 use crate::{
     Artifact, StageEvents, asr, store,
@@ -136,6 +136,7 @@ impl Worker<'_> {
             }
             let quoted = &msg["reply_to_message"];
             let quoted_id = quoted["message_id"].as_i64().filter(|id| *id > 0);
+            let topic = message_topic(msg);
             let own_reply = raw.is_empty()
                 && matches!(cmd, "/confirm" | "/cancel")
                 && quoted_id.is_some()
@@ -147,11 +148,12 @@ impl Worker<'_> {
                 if !job.waiting() || job.ticket.is_empty() {
                     continue;
                 }
-                // The ticket in the quoted card also distinguishes consecutive prompts on the same message.
+                // An authentic prompt can arrive even when its send response is lost.
                 let by_reply = own_reply
                     && chat == job.chat
                     && job.status == Status::AwaitingConfirm
-                    && (job.progress_id.is_none() || quoted_id == job.progress_id)
+                    && job.topic == topic
+                    && message_topic(quoted) == topic
                     && quoted["text"].as_str().is_some_and(|text| {
                         text.ends_with(&format!(
                             " /confirm {0} or /cancel {0} (valid for one hour).",
@@ -212,6 +214,26 @@ impl Worker<'_> {
         let fingerprint = store::hash(&serde_json::to_vec(update)?);
         let message_id = msg["message_id"].as_i64();
         let topic = message_topic(msg);
+        let (voice_mode, raw) = if cmd == "/resume" && raw.starts_with("--") {
+            let (flag, url) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+            let mode = match flag {
+                "--random-reuse" if !cfg.local_tts => Some(VoiceMode::RandomReuse),
+                "--single-voice" => Some(VoiceMode::SingleVoice),
+                _ => None,
+            };
+            if mode.is_none() || url.trim().is_empty() {
+                self.bot.send_text(
+                    chat,
+                    "Use /resume --single-voice URL or /resume --random-reuse URL with Edge TTS.",
+                    reply,
+                    topic,
+                )?;
+                return Ok(());
+            }
+            (mode, url.trim())
+        } else {
+            (None, raw)
+        };
         let (key, url, document) = if let Some(attachment) = attachment {
             if !cfg.doc.enabled {
                 return Ok(());
@@ -259,16 +281,27 @@ impl Worker<'_> {
             if j.user != user && !owner {
                 return Ok(());
             }
-            let cached_replay = matches!(
+            let can_replay = matches!(
                 (cmd, j.status),
                 ("" | "/pod", Status::Done | Status::Failed)
-            ) && match self.cached_response(&j.url) {
-                Ok(complete) => complete,
-                Err(err) => {
-                    eprintln!("Cannot check cached ASR response: {err:#}");
-                    false
+            );
+            let can_recast = j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
+            let cached = (can_replay || voice_mode.is_some() && can_recast)
+                && match self.cached_response(&j.url) {
+                    Ok(complete) => complete,
+                    Err(err) => {
+                        eprintln!("Cannot check cached ASR response: {err:#}");
+                        false
+                    }
+                };
+            if let Some(mode) = voice_mode {
+                if !can_recast || !cached {
+                    self.bot.send_text(chat, "Voice options are available for a failed TTS job with a complete ASR cache.", reply, topic)?;
+                    return Ok(());
                 }
-            };
+                j.voice_mode = Some(mode);
+                j.cached_asr_only = true;
+            }
             match (cmd, j.status) {
                 (_, Status::Failed) if document.is_some() => { j.document = document; }
                 _ if document.is_some() => return Ok(()),
@@ -285,7 +318,7 @@ impl Worker<'_> {
                     }
                 }
                 ("/resend", Status::Done | Status::Failed) => j.start_delivery(),
-                _ if cached_replay => {
+                _ if can_replay && cached => {
                     j.start_delivery();
                     j.cached_asr_only = true;
                     j.progress_id = None;
