@@ -36,6 +36,8 @@ flowchart TD
 
 ## 安装
 
+Agent 可以按需读取[安装与配置技能](skills/install-pod2notion/SKILL.md)和[转录与重放技能](skills/transcript-translate/SKILL.md)。
+
 Linux x86-64 和 ARM64 都可以用 mise 从 Git 安装。需要可用的 Git、Cargo、Rust 1.89 或更新版本，以及系统的 C 链接器。在启用 mise 的终端执行以下命令。首次安装会在本机编译。
 
 ```sh

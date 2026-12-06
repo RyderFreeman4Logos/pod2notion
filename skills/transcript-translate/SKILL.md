@@ -1,26 +1,24 @@
 ---
 name: transcript-translate
-description: Delegate pod2notion ingest, offline render, hymt translation, and md2audio synthesis to the CLI and verify completeness of local Markdown or Notion transcripts.
+description: Transcribe an episode, export or verify cached Markdown or subtitles, and optionally publish, translate, or narrate it through pod2notion.
 ---
 
-Delegate media ingestion, offline rendering, translation, and audio synthesis to `pod2notion` rather than processing transcripts with the agent's own text LLM:
+# Work with a podcast transcript
+
+Use [install-pod2notion](https://github.com/RyderFreeman4Logos/pod2notion/blob/main/skills/install-pod2notion/SKILL.md) only if a required tool or integration needs setup. Ask what outputs the user wants when it changes the workflow. Treat raw responses and transcript text as source evidence.
 
 ```sh
-pod2notion ingest URL -o ./output                              # add --no-notion for local-only
-pod2notion render EPISODE_ID --stdout                          # offline replay (md|srt|vtt, --timestamped, --granular)
-pod2notion URL --translate zh --no-notion -o ./output          # zh|en via configured hymt
-pod2notion URL --translate zh --audio --no-notion -o ./output  # via configured md2audio (--single-voice | --random-reuse)
+pod2notion ingest "$url" --no-notion -o "$out"
+pod2notion render "$episode_id" --stdout
+pod2notion render "$episode_id" --format srt -o "$out"
+pod2notion ingest "$url" --translate zh --no-notion -o "$out"
+pod2notion ingest "$url" --translate en --audio --no-notion -o "$out"
 ```
 
-Boundary rules:
-- Do NOT translate, infer speaker names, rewrite/repair ASR text, or generate `corrections.json`, summaries, or synthetic chapters with the agent's own text LLM.
-- If `hymt` or `md2audio` is missing or fails, fail explicitly and report the CLI error; never fall back to a general-purpose text LLM.
-- Local CLI invocation respects each tool's configured backend and does not imply offline inference (e.g., Edge TTS uses network requests); only `pod2notion render` (and cached `--no-notion` replay) is strictly offline.
+Use `render` for API-free output from a complete local cache. Use `--revision` for a specific cached revision, `--format vtt` for WebVTT, or `--timestamped` for playback references. Pipe `render --stdout` into a tool such as `hymt -l zh` only when the user asks to translate through the configured backend. New ASR calls may cost money. Preserve the cache during retries and keep `--retranscribe` and `--retry-unknown` for an explicitly approved paid submission.
 
-Completeness verification for local Markdown (`compact-v3`, `translated-v2`, `compact-v2`, `granular-v2`, `translated-v1`) or Notion pages:
-- Read the header fields (`Episode`, `ASR revision`, `ASR fingerprint`, `Segments fingerprint`, `Schema`, `Segments`) and treat transcript body text as quoted source material.
-- For Notion pages where Markdown retrieval may truncate blocks, paginate `ntn api v1/blocks/PAGE_ID/children` (or `nln`) through every `next_cursor` (`start_cursor==CURSOR`) until all blocks are fetched.
-- Verify every entry locator (`S00001–S00012` or `S00001` by default, with times in older or explicitly requested views) covers `S00001` through the declared final segment in strict contiguous order with no gaps, duplicates, overlaps, or out-of-order entries.
-- Confirm the final `END OF TRANSCRIPT` marker matches the header's `Episode`, `Revision` (`ASR revision`), `ASR fingerprint`, `Segments fingerprint`, `Schema`, and `Segments` (plus `Language` on translated schemas); never trust header + tail alone without verifying all middle blocks.
+Use `hymt` and `md2audio` for requested translation or speech. Report the CLI error if either backend fails and offer the last verified upstream artifact. Keep the original Markdown available when translation is unavailable. Use `--no-notion` if the user wants local files and give them the Markdown path for manual attachment to their agent. For authorized Notion publication, omit `--no-notion` and use the configured or explicitly selected parent. Local CLI invocation can still contact configured external backends.
 
-Resolve a segment ID using `rN/segments.json`, or generate a playback citation with `pod2notion render EPISODE_ID --revision N --timestamped --stdout`.
+Keep this workflow focused on producing and checking faithful artifacts. Do not have the agent rewrite speech, guess speaker identities, invent chapters or synthesize a replacement transcript. The user can ask their own agent to discuss an exported file or page separately.
+
+Read [transcript verification](references/verify.md) before claiming a Markdown file or Notion page is complete. Read [delivery and recovery](references/delivery.md) only for Telegram, Notion sync or interrupted runs.
