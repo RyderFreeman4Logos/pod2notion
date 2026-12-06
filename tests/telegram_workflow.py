@@ -292,11 +292,16 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
     def status_messages(self):
         return (msg for msg in self.text_messages.values()
-                if not msg["text"].startswith(("Episode title (", "Episode description (")))
+                if not msg["text"].startswith(("Episode title (", "Episode description (",
+                                              "Translated episode title (", "Translated episode description (")))
 
     def metadata_messages(self):
         return [fields for method, fields in self.wire if method == "sendMessage"
                 and fields["text"].startswith(("Episode title (", "Episode description ("))]
+
+    def translated_metadata_messages(self):
+        return [fields for method, fields in self.wire if method == "sendMessage"
+                and fields["text"].startswith(("Translated episode title (", "Translated episode description ("))]
 
     def calls(self):
         log = self.root/"calls"
@@ -471,11 +476,114 @@ class Delivery(TelegramFixture):
         self.assertEqual(len({r["digest"] for r in receipts}), len(sent))
         calls = self.calls()
         self.poll(group(6, topic=topic))
-        self.assertEqual(self.metadata_messages(), sent)
-        self.poll(group(7, "/resend " + URL, topic=topic))
         self.assertEqual(len(self.metadata_messages()), 2 * len(sent))
+        self.poll(group(7, "/resend " + URL, topic=topic))
+        self.assertEqual(len(self.metadata_messages()), 3 * len(sent))
         self.assertNotEqual(receipts[0]["digest"], self.job()["metadata"]["receipts"][0]["digest"])
         self.assertEqual(self.calls(), calls)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_repeat_url_replays_cached_asr_and_refreshes_the_same_notion_page(self):
+        self.groups('notion_parent="workspace"\ngroup_notion_publish=true\n')
+        topic = 96
+        title = "Hinton on AI"
+        description = "A discussion about AI. " * 250
+        (self.root/"metadata-fixture.json").write_text(json.dumps({"title": title, "description": description}))
+        self.poll(group(1, topic=topic))
+        self.assertEqual(self.job()["status"], "Done")
+        ep, = (self.data/"episodes").iterdir()
+        canonical = ep/"r1/transcript.original.md"
+        expected_markdown = canonical.read_bytes()
+        stale_markdown = expected_markdown.replace(b"second line", b"stale local transcript")
+        self.assertNotEqual(expected_markdown, stale_markdown)
+        canonical.write_bytes(stale_markdown)
+        page_file = ep/"notion/page.json"
+        page = json.loads(page_file.read_text())
+        page_url = page["url"]
+        blocks_file = self.root/"blocks"
+        expected_blocks = json.loads(blocks_file.read_text())
+        stale_blocks = json.loads(blocks_file.read_text())
+        row = next(row for row in stale_blocks if row["type"] == "paragraph")
+        run = row["paragraph"]["rich_text"][0]
+        run["plain_text"] = run["text"]["content"] = "Previous Notion content"
+        blocks_file.write_text(json.dumps(stale_blocks))
+        raw = ep/"r1/part-0000/asr.raw.json"
+        expected_raw = raw.read_bytes()
+        before_calls = [r for r in self.calls() if r[0] in ("elevenlabs", "hymt", "md2audio")]
+        n = len(self.media)
+        translated = self.translated_metadata_messages()
+        replay = group(2, "https://www.youtube.com/watch?v=5iSl7R6DtaE&t=40", topic=topic)
+        self.poll(replay)
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertTrue(self.job()["cached_asr_only"])
+        self.assertEqual(canonical.read_bytes(), expected_markdown)
+        self.assertEqual(raw.read_bytes(), expected_raw)
+        self.assertEqual(json.loads(page_file.read_text())["id"], page["id"])
+        self.assertEqual(len(json.loads((self.root/"pages").read_text())), 1)
+        self.assertEqual(json.loads(blocks_file.read_text()), expected_blocks)
+        self.assertEqual([r for r in self.calls() if r[0] in ("elevenlabs", "hymt", "md2audio")], before_calls)
+        self.assertEqual([m[0] for m in self.media[n:]], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        self.assertTrue(all(isinstance(m[2], str) for m in self.media[n:]))
+        delivered = self.translated_metadata_messages()[len(translated):]
+        self.assertEqual(delivered[0]["text"].split("\n", 1)[1][:-2], "zh " + title)
+        self.assertEqual("".join(m["text"].split("\n", 1)[1][:-2] for m in delivered[1:]),
+                         "zh " + description.rstrip())
+        self.assertTrue(all(m["message_thread_id"] == topic for m in delivered))
+        completions = [m for m in self.status_messages() if m["text"] == "Completed.\n" + page_url]
+        self.assertEqual(len(completions), 2)
+        self.assertEqual(completions[-1]["message_thread_id"], topic)
+        self.poll(replay)
+        self.assertEqual(len(self.media), n + 4)
+        self.assertEqual(len(self.paid()), 1)
+        # A queued replay must stay non-billable if its cache disappears before execution.
+        job_file, = (self.state/"jobs").glob("*.json")
+        job_file.write_text(json.dumps(dict(self.job(), status="Pending")))
+        raw.unlink()
+        self.poll()
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(len(self.media), n + 4)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_bot_does_not_publish_outside_its_configured_notion_parent(self):
+        self.write_config()
+        self.call("ingest", URL, "--no-notion", "-o", str(self.root/"export"))
+        ep, = (self.data/"episodes").iterdir()
+        # A previous invocation recorded its destination before a page could be created.
+        (ep/"destination.json").write_text(json.dumps("workspace"))
+        private_parent = "1" * 32
+        (self.root/"pages").write_text(json.dumps({private_parent: {"id": private_parent}}))
+        self.groups(f'notion_parent="page:{private_parent}"\ngroup_notion_publish=true\n')
+        result = self.poll(group(1))
+        self.assertEqual(self.job()["status"], "Done", result.stderr)
+        page = json.loads((ep/"notion/page.json").read_text())
+        self.assertEqual(page["parent"], {"page_id": private_parent})
+        before = [row for row in self.calls() if row[0] == "ntn"]
+        self.groups('notion_parent="workspace"\ngroup_notion_publish=true\n')
+        self.poll(group(2))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.job()["stage"], "publication")
+        self.assertEqual([row for row in self.calls() if row[0] == "ntn"], before)
+        self.assertEqual(json.loads((ep/"notion/page.json").read_text())["id"], page["id"])
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_translated_metadata_receipt_resumes_in_same_topic(self):
+        self.groups()
+        topic = 92
+        (self.root/"metadata-fixture.json").write_text(json.dumps({"description": "Original description"}))
+        self.interrupt = "Translated episode description ("
+        self.poll(group(1, topic=topic), expected=-signal.SIGKILL)
+        job = self.job()
+        self.assertTrue(all(r["message_id"] for r in job["metadata"]["receipts"]))
+        self.assertIsNone(job["translated_metadata"]["receipts"][-1]["message_id"])
+        self.assertEqual([m[0] for m in self.media], ["OriginalAudio", "Transcript"])
+        quote = next(message for message in self.text_messages.values()
+                     if message["text"].startswith("Translated episode description"))
+        self.poll(group(1, topic=topic))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.poll(group(2, "/resume " + URL, topic=topic, reply=quote))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.translated_metadata_messages()), 2)
+        self.assertEqual([m[0] for m in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
         self.assertEqual(len(self.paid()), 1)
 
     def test_episode_metadata_definite_rejection_resumes_missing_description(self):
@@ -517,9 +625,9 @@ class Delivery(TelegramFixture):
                 os.utime(cursor, (idle, idle))
                 return 200, []
             if len(offsets) == 2:
-                # A plain duplicate and an unauthorized command must leave the failed job alone.
+                # An unauthorized repost and command must leave the failed job alone.
                 self.assertEqual(self.job()["status"], "Failed")
-                batch = [update(3), update(4, "/resume " + URL, user=99)]
+                batch = [update(3, user=99), update(4, "/resume " + URL, user=99)]
             elif len(offsets) == 3:
                 self.assertEqual(self.job()["status"], "Failed")
                 batch = [update(5, "/resume " + URL)]
@@ -637,8 +745,6 @@ class Delivery(TelegramFixture):
         self.assertNotIn("ntn", [r[0] for r in before])
         n = len(self.media)
         self.poll(update(3, "https://www.youtube.com/watch?v=5iSl7R6DtaE&t=40"))
-        self.assertEqual(len(self.media), n)
-        self.poll(update(4, "/resend " + URL))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(len(self.paid()), 1)
         resent = self.media[n:]
@@ -878,9 +984,10 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         sends = [i for i, (m, _) in enumerate(self.wire) if m == "sendMessage"]
         edits = [(i, f) for i, (m, f) in enumerate(self.wire) if m == "editMessageText"]
         media = [i for i, (m, _) in enumerate(self.wire) if m in ("sendAudio", "sendDocument")]
-        self.assertEqual(len(sends), 3)
-        self.assertLess(sends[-1], media[0])
-        self.assertLess(sends[0], media[0])
+        self.assertEqual(len(sends), 5)
+        self.assertLess(sends[2], media[0])  # Status and original metadata precede the audio.
+        self.assertLess(media[1], sends[3])  # Translated metadata follows the original transcript.
+        self.assertLess(sends[4], media[2])
         self.assertTrue(any(media[0] < i < media[-1] for i, _ in edits))
         self.assertGreater(edits[-1][0], media[-1])
         self.assertGreater(len({f["text"] for _, f in edits}), 1)

@@ -4,8 +4,9 @@ use super::{
     storage_used, unix_seconds,
 };
 use crate::{
-    Artifact, StageEvents, store,
+    Artifact, StageEvents, asr, store,
     telegram::{Config, Rejected, limits},
+    url_norm,
 };
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -53,6 +54,20 @@ impl Worker<'_> {
         }
         Ok(ok)
     }
+    fn cached_response(&self, url: &str) -> Result<bool> {
+        let norm = url_norm::canonicalize_url(url)?;
+        let Some(id) = crate::locate_cached(self.root, url, &norm)? else {
+            return Ok(false);
+        };
+        let ep = crate::episode(self.root, &id)?;
+        if !ep.join("revision.json").try_exists()? {
+            return Ok(false);
+        }
+        let dir = ep.join(format!("r{}", crate::revision(&ep)?));
+        let plan: asr::Plan = store::read(&dir.join("plan.json"))?;
+        Ok(!plan.parts.is_empty() && asr::checkpoints(&dir, &plan)?.0 == plan.parts.len())
+    }
+
     pub(super) fn accept(&self, update: &Value, id: i64, epoch: u64) -> Result<()> {
         let msg = &update["message"];
         let (Some(user), Some(chat)) = (msg["from"]["id"].as_i64(), msg["chat"]["id"].as_i64())
@@ -241,14 +256,24 @@ impl Worker<'_> {
             {
                 return Ok(());
             }
-            if j.user != user && !owner && !cmd.is_empty() {
+            if j.user != user && !owner {
                 return Ok(());
             }
+            let cached_replay = matches!(
+                (cmd, j.status),
+                ("" | "/pod", Status::Done | Status::Failed)
+            ) && match self.cached_response(&j.url) {
+                Ok(complete) => complete,
+                Err(err) => {
+                    eprintln!("Cannot check cached ASR response: {err:#}");
+                    false
+                }
+            };
             match (cmd, j.status) {
                 (_, Status::Failed) if document.is_some() => { j.document = document; }
                 _ if document.is_some() => return Ok(()),
                 ("/resume", Status::Failed) => {
-                    if j.metadata.is_some() && j.topic != topic {
+                    if (j.metadata.is_some() || j.translated_metadata.is_some()) && j.topic != topic {
                         self.bot.send_text(chat, "Resume in the original topic, or use /resend URL.", reply, topic)?;
                         return Ok(());
                     }
@@ -259,10 +284,11 @@ impl Worker<'_> {
                         return Ok(());
                     }
                 }
-                ("/resend", Status::Done | Status::Failed) => {
-                    j.smaller.clear();
-                    j.metadata = None;
-                    for part in &mut j.sent { part.delivered = false; }
+                ("/resend", Status::Done | Status::Failed) => j.start_delivery(),
+                _ if cached_replay => {
+                    j.start_delivery();
+                    j.cached_asr_only = true;
+                    j.progress_id = None;
                 }
                 _ => return self.bot.message(chat,
                     "Already recorded. Use /resume URL after failure or /resend URL for another copy.",
@@ -365,6 +391,7 @@ pub(super) struct Delivery<'a, 'b> {
     pub(super) job: &'a mut Job,
     pub(super) path: &'a Path,
     pub(super) meta: &'a crate::media::Metadata,
+    pub(super) episode_dir: &'a Path,
     pub(super) duration: f64,
     pub(super) remaining: f64,
 }
@@ -447,9 +474,17 @@ impl StageEvents for Delivery<'_, '_> {
             .set(format!("{stage} ({index}/{total})"));
     }
     fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
-        if kind == Artifact::OriginalAudio {
-            self.worker
-                .deliver_metadata(self.job, self.path, self.meta)?;
+        match kind {
+            Artifact::OriginalAudio => self
+                .worker
+                .deliver_metadata(self.job, self.path, self.meta, None)?,
+            Artifact::Translation => self.worker.deliver_metadata(
+                self.job,
+                self.path,
+                self.meta,
+                Some(self.episode_dir),
+            )?,
+            _ => {}
         }
         self.worker.deliver(
             self.job,

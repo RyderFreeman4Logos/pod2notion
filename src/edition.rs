@@ -153,7 +153,12 @@ fn translated_matches_canonical(
             })
 }
 
-fn translate_turn(dir: &Path, lang: Language, source: &str, fresh: bool) -> Result<String> {
+pub(crate) fn translate_turn(
+    dir: &Path,
+    lang: Language,
+    source: &str,
+    fresh: bool,
+) -> Result<String> {
     let cache = dir.join(format!("{}.json", hash(source.as_bytes())));
     if cache.exists() {
         let tr: Translation = read(&cache)?;
