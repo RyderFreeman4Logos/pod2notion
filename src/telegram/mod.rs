@@ -171,15 +171,6 @@ impl std::fmt::Display for TooLarge {
 impl std::error::Error for TooLarge {}
 
 #[derive(Debug)]
-struct MissingMessage;
-impl std::fmt::Display for MissingMessage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Telegram progress message no longer available")
-    }
-}
-impl std::error::Error for MissingMessage {}
-
-#[derive(Debug)]
 pub(super) struct Rejected(pub u64);
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -223,16 +214,21 @@ impl Bot {
 
     // Pass the credential through a pipe. curl diagnostics and API descriptions can echo URLs.
     fn request(&self, method: &str, args: &[String]) -> Result<Value> {
-        self.request_with(method, || Ok(args.to_vec()))
+        self.request_with(method, method == "sendChatAction", || Ok(args.to_vec()))
+    }
+
+    fn request_short(&self, method: &str, args: &[String]) -> Result<Value> {
+        self.request_with(method, true, || Ok(args.to_vec()))
     }
 
     fn request_with(
         &self,
         method: &str,
+        short: bool,
         mut args: impl FnMut() -> Result<Vec<String>>,
     ) -> Result<Value> {
         for attempt in 0..2 {
-            let (status, reply) = self.post(method, &args()?)?;
+            let (status, reply) = self.post(method, &args()?, short)?;
             let code = reply["error_code"].as_u64().unwrap_or(status);
             if status == 413
                 || code == 413
@@ -249,27 +245,13 @@ impl Bot {
             } else {
                 status
             };
-            if method == "editMessageText" && rejection == 400 {
-                let description = reply["description"].as_str().unwrap_or_default();
-                if description.starts_with("Bad Request: message is not modified") {
-                    return Ok(Value::Null);
-                }
-                if matches!(
-                    description,
-                    "Bad Request: message to edit not found"
-                        | "Bad Request: message can't be edited"
-                ) {
-                    return Err(MissingMessage.into());
-                }
-            }
             if matches!(rejection, 400 | 403) {
                 return Err(Rejected(rejection).into());
             }
             if status == 429 || code == 429 {
-                ensure!(
-                    method != "sendChatAction",
-                    "Telegram upload indicator rate limited"
-                );
+                if short {
+                    return Err(Rejected(429).into());
+                }
                 let delay = reply["parameters"]["retry_after"].as_u64().unwrap_or(1);
                 if attempt > 0 || delay > 5 {
                     return Err(Rejected(429).into());
@@ -289,17 +271,13 @@ impl Bot {
         anyhow::bail!("Telegram retry exhausted")
     }
 
-    fn post(&self, method: &str, args: &[String]) -> Result<(u64, Value)> {
+    fn post(&self, method: &str, args: &[String], short: bool) -> Result<(u64, Value)> {
         ensure!(
             !method.is_empty() && method.bytes().all(|b| b.is_ascii_alphabetic()),
             "invalid Telegram method"
         );
         let mut config = format!("url = \"{}bot{}/{}\"\n", self.endpoint, self.token, method);
-        let mut max_time = if matches!(method, "sendChatAction" | "editMessageText") {
-            "3"
-        } else {
-            "60"
-        };
+        let mut max_time = if short { "3" } else { "60" };
         let (pairs, remainder) = args.as_chunks::<2>();
         for pair in pairs {
             let value = &pair[1];

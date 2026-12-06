@@ -286,6 +286,31 @@ fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
     Ok(dir.join(format!("audio-{fingerprint}")))
 }
 
+#[derive(Debug)]
+pub(crate) struct VoiceShortage {
+    pub(crate) speakers: usize,
+    pub(crate) voices: usize,
+    pub(crate) language: Language,
+}
+
+impl std::fmt::Display for VoiceShortage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            speakers,
+            voices,
+            language,
+        } = self;
+        let noun = if *voices == 1 { "voice" } else { "voices" };
+        write!(
+            f,
+            "TTS stopped: {speakers} speakers, {voices} distinct {noun} available for {}. Supply more --voice values, add --random-reuse to allow sharing, or add --single-voice to use one voice for everyone.",
+            language.code()
+        )
+    }
+}
+
+impl std::error::Error for VoiceShortage {}
+
 impl Edition {
     #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
     pub(crate) fn delivery(
@@ -391,13 +416,14 @@ impl Edition {
 
     fn cast(&self, dir: &Path, episode: &str, lang: Language, count: usize) -> Result<String> {
         let pool = self.resolve_voice_pool(dir, episode, lang)?;
-        ensure!(
-            self.random_reuse || count <= pool.len(),
-            "TTS stopped: {count} speakers, {} distinct {} available for {}. Supply more --voice values, add --random-reuse to allow sharing, or add --single-voice to use one voice for everyone.",
-            pool.len(),
-            if pool.len() == 1 { "voice" } else { "voices" },
-            lang.code()
-        );
+        if !self.random_reuse && count > pool.len() {
+            return Err(VoiceShortage {
+                speakers: count,
+                voices: pool.len(),
+                language: lang,
+            }
+            .into());
+        }
         voice_config((0..count).map(|i| {
             if let Some(voice) = pool.get(i) {
                 voice

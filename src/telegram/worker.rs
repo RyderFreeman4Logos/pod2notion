@@ -30,6 +30,12 @@ enum Status {
     Failed,
     Done,
 }
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum VoiceMode {
+    RandomReuse,
+    SingleVoice,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Sent {
     variant: String,
@@ -57,6 +63,8 @@ struct Job {
     translated_metadata: Option<metadata::DeliveryState>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cached_asr_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    voice_mode: Option<VoiceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     casting: Option<crate::edition::Baseline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -265,6 +273,40 @@ impl Job {
     }
 }
 
+fn text_body(
+    chat: i64,
+    msg: &str,
+    reply: Option<i64>,
+    topic: Option<i64>,
+    disable_preview: bool,
+) -> Value {
+    let mut body = json!({"chat_id":chat,"text":msg});
+    if disable_preview {
+        body["link_preview_options"] = json!({"is_disabled":true});
+    }
+    if let Some(topic) = topic {
+        body["message_thread_id"] = json!(topic);
+    }
+    if let Some(id) = reply {
+        body["reply_parameters"] = reply_parameters(id);
+    }
+    body
+}
+
+fn attachment_caption(title: &str, suffix: &str) -> String {
+    let remaining = 1024 - suffix.encode_utf16().count();
+    let mut caption: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .scan(remaining, |remaining, c| {
+            *remaining = remaining.checked_sub(c.len_utf16())?;
+            Some(c)
+        })
+        .collect();
+    caption.push_str(suffix);
+    caption
+}
+
 impl Bot {
     fn message(&self, chat: i64, msg: &str, reply: Option<i64>) -> Result<()> {
         self.send_text(chat, msg, reply, None)?;
@@ -287,17 +329,10 @@ impl Bot {
         topic: Option<i64>,
         disable_preview: bool,
     ) -> Result<Value> {
-        let mut body = json!({"chat_id":chat,"text":msg});
-        if disable_preview {
-            body["link_preview_options"] = json!({"is_disabled":true});
-        }
-        if let Some(topic) = topic {
-            body["message_thread_id"] = json!(topic);
-        }
-        if let Some(id) = reply {
-            body["reply_parameters"] = reply_parameters(id);
-        }
-        self.request("sendMessage", &json_args(body))
+        self.request(
+            "sendMessage",
+            &json_args(text_body(chat, msg, reply, topic, disable_preview)),
+        )
     }
     fn upload(
         &self,
@@ -482,9 +517,16 @@ impl Worker<'_> {
             let mut resize = false;
             for (index, part) in parts.iter().enumerate() {
                 let edition = if swapped { " · Swapped voices" } else { "" };
-                let caption = format!("{label} {kind:?} ({}/{}){edition}", index + 1, parts.len());
+                let suffix = format!(" {kind:?} ({}/{}){edition}", index + 1, parts.len());
+                let receipt_label = format!("{label}{suffix}");
+                let caption = if job.title.is_empty() {
+                    receipt_label.clone()
+                } else {
+                    attachment_caption(&job.title, &format!(" ·{suffix}"))
+                };
+                // The delivery receipt identifies the artifact, regardless of caption wording.
                 let variant =
-                    store::hash(format!("{caption}\0{}", store::digest(part)?).as_bytes());
+                    store::hash(format!("{receipt_label}\0{}", store::digest(part)?).as_bytes());
                 let full = job.sent.len() >= 4096;
                 let stored = job.sent.iter_mut().find(|s| s.variant == variant);
                 if stored.as_ref().is_some_and(|s| s.delivered) {
@@ -588,6 +630,10 @@ impl Worker<'_> {
     }
     fn process(&self, path: &Path, job: &mut Job) -> Result<()> {
         let cfg = &self.cfg.telegram;
+        if cfg.local_tts && matches!(job.voice_mode, Some(VoiceMode::RandomReuse)) {
+            job.stage = "TTS".into();
+            anyhow::bail!("the configured local TTS backend requires a single voice");
+        }
         job.stage = "download".into();
         store::save(path, job)?;
         if let Some(document) = job.document.clone() {
@@ -615,8 +661,13 @@ impl Worker<'_> {
         // Older aliases may resolve to a different status ID. Revalidate the recorded download URL.
         let download_url = Some(source(&meta.webpage_url, downloader.is_some())?.fetch);
         job.filename = meta.filename();
-        job.title = meta.title.chars().take(256).collect();
+        job.title = meta.title.chars().take(1024).collect();
         let publish = self.publish(job);
+        let (random_reuse, single_voice, voices) = match job.voice_mode {
+            Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
+            Some(VoiceMode::SingleVoice) => (false, true, &cfg.voices[..cfg.voices.len().min(1)]),
+            None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
+        };
         let run = Run {
             download_url,
             cached_asr_only: job.cached_asr_only,
@@ -624,9 +675,9 @@ impl Worker<'_> {
             download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
             edition: Edition::delivery(
                 cfg.language,
-                &cfg.voices,
-                cfg.random_reuse,
-                cfg.single_voice,
+                voices,
+                random_reuse,
+                single_voice,
                 cfg.local_tts,
                 cfg.volume.clone(),
             )?,
@@ -759,41 +810,64 @@ impl Worker<'_> {
                 } else {
                     "Downloading episode"
                 });
-                match self
-                    .progress
-                    .watch(self.bot, job.chat, job.progress_id, || {
-                        self.process(&path, &mut job)
-                    }) {
+                let (result, latest) = self.progress.watch(
+                    self.bot,
+                    (job.chat, job.reply(), job.topic),
+                    job.progress_id,
+                    || self.process(&path, &mut job),
+                );
+                job.progress_id = latest;
+                match result {
                     Ok(()) => {
                         job.status = Status::Done;
                         job.stage = "done".into();
                         store::save(&path, &job)?;
                     }
-                    Err(_) if job.waiting() => {}
+                    Err(_) if job.waiting() => store::save(&path, &job)?,
                     Err(e) => {
                         eprintln!("Telegram job failed at {}: {e:#}", job.stage);
                         job.status = Status::Failed;
-                        let guidance = if e.is::<crate::doc::OcrRequired>() {
-                            "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it."
+                        let url = if job.url.len() <= 512 {
+                            &job.url
+                        } else {
+                            "URL"
+                        };
+                        let guidance: std::borrow::Cow<'static, str> = if let Some(shortage) =
+                            e.downcast_ref::<crate::edition::VoiceShortage>()
+                        {
+                            format!(
+                                "{} speaker labels, {} distinct {} voices. Choose how to continue:\n/resume --random-reuse {url}\n/resume --single-voice {url}",
+                                shortage.speakers, shortage.voices, shortage.language.code()
+                            ).into()
+                        } else if job.stage == "TTS"
+                            && self.cfg.telegram.local_tts
+                            && matches!(job.voice_mode, Some(VoiceMode::RandomReuse))
+                        {
+                            format!("Local TTS requires a single voice. To continue, send:\n/resume --single-voice {url}").into()
+                        } else if e.is::<crate::doc::OcrRequired>() {
+                            "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it.".into()
                         } else if job.document.is_some() {
-                            "Check the operator log, then repost the document with the same caption to retry."
+                            "Check the operator log, then repost the document with the same caption to retry.".into()
                         } else if job.swap.is_some() {
-                            "Check the operator log and reply to the original translated audio with /swapvoices to resume."
+                            "Check the operator log and reply to the original translated audio with /swapvoices to resume.".into()
                         } else if metadata::pending(&job) {
-                            "If the metadata message arrived, reply to it with /resume URL. Otherwise use /resend URL for a fresh set of messages and attachments."
+                            "If the metadata message arrived, reply to it with /resume URL. Otherwise use /resend URL for a fresh set of messages and attachments.".into()
                         } else if job.stage.ends_with("episode metadata") {
-                            "Check the operator log, then send /resume URL. If the source metadata changed, use /resend URL."
-                        } else if e.is::<TooLarge>() {
-                            if matches!(
+                            "Check the operator log, then send /resume URL. If the source metadata changed, use /resend URL.".into()
+                        } else if e.is::<TooLarge>()
+                            && matches!(
                                 job.stage.as_str(),
                                 "Transcript upload" | "Translation upload"
-                            ) {
-                                "Increase the document upload budget or use the local Bot API, then send /resume URL."
-                            } else {
-                                "Ask the operator to lower the upload budget, then send /resend URL."
-                            }
+                            )
+                        {
+                            "Increase the document upload budget or use the local Bot API, then send /resume URL.".into()
+                        } else if e.is::<TooLarge>() {
+                            "Ask the operator to lower the upload budget, then send /resend URL."
+                                .into()
+                        } else if job.stage == "ASR" {
+                            "Check the operator log, then send /resume URL. Unknown ASR outcomes require operator recovery with --recover-id ID --recover-only.".into()
                         } else {
-                            "Check the operator log, then send /resume URL. Unknown ASR outcomes require operator recovery with --recover-id ID --recover-only."
+                            "Check the operator log, then send /resume URL.".into()
                         };
                         job.notice = Some(format!("Failed at {}. {guidance}", job.stage));
                         store::save(&path, &job)?;
@@ -841,7 +915,7 @@ pub(super) fn run(root: &Path, settings: &crate::Config, once: bool, file: &Path
             break;
         }
         let mut cursor = Cursor::default();
-        let updates=bot.request_with("getUpdates",||{
+        let updates=bot.request_with("getUpdates",false,||{
             cursor=Cursor::for_poll(&path)?;
             Ok(json_args(json!({"offset":cursor.offset,"limit":cfg.telegram.max_queued.min(100),"timeout":if once {0} else {30},"allowed_updates":["message"]})))
         })?;

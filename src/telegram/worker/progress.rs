@@ -1,5 +1,5 @@
-//! Edit the job card while blocking external tools run, and keep upload actions alive.
-use super::{Bot, Job, json_args};
+//! Publish fresh progress while blocking external tools run, and keep upload actions alive.
+use super::{Bot, Job, json_args, message_topic, text_body};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -34,63 +34,65 @@ impl Progress {
     pub(super) fn watch<T>(
         &self,
         bot: &Bot,
-        chat: i64,
-        id: Option<i64>,
+        (chat, reply, topic): (i64, Option<i64>, Option<i64>),
+        mut id: Option<i64>,
         work: impl FnOnce() -> T,
-    ) -> T {
-        let Some(id) = id else { return work() };
+    ) -> (T, Option<i64>) {
         let started = Instant::now();
-        let mut last = None;
-        during(
+        let mut last_stage = String::new();
+        let mut last_attempt = None;
+        // shortcut: a crash can leave an old status visible, add durable progress receipts if needed.
+        let result = during(
             Duration::from_secs(3),
             || {
                 let stage = self.0.lock().unwrap().clone();
                 let elapsed = started.elapsed().as_secs();
-                // Coalesce short steps and refresh long-running tools even without a new count.
-                if last
-                    .as_ref()
-                    .is_some_and(|(old, at)| old == &stage && elapsed - at < 21)
-                {
+                let interval = if stage == last_stage { 24 } else { 12 };
+                if elapsed < 3 || last_attempt.is_some_and(|at| elapsed - at < interval) {
                     return;
                 }
+                last_attempt = Some(elapsed);
                 let text = format!("{stage} · Elapsed {}m {:02}s", elapsed / 60, elapsed % 60);
-                let _ = bot.edit(chat, id, &text);
-                last = Some((stage, elapsed));
+                let mut body = text_body(chat, &text, reply, topic, false);
+                body["disable_notification"] = json!(true);
+                if let Ok(sent) = bot.request_short("sendMessage", &json_args(body))
+                    && let Ok(next) = status_id(&sent, chat, topic)
+                {
+                    bot.replace_status(chat, &mut id, next);
+                    last_stage = stage;
+                }
             },
             work,
-        )
+        );
+        (result, id)
     }
 }
 
+fn status_id(sent: &Value, chat: i64, topic: Option<i64>) -> Result<i64> {
+    ensure!(
+        sent["chat"]["id"].as_i64() == Some(chat) && message_topic(sent) == topic,
+        "missing progress destination confirmation"
+    );
+    sent["message_id"]
+        .as_i64()
+        .filter(|id| *id > 0)
+        .context("missing progress message ID")
+}
+
 impl Bot {
-    fn edit(&self, chat: i64, id: i64, text: &str) -> Result<()> {
-        self.request(
-            "editMessageText",
-            &json_args(json!({
-                "chat_id":chat, "message_id":id, "text":text
-            })),
-        )?;
-        Ok(())
+    fn replace_status(&self, chat: i64, id: &mut Option<i64>, next: i64) {
+        if let Some(old) = id.replace(next).filter(|old| *old != next) {
+            let _ = self.request_short(
+                "deleteMessage",
+                &json_args(json!({"chat_id":chat, "message_id":old})),
+            );
+        }
     }
 
     pub(super) fn card(&self, job: &mut Job, text: &str) -> Result<()> {
-        if let Some(id) = job.progress_id {
-            match self.edit(job.chat, id, text) {
-                Err(err) if err.is::<super::super::MissingMessage>() => {}
-                result => return result,
-            }
-        }
         let sent = self.send_text(job.chat, text, job.reply(), job.topic)?;
-        ensure!(
-            sent["chat"]["id"].as_i64() == Some(job.chat),
-            "missing progress chat confirmation"
-        );
-        job.progress_id = Some(
-            sent["message_id"]
-                .as_i64()
-                .filter(|id| *id > 0)
-                .context("missing progress message ID")?,
-        );
+        let next = status_id(&sent, job.chat, job.topic)?;
+        self.replace_status(job.chat, &mut job.progress_id, next);
         Ok(())
     }
 
