@@ -54,6 +54,10 @@ struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<metadata::DeliveryState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    translated_metadata: Option<metadata::DeliveryState>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cached_asr_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     casting: Option<crate::edition::Baseline>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     cast_messages: Vec<swap::CastMessage>,
@@ -241,6 +245,15 @@ fn message_topic(msg: &Value) -> Option<i64> {
 }
 
 impl Job {
+    fn start_delivery(&mut self) {
+        self.smaller.clear();
+        self.metadata = None;
+        self.translated_metadata = None;
+        for part in &mut self.sent {
+            part.delivered = false;
+        }
+    }
+
     fn reply(&self) -> Option<i64> {
         self.message_id.filter(|_| self.chat < 0)
     }
@@ -586,7 +599,12 @@ impl Worker<'_> {
         let downloader = cfg.restricted_downloader.as_deref();
         let url = source(&job.url, downloader.is_some())?;
         check_space(self.root, cfg)?;
-        let id = crate::locate_with(self.root, &url.fetch, downloader)?;
+        let id = if job.cached_asr_only {
+            crate::locate_cached(self.root, &url.fetch, &url)?
+                .context("cached episode is missing")?
+        } else {
+            crate::locate_with(self.root, &url.fetch, downloader)?
+        };
         let ep = crate::episode(self.root, &id)?.canonicalize()?;
         ensure!(
             ep.starts_with(self.root.join("episodes")),
@@ -601,6 +619,7 @@ impl Worker<'_> {
         let publish = self.publish(job);
         let run = Run {
             download_url,
+            cached_asr_only: job.cached_asr_only,
             downloader: cfg.restricted_downloader.clone(),
             download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
             edition: Edition::delivery(
@@ -631,6 +650,7 @@ impl Worker<'_> {
                 job,
                 path,
                 meta: &meta,
+                episode_dir: &ep,
             })),
         )?;
         job.notice = Some(if publish {
@@ -759,9 +779,9 @@ impl Worker<'_> {
                             "Check the operator log, then repost the document with the same caption to retry."
                         } else if job.swap.is_some() {
                             "Check the operator log and reply to the original translated audio with /swapvoices to resume."
-                        } else if job.stage == "episode metadata" && metadata::pending(&job) {
+                        } else if metadata::pending(&job) {
                             "If the metadata message arrived, reply to it with /resume URL. Otherwise use /resend URL for a fresh set of messages and attachments."
-                        } else if job.stage == "episode metadata" {
+                        } else if job.stage.ends_with("episode metadata") {
                             "Check the operator log, then send /resume URL. If the source metadata changed, use /resend URL."
                         } else if e.is::<TooLarge>() {
                             if matches!(

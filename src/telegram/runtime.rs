@@ -134,10 +134,7 @@ fn validate(settings: &crate::Config) -> Result<()> {
         cfg.volume.clone(),
     )?;
     if let Some(p) = &cfg.notion_parent {
-        ensure!(
-            crate::notion::canonical_parent(p)? != "workspace",
-            "configure an explicit private Notion parent"
-        );
+        crate::notion::canonical_parent(p)?;
     }
     if let Some(program) = &cfg.restricted_downloader {
         ensure!(

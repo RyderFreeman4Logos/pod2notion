@@ -112,6 +112,8 @@ struct Run {
     downloader: Option<PathBuf>,
     #[arg(skip)]
     download_limit: Option<u64>,
+    #[arg(skip)]
+    cached_asr_only: bool,
     #[command(flatten)]
     edition: edition::Edition,
     #[command(flatten)]
@@ -461,15 +463,19 @@ fn process_stages(
     };
     let rev_name = format!("r{number}");
     let dir = ep.join(&rev_name);
+    let plan_path = dir.join("plan.json");
+    let had_plan = plan_path.try_exists()?;
+    ensure!(
+        !r.cached_asr_only || had_plan,
+        "cached replay requires a saved ASR plan"
+    );
+    ensure!(
+        old != number || had_plan,
+        "active revision has lost its ASR plan"
+    );
     if !r.asr_preview {
         fs::create_dir_all(&dir)?;
     }
-    let plan_path = dir.join("plan.json");
-    ensure!(
-        old != number || plan_path.exists(),
-        "active revision has lost its ASR plan"
-    );
-    let had_plan = plan_path.try_exists()?;
     let contextual = r.contextual_keyterms.or(&cfg.contextual_keyterms);
     let plan: Plan = if had_plan {
         let p: Plan = read(&plan_path)?;
@@ -565,8 +571,12 @@ fn process_stages(
             "estimated_usd": seconds / 3600. * rate, "base_usd_per_hour": rate,
         }))?);
     }
-    save(&current, &number)?;
     let complete = asr::checkpoints(&dir, &plan)?.0 == plan.parts.len();
+    ensure!(
+        !r.cached_asr_only || (complete && !plan.parts.is_empty()),
+        "cached ASR response is incomplete"
+    );
+    save(&current, &number)?;
     if !complete {
         ensure!(
             !dir.join("transcript.original.md").exists(),
@@ -633,7 +643,8 @@ fn process_stages(
     let document;
     let mut for_publication = None;
     if let Some(lang) = r.edition.translate
-        && (r.no_notion || defer_publication)
+        && r.no_notion
+        && !defer_publication
         && !r.export.granular
         && !r.export.timestamped
         && r.export.format.unwrap_or(Format::Md) == Format::Md

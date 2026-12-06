@@ -1,9 +1,9 @@
 use super::{Job, Rejected, TooLarge, Worker, check_space, ensure, message_topic, store};
-use crate::media::Metadata;
+use crate::{edition, media::Metadata};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::{fs, path::Path};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct DeliveryState {
@@ -53,13 +53,17 @@ fn chunks(text: &str, escaped: bool) -> Vec<String> {
     result
 }
 
-fn messages<'a>(meta: &'a Metadata, reference: &'a str) -> impl Iterator<Item = String> + 'a {
+fn messages<'a>(
+    heading: &'a str,
+    title: &'a str,
+    description: Option<&'a str>,
+    reference: &'a str,
+) -> impl Iterator<Item = String> + 'a {
     [
-        ("title", meta.title.as_str()),
+        ("title", title),
         (
             "description",
-            meta.description
-                .as_deref()
+            description
                 .filter(|s| !s.is_empty())
                 .unwrap_or("No description was provided by the source."),
         ),
@@ -73,7 +77,7 @@ fn messages<'a>(meta: &'a Metadata, reference: &'a str) -> impl Iterator<Item = 
             // Surround the original text so Telegram doesn't trim its edge whitespace.
             let encoding = if escaped { " · Unicode escapes" } else { "" };
             format!(
-                "Episode {label} ({}/{count}) · {reference}{encoding}\n{value}\n—",
+                "{heading} {label} ({}/{count}) · {reference}{encoding}\n{value}\n—",
                 i + 1
             )
         })
@@ -96,18 +100,32 @@ fn proof(msg: &Value, bot_id: i64, chat: i64, topic: Option<i64>, digest: &str) 
 }
 
 pub(super) fn pending(job: &Job) -> bool {
-    job.metadata
-        .as_ref()
-        .and_then(|state| state.receipts.last())
-        .is_some_and(|receipt| receipt.message_id.is_none())
+    [&job.metadata, &job.translated_metadata]
+        .into_iter()
+        .flatten()
+        .filter_map(|state| state.receipts.last())
+        .any(|receipt| receipt.message_id.is_none())
 }
 
 pub(super) fn recover(job: &mut Job, msg: &Value, bot_id: i64) -> bool {
-    let Some(receipt) = job.metadata.as_mut().and_then(|s| s.receipts.last_mut()) else {
+    let Some(receipt) = [&mut job.metadata, &mut job.translated_metadata]
+        .into_iter()
+        .flatten()
+        .filter_map(|state| state.receipts.last_mut())
+        .find(|receipt| receipt.message_id.is_none())
+    else {
         return false;
     };
     receipt.message_id = proof(msg, bot_id, job.chat, job.topic, &receipt.digest);
     receipt.message_id.is_some()
+}
+
+fn state(job: &mut Job, translated: bool) -> &mut Option<DeliveryState> {
+    if translated {
+        &mut job.translated_metadata
+    } else {
+        &mut job.metadata
+    }
 }
 
 impl Worker<'_> {
@@ -116,27 +134,58 @@ impl Worker<'_> {
         job: &mut Job,
         path: &Path,
         meta: &Metadata,
+        translated_episode: Option<&Path>,
     ) -> Result<()> {
-        let state = job.metadata.get_or_insert_with(|| DeliveryState {
-            reference: store::hash(
+        let translated = translated_episode.is_some();
+        let mut heading = "Episode";
+        let mut title = meta.title.as_str();
+        let mut description = meta.description.as_deref();
+        let translated_title;
+        let translated_description;
+        job.stage = if translated {
+            "translated episode metadata"
+        } else {
+            "episode metadata"
+        }
+        .into();
+        if let Some(ep) = translated_episode {
+            self.progress
+                .set("Translating episode title and description");
+            let lang = self.cfg.telegram.language;
+            let dir = ep.join("metadata-translations").join(lang.code());
+            fs::create_dir_all(&dir)?;
+            translated_title = edition::translate_turn(&dir, lang, title, false)?;
+            translated_description = description
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| edition::translate_turn(&dir, lang, s, false))
+                .transpose()?;
+            title = &translated_title;
+            description = translated_description.as_deref();
+            heading = "Translated episode";
+        }
+        let reference = || {
+            store::hash(
                 format!("{}\0{}\0{}\0{}", job.chat, job.url, job.epoch, job.update).as_bytes(),
             )[..12]
-                .into(),
+                .to_owned()
+        };
+        let new = DeliveryState {
+            reference: reference(),
             receipts: Vec::new(),
-        });
-        let text: Vec<_> = messages(meta, &state.reference).collect();
+        };
+        let delivery = state(job, translated).get_or_insert(new);
+        let text: Vec<_> = messages(heading, title, description, &delivery.reference).collect();
         ensure!(
             text.len() <= 1024,
             "episode metadata exceeds the job receipt limit"
         );
-        job.stage = "episode metadata".into();
         let digests: Vec<_> = text
             .iter()
             .map(|part| store::hash(part.as_bytes()))
             .collect();
         ensure!(
-            state.receipts.len() <= digests.len()
-                && state
+            delivery.receipts.len() <= digests.len()
+                && delivery
                     .receipts
                     .iter()
                     .zip(&digests)
@@ -144,16 +193,23 @@ impl Worker<'_> {
             "episode metadata changed during delivery; use /resend URL"
         );
         ensure!(
-            !pending(job),
+            delivery
+                .receipts
+                .last()
+                .is_none_or(|r| r.message_id.is_some()),
             "Telegram metadata delivery outcome is unknown"
         );
-        let delivered = job.metadata.as_ref().unwrap().receipts.len();
+        let delivered = delivery.receipts.len();
         for (part, digest) in text.iter().zip(digests).skip(delivered) {
             check_space(self.root, &self.cfg.telegram)?;
-            job.metadata.as_mut().unwrap().receipts.push(Receipt {
-                digest: digest.clone(),
-                message_id: None,
-            });
+            state(job, translated)
+                .as_mut()
+                .unwrap()
+                .receipts
+                .push(Receipt {
+                    digest: digest.clone(),
+                    message_id: None,
+                });
             store::save(path, job)?;
             let result = self
                 .bot
@@ -161,7 +217,7 @@ impl Worker<'_> {
             let msg = match result {
                 Ok(msg) => msg,
                 Err(e) if e.is::<Rejected>() || e.is::<TooLarge>() => {
-                    job.metadata.as_mut().unwrap().receipts.pop();
+                    state(job, translated).as_mut().unwrap().receipts.pop();
                     store::save(path, job)?;
                     return Err(e);
                 }
@@ -169,7 +225,7 @@ impl Worker<'_> {
             };
             let id = proof(&msg, self.bot_id, job.chat, job.topic, &digest)
                 .context("Telegram metadata receipt did not prove delivery")?;
-            job.metadata
+            state(job, translated)
                 .as_mut()
                 .unwrap()
                 .receipts
