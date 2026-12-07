@@ -3,7 +3,7 @@ use crate::store::hash;
 
 pub const TEMPLATE: &str = "%(title).70s_%(id)s.%(ext)s";
 
-// Reserve bytes for a language code, a numbered audio part and the final extension.
+// Leave room for original audio part numbers and extensions.
 const MAX_STEM: usize = 220;
 
 fn prefix(value: &str, bytes: usize) -> &str {
@@ -54,9 +54,29 @@ pub fn stem(title: &str, id: &str) -> String {
     format!("{}_{}", prefix(&title, MAX_STEM - id.len() - 1), id)
 }
 
+/// Append a complete edition suffix without cutting its language, variant or extension.
+pub fn translated(stem: &str, suffix: &str) -> String {
+    // Keep UTF-8 components under the common 255-byte filesystem limit.
+    let room = 240 - suffix.len();
+    if stem.len() <= room {
+        return format!("{stem}{suffix}");
+    }
+    let head = prefix(stem, room - 13);
+    format!("{head}-{}{suffix}", &hash(stem.as_bytes())[..12])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn translated_names_preserve_edition_and_part_under_the_byte_limit() {
+        let suffix = ".zh.hymt-r1-t2-0123456789ab.audio-123456789abc.swapped.part001-of-003.mp3";
+        let long = "🦀".repeat(55);
+        let first = translated(&format!("{long}a"), suffix);
+        assert!(first.len() <= 240 && first.ends_with(suffix));
+        assert_ne!(first, translated(&format!("{long}b"), suffix));
+    }
+
     #[test]
     fn bounded_titles_keep_the_platform_id_and_one_path_component() {
         assert_eq!(stem("A/B: C?", "id/1"), "A⧸B： C？_id⧸1");

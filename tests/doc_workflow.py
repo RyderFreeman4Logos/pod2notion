@@ -18,9 +18,15 @@ import sys
 
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
+assert not {"ELEVENLABS_API_KEY", "POD2NOTION_TELEGRAM_TOKEN"}.intersection(os.environ)
+if tool == "hymt" and args == ["--version"]:
+    version = os.environ.get("HYMT_FIXTURE_VERSION")
+    if version:
+        print("hymt", version)
+        sys.exit(0)
+    sys.exit(2)
 with Path(os.environ["CALLS"]).open("a") as log:
     print(json.dumps([tool, *args]), file=log)
-assert not {"ELEVENLABS_API_KEY", "POD2NOTION_TELEGRAM_TOKEN"}.intersection(os.environ)
 p = argparse.ArgumentParser(allow_abbrev=False)
 p.add_argument("source", type=Path)
 if tool == "anydoc":
@@ -87,6 +93,7 @@ class Workflow(unittest.TestCase):
                                   cwd=self.root, capture_output=True, text=True, timeout=180)
             self.assertEqual(proc.returncode == 0, ok, proc.stderr)
             self.calls = [json.loads(line) for line in log]
+        self.exports = [Path(line) for line in proc.stdout.splitlines()]
         return proc.stderr
 
     def tools(self):
@@ -102,7 +109,11 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.tools(), ["hymt", "md2audio"])
         self.assertIn("zh", self.calls[0])
         self.assertIn("zh-CN-YunyangNeural", self.calls[1])
-        self.assertEqual({p.name for p in self.out.iterdir()}, {"notes.zh.md", "notes.zh.mp3"})
+        md, mp3 = self.exports
+        self.assertRegex(md.name, r"^notes\.zh\.hymt-[a-f0-9]{12}\.md$")
+        self.assertRegex(mp3.name, r"^notes\.zh\.hymt-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.mp3$")
+        self.assertEqual(mp3.name.split(".audio-")[0], md.stem)
+        self.assertCountEqual(self.out.iterdir(), self.exports)
 
         expected = [
             (["--orig-audio"], ["md2audio"]),
@@ -193,6 +204,7 @@ class Workflow(unittest.TestCase):
     def test_atomic_forced_reruns_and_dependency_invalidation(self):
         self.source = self.root / "report.docx"
         self.source.write_bytes(b"input document")
+        self.env["HYMT_FIXTURE_VERSION"] = "0.1.0"
         self.invoke("--all")
         self.assertEqual(self.tools(), ["anydoc", "md2audio", "hymt", "md2audio"])
         cache, = (self.root / "data/docs").iterdir()
@@ -203,6 +215,14 @@ class Workflow(unittest.TestCase):
             return {p.name: p.read_bytes() for p in self.out.iterdir()}
 
         previous = outputs()
+        first_md, first_mp3 = self.exports[1:]
+        self.assertIn(".hymt-v0.1.0-", first_md.name)
+        self.assertIn(".hymt-v0.1.0-", first_mp3.name)
+        receipt, = (cache / "translation").rglob("current.json")
+        sum_ = json.loads(receipt.read_text())
+        self.assertIsInstance(sum_, str)
+        self.assertEqual(json.loads(receipt.with_name(f"{sum_}.hymt-version.json").read_text()), "0.1.0")
+        self.env["HYMT_FIXTURE_VERSION"] = "0.2.0"
         for variable, stage, flag in [
                 ("FAIL_STAGE", "anydoc", "--reconvert"),
                 ("FAIL_STAGE", "hymt", "--retranslate"),
@@ -221,17 +241,24 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.tools(), ["hymt", "md2audio"])
         self.assertIn("--no-cache", self.calls[0])
         self.assertEqual(outputs()["report.original.mp3"], previous["report.original.mp3"])
-        self.assertNotEqual(outputs()["report.zh.mp3"], previous["report.zh.mp3"])
+        _, second_md, second_mp3 = self.exports
+        self.assertIn(".hymt-v0.2.0-", second_md.name)
+        self.assertNotEqual(second_md, first_md)
+        self.assertNotEqual(second_mp3, first_mp3)
+        self.assertEqual(first_mp3.read_bytes(), previous[first_mp3.name])
         self.invoke("--all", "--reconvert")
         self.assertEqual(self.tools(), ["anydoc", "md2audio", "hymt", "md2audio"])
         self.invoke("--all", "--reconvert")
         self.assertEqual(self.tools(), ["anydoc"])
         self.env["TAKE"] = "third"
-        previous = outputs()
+        _, converted_md, converted_mp3 = self.exports
+        converted_audio = converted_mp3.read_bytes()
         self.invoke("--all", "--resynthesize")
         self.assertEqual(self.tools(), ["md2audio", "md2audio"])
-        self.assertNotEqual(outputs()["report.zh.mp3"], previous["report.zh.mp3"])
-        self.assertEqual(outputs()["report.zh.md"], previous["report.zh.md"])
+        _, resynth_md, resynth_mp3 = self.exports
+        self.assertNotEqual(resynth_mp3, converted_mp3)
+        self.assertEqual(converted_mp3.read_bytes(), converted_audio)
+        self.assertEqual(resynth_md, converted_md)
         other = self.root / "new-export"
         self.out = other
         self.invoke("--all")
@@ -245,7 +272,8 @@ class Workflow(unittest.TestCase):
         self.env["FAIL_STAGE"] = "md2audio"
         self.invoke("--translated-audio", ok=False)
         self.assertEqual(self.tools(), ["anydoc", "hymt", "md2audio"])
-        self.assertEqual([p.name for p in self.out.iterdir()], ["slides.zh.md"])
+        only_md, = self.out.iterdir()
+        self.assertRegex(only_md.name, r"^slides\.zh\.hymt-[a-f0-9]{12}\.md$")
         del self.env["FAIL_STAGE"]
         self.invoke("--translated-audio")
         self.assertEqual(self.tools(), ["md2audio"])
@@ -256,8 +284,9 @@ class Workflow(unittest.TestCase):
 
     def test_checksum_and_source_preservation(self):
         original = self.source.read_bytes()
-        self.out.mkdir()
-        destination = self.out / "notes.zh.md"
+        self.invoke("--translate")
+        destination, = self.exports
+        destination.unlink()
         destination.symlink_to(self.source)
         self.assertIn("input document", self.invoke("--translate", ok=False))
         self.assertTrue(destination.is_symlink())

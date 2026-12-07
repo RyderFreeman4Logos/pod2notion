@@ -164,10 +164,11 @@ impl Worker<'_> {
                 .set("Translating episode title and description");
             let dir = ep.join("metadata-translations").join(lang.code());
             fs::create_dir_all(&dir)?;
-            translated_title = edition::translate_turn(&dir, lang, title, false)?;
+            let mut hymt = edition::Hymt::default();
+            translated_title = edition::translate_turn(&mut hymt, &dir, lang, title, false)?.text;
             translated_description = description
                 .filter(|s| !s.trim().is_empty())
-                .map(|s| edition::translate_turn(&dir, lang, s, false))
+                .map(|s| edition::translate_turn(&mut hymt, &dir, lang, s, false).map(|tr| tr.text))
                 .transpose()?;
             title = &translated_title;
             description = translated_description.as_deref();

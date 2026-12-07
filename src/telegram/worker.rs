@@ -44,8 +44,24 @@ struct Sent {
     file_id: String,
     #[serde(default)]
     filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    translation: Option<String>,
     delivered: bool,
 }
+impl Sent {
+    fn translation_language(&self, stem: &str) -> Option<crate::edition::Language> {
+        let label = match &self.translation {
+            Some(label) => label.as_str(),
+            None => self.filename.strip_prefix(stem)?.strip_prefix('.')?,
+        };
+        match label.split_once('.')?.0 {
+            "zh" => Some(crate::edition::Language::Zh),
+            "en" => Some(crate::edition::Language::En),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct Job {
     chat: i64,
@@ -276,16 +292,9 @@ impl Job {
             .or_else(|| self.edition.as_ref().and_then(|edition| edition.translate))
             .or_else(|| self.casting.as_ref().map(|casting| casting.language))
             .or_else(|| {
-                self.sent.iter().find_map(|receipt| {
-                    let suffix = receipt.filename.strip_prefix(&self.filename)?;
-                    if suffix.starts_with(".zh.") {
-                        Some(crate::edition::Language::Zh)
-                    } else if suffix.starts_with(".en.") {
-                        Some(crate::edition::Language::En)
-                    } else {
-                        None
-                    }
-                })
+                self.sent
+                    .iter()
+                    .find_map(|receipt| receipt.translation_language(&self.filename))
             })
             .unwrap_or(fallback)
     }
@@ -374,14 +383,13 @@ impl Bot {
     fn upload(
         &self,
         target: (i64, Option<i64>, Option<i64>),
-        attachment: (&Path, &str),
+        (file, filename, track_title): (&Path, &str, Option<&str>),
         audio: bool,
         caption: &str,
         budget: u64,
         reuse: Option<&str>,
     ) -> Result<(String, Option<i64>)> {
         let (chat, reply, topic) = target;
-        let (file, filename) = attachment;
         let (method, field) = if audio {
             ("sendAudio", "audio")
         } else {
@@ -408,6 +416,9 @@ impl Bot {
                 "--form".into(),
                 format!("{field}=@\"{escaped}\";filename=\"{filename}\""),
             ];
+            if let Some(title) = track_title {
+                args.extend(["--form-string".into(), format!("title={title}")]);
+            }
             if let Some(id) = reply {
                 args.extend([
                     "--form-string".into(),
@@ -421,6 +432,9 @@ impl Bot {
         };
         let msg = if let Some(id) = reuse {
             let mut body = json!({"chat_id":chat, field:id,"caption":caption});
+            if let Some(title) = track_title {
+                body["title"] = json!(title);
+            }
             if let Some(id) = reply {
                 body["reply_parameters"] = reply_parameters(id);
             }
@@ -493,8 +507,7 @@ impl Worker<'_> {
         path: &Path,
         artifact_root: &Path,
         (label, caption_title): (&str, Option<&str>),
-        kind: Artifact,
-        file: &Path,
+        (kind, file, translation): (Artifact, &Path, Option<&str>),
     ) -> Result<()> {
         let cfg = &self.cfg.telegram;
         job.stage = format!("{kind:?} upload");
@@ -516,7 +529,6 @@ impl Worker<'_> {
             Some(pin) => self.dubbing_language(job, pin)?,
             None => job.translation_language(cfg.language),
         };
-        let variant_suffix = if swapped { ".swapped" } else { "" };
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
             let smaller = job.smaller.contains(&kind);
@@ -537,21 +549,16 @@ impl Worker<'_> {
                 let revision = label
                     .rsplit_once(' ')
                     .map_or(label, |(_, revision)| revision);
-                let variant = match kind {
-                    Artifact::OriginalAudio => format!("{revision}-original"),
-                    Artifact::DubbedSpeech => format!("{revision}-synthetic-dub"),
-                    _ => format!("{revision}-speech-{}{variant_suffix}", lang.code()),
-                };
-                let title = if kind == Artifact::OriginalAudio {
-                    &job.filename
-                } else {
-                    file.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&job.filename)
+                let stem = match translation {
+                    Some(label) => crate::filename::translated(&job.filename, &format!(".{label}")),
+                    None => crate::filename::component(&format!(
+                        "{}.{revision}-original",
+                        job.filename,
+                    )),
                 };
                 let cached = audio::preserve_unsplit(
                     &file,
-                    &crate::filename::component(&format!("{title}.{variant}")),
+                    &stem,
                     cfg.unsplit_cache_bytes,
                     cfg.max_data_bytes,
                     || storage_used(self.root),
@@ -590,11 +597,22 @@ impl Worker<'_> {
                 } else {
                     attachment_caption(title, &format!(" ·{shown_suffix}"))
                 };
-                // The delivery receipt identifies the artifact, regardless of caption wording.
                 let variant =
                     store::hash(format!("{receipt_label}\0{}", store::digest(part)?).as_bytes());
                 let full = job.sent.len() >= 4096;
-                let stored = job.sent.iter_mut().find(|s| s.variant == variant);
+                let stored = job
+                    .sent
+                    .iter()
+                    .position(|s| s.variant == variant && s.translation.as_deref() == translation)
+                    .or_else(|| {
+                        // Older receipts keyed the same bytes and stage without an edition label.
+                        translation.and_then(|_| {
+                            job.sent
+                                .iter()
+                                .position(|s| s.variant == variant && s.translation.is_none())
+                        })
+                    })
+                    .map(|index| &mut job.sent[index]);
                 if stored.as_ref().is_some_and(|s| s.delivered) {
                     continue;
                 }
@@ -613,31 +631,40 @@ impl Worker<'_> {
                     .extension()
                     .and_then(|s| s.to_str())
                     .context("missing attachment extension")?;
-                let language = if kind == Artifact::DubbedSpeech {
-                    format!(".{}.synthetic-dub", lang.code())
-                } else if job.document.is_none()
-                    && matches!(kind, Artifact::Translation | Artifact::Speech)
-                {
-                    format!(".{}{variant_suffix}", lang.code())
-                } else {
-                    String::new()
-                };
                 let number = if parts.len() > 1 {
                     format!(".part{:03}-of-{:03}", index + 1, parts.len())
                 } else {
                     String::new()
                 };
-                let filename = format!("{}{language}{number}.{ext}", job.filename);
+                let filename = match translation {
+                    Some(label) => crate::filename::translated(
+                        &job.filename,
+                        &format!(".{label}{number}.{ext}"),
+                    ),
+                    None => format!("{}{number}.{ext}", job.filename),
+                };
+                let track_title = translation.filter(|_| is_audio).map(|label| {
+                    let title = if title.is_empty() {
+                        &job.filename
+                    } else {
+                        title
+                    };
+                    let title: String = title
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(128)
+                        .collect();
+                    format!("[{label}{number}] {title}")
+                });
+                // A reused Telegram file_id keeps its server-side download name.
+                let reuse = stored.as_deref().filter(|s| s.filename == filename);
                 let id = self.bot.upload(
                     (job.chat, job.message_id.filter(|_| job.chat < 0), job.topic),
-                    (part, &filename),
+                    (part, &filename, track_title.as_deref()),
                     is_audio,
                     &caption,
                     budget,
-                    stored
-                        .as_ref()
-                        .filter(|s| s.filename == filename)
-                        .map(|s| s.file_id.as_str()),
+                    reuse.map(|s| s.file_id.as_str()),
                 );
                 match id {
                     Ok((id, message_id)) => {
@@ -650,17 +677,17 @@ impl Worker<'_> {
                                 casting.clone(),
                             ));
                         }
+                        let receipt = Sent {
+                            variant,
+                            file_id: id,
+                            filename,
+                            translation: translation.map(str::to_owned),
+                            delivered: true,
+                        };
                         if let Some(s) = stored {
-                            s.file_id = id;
-                            s.filename = filename;
-                            s.delivered = true;
+                            *s = receipt;
                         } else {
-                            job.sent.push(Sent {
-                                variant,
-                                file_id: id,
-                                filename,
-                                delivered: true,
-                            });
+                            job.sent.push(receipt);
                         }
                         store::save(path, job)?;
                     }

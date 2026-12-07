@@ -364,13 +364,24 @@ impl Worker<'_> {
             &output,
             &options,
             |stage| self.progress.set(stage),
-            |kind, file| {
-                job.filename = file
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .context("missing document export name")?
-                    .to_owned();
-                self.deliver(job, path, &output, ("Document export", None), kind, file)
+            |kind, file, translated| {
+                let (stem, label) = match translated {
+                    Some((stem, label)) => (stem, Some(label)),
+                    None => (
+                        file.file_stem()
+                            .and_then(|s| s.to_str())
+                            .context("missing document export name")?,
+                        None,
+                    ),
+                };
+                job.filename = stem.to_owned();
+                self.deliver(
+                    job,
+                    path,
+                    &output,
+                    ("Document export", None),
+                    (kind, file, label),
+                )
             },
         )?;
         job.notice = Some("Completed.".into());

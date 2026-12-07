@@ -7,7 +7,8 @@ use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    env, fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -140,9 +141,11 @@ pub struct SourceProvenance<'a> {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Translation {
-    text: String,
+pub(crate) struct Translation {
+    pub(crate) text: String,
     blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hymt_version: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -206,15 +209,141 @@ fn translated_matches_canonical(
             })
 }
 
+fn valid_hymt_version(version: &str) -> bool {
+    version.len() <= 18
+        && version.split('.').count() == 3
+        && version
+            .split('.')
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn hymt_label(version: Option<&str>) -> String {
+    match version.filter(|version| valid_hymt_version(version)) {
+        Some(version) => format!("hymt-v{version}"),
+        None => "hymt".to_owned(),
+    }
+}
+
+fn hymt_version(path: &Path) -> Option<String> {
+    // This identifies the CLI that emitted the result, including results from its own cache.
+    let out = Command::new(path)
+        .arg("--version")
+        .env_remove("POD2NOTION_TELEGRAM_TOKEN")
+        .env_remove("ELEVENLABS_API_KEY")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let version = std::str::from_utf8(&out.stdout)
+        .ok()?
+        .strip_prefix("hymt ")?
+        .split_ascii_whitespace()
+        .next()?;
+    valid_hymt_version(version).then(|| version.to_owned())
+}
+
+#[derive(Default)]
+pub(crate) struct Hymt {
+    version: Option<(PathBuf, fs::Metadata, Option<String>)>,
+}
+
+impl Hymt {
+    pub(crate) fn command() -> (Command, Option<(PathBuf, fs::Metadata)>) {
+        let executable = env::var_os("PATH").and_then(|path| {
+            env::split_paths(&path).find_map(|dir| {
+                let path = std::path::absolute(dir.join("hymt")).ok()?;
+                let stat = fs::metadata(&path).ok()?;
+                (stat.is_file() && stat.mode() & 0o111 != 0).then_some((path, stat))
+            })
+        });
+        let mut command = Command::new("hymt");
+        command
+            .env_remove("POD2NOTION_TELEGRAM_TOKEN")
+            .env_remove("ELEVENLABS_API_KEY");
+        (command, executable)
+    }
+
+    pub(crate) fn version(
+        &mut self,
+        executable: Option<(PathBuf, fs::Metadata)>,
+    ) -> Option<String> {
+        let (path, before) = executable?;
+        let unchanged = |stat: &fs::Metadata| {
+            (stat.dev(), stat.ino(), stat.ctime(), stat.ctime_nsec())
+                == (
+                    before.dev(),
+                    before.ino(),
+                    before.ctime(),
+                    before.ctime_nsec(),
+                )
+        };
+        if !unchanged(&fs::metadata(&path).ok()?) {
+            return None;
+        }
+        if let Some((cached_path, stat, version)) = &self.version
+            && *cached_path == path
+            && unchanged(stat)
+        {
+            return version.clone();
+        }
+        let version = hymt_version(&path);
+        if !unchanged(&fs::metadata(&path).ok()?) {
+            return None;
+        }
+        self.version = Some((path, before, version.clone()));
+        version
+    }
+}
+
+pub(crate) fn common_hymt_version(
+    mut versions: impl Iterator<Item = Option<String>>,
+) -> Option<String> {
+    let first = versions.next()??;
+    versions
+        .all(|version| version.as_ref() == Some(&first))
+        .then_some(first)
+}
+
+fn translation_checkpoint(dir: &Path, source: &str) -> PathBuf {
+    dir.join(format!("{}.json", hash(source.as_bytes())))
+}
+
+pub(crate) fn saved_turn_version(dir: &Path, source: &str, translated: &str) -> Option<String> {
+    let saved: Translation =
+        read(&translation_checkpoint(dir, &normalize_paragraph(source))).ok()?;
+    (saved.blake3 == hash(saved.text.as_bytes())
+        && normalize_translated_body(&saved.text) == translated)
+        .then_some(saved.hymt_version)
+        .flatten()
+}
+
+fn saved_transcript_version(
+    dir: &Path,
+    original: &render::ParsedDocument,
+    translated: &render::ParsedDocument,
+) -> Option<String> {
+    common_hymt_version(
+        original
+            .entries
+            .iter()
+            .zip(&translated.entries)
+            .map(|(src, tr)| saved_turn_version(dir, &src.text, &tr.text)),
+    )
+}
+
 pub(crate) fn translate_turn(
+    hymt: &mut Hymt,
     dir: &Path,
     lang: Language,
     source: &str,
     fresh: bool,
-) -> Result<String> {
-    let cache = dir.join(format!("{}.json", hash(source.as_bytes())));
+) -> Result<Translation> {
+    let cache = translation_checkpoint(dir, source);
     if cache.exists() {
-        let tr: Translation = read(&cache)?;
+        let mut tr: Translation = read(&cache)?;
         ensure!(
             tr.blake3 == hash(tr.text.as_bytes()),
             "damaged translation checkpoint {}",
@@ -226,21 +355,20 @@ pub(crate) fn translate_turn(
             "empty translation checkpoint {}",
             cache.display()
         );
-        return Ok(normalized);
+        tr.text = normalized;
+        return Ok(tr);
     }
     let tmp = tempfile::tempdir_in(dir)?;
     let input = tmp.path().join("source.txt");
     let output = tmp.path().join("translated.txt");
     fs::write(&input, source)?;
-    let mut cmd = Command::new("hymt");
+    let (mut cmd, executable) = Hymt::command();
     cmd.args(["--yes", "--no-stream", "-l", lang.code(), "-o"])
         .arg(&output);
     if fresh {
         cmd.arg("--no-cache");
     }
     let result = cmd
-        .env_remove("POD2NOTION_TELEGRAM_TOKEN")
-        .env_remove("ELEVENLABS_API_KEY")
         .stdin(fs::File::open(input)?)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -258,9 +386,10 @@ pub(crate) fn translate_turn(
     let tr = Translation {
         blake3: hash(text.as_bytes()),
         text,
+        hymt_version: hymt.version(executable),
     };
     save(&cache, &tr)?;
-    Ok(tr.text)
+    Ok(tr)
 }
 
 fn generation(root: &Path, force: bool) -> Result<u32> {
@@ -358,22 +487,19 @@ fn audio_identity(plan: &AudioPlan) -> Result<String> {
     })
 }
 
-fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
-    Ok(dir.join(format!("audio-{}", audio_identity(plan)?)))
-}
-
-fn preset_suffix(plan: &AudioPlan) -> Result<String> {
-    if matches!(
-        plan,
-        AudioPlan::MultiVoice {
-            provider: Some(_),
-            ..
-        }
-    ) {
-        Ok(format!(".preset-{}", &audio_identity(plan)?[..12]))
-    } else {
-        Ok(String::new())
-    }
+fn translation_label(
+    lang: Language,
+    revision: &str,
+    generation: u32,
+    digest: &str,
+    version: Option<&str>,
+) -> String {
+    let hymt = hymt_label(version);
+    format!(
+        "{}.{hymt}-{revision}-t{generation}-{}",
+        lang.code(),
+        &digest[..12]
+    )
 }
 
 #[derive(Debug)]
@@ -642,8 +768,14 @@ impl Edition {
     }
 }
 
-fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<()> {
-    let root = audio_root(dir, plan)?;
+fn audio(
+    dir: &Path,
+    plan: &AudioPlan,
+    opt: &Edition,
+    (dest, stem, translation, variant): (&Path, &str, &str, &str),
+) -> Result<(PathBuf, String)> {
+    let casting = audio_identity(plan)?;
+    let root = dir.join(format!("audio-{casting}"));
     let root = if opt.local_tts {
         root.join(hash(&serde_json::to_vec(&("local", &opt.volume))?))
     } else {
@@ -657,7 +789,7 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
     };
     fs::create_dir_all(&cache)?;
     let receipt = cache.join("mp3.json");
-    let mp3 = if receipt.exists() {
+    let (mp3, sum) = if receipt.exists() {
         let sum: String = read(&receipt)?;
         ensure!(
             sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -668,7 +800,7 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
             digest(&file)? == sum,
             "translated audio checksum mismatch; use --resynthesize"
         );
-        file
+        (file, sum)
     } else {
         let tmp = tempfile::tempdir_in(&cache)?;
         let candidate = tmp.path().join("audio.mp3");
@@ -713,7 +845,7 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
             // A fresh cache regenerates the audio and retains checkpoints for interrupted synthesis.
             cmd.env("XDG_CACHE_HOME", cache.canonicalize()?.join("cache"));
         }
-        eprintln!("Synthesizing {}", output.display());
+        eprintln!("Synthesizing translated audio");
         let status = cmd
             .env_remove("POD2NOTION_TELEGRAM_TOKEN")
             .env_remove("ELEVENLABS_API_KEY")
@@ -728,17 +860,25 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
         let file = cache.join(format!("{sum}.mp3"));
         fs::rename(candidate, &file)?;
         save(&receipt, &sum)?;
-        file
+        (file, sum)
     };
-    if output.is_file() && digest(output)? == mp3.file_stem().unwrap().to_string_lossy() {
-        return Ok(());
+    let identity = hash(&serde_json::to_vec(&(
+        casting,
+        opt.local_tts,
+        &opt.volume,
+        attempt,
+        &sum,
+    ))?);
+    let label = format!("{translation}.audio-{}{variant}", &identity[..12]);
+    let output = dest.join(crate::filename::translated(stem, &format!(".{label}.mp3")));
+    if output.is_file() && digest(&output)? == sum {
+        return Ok((output, label));
     }
-    let mut tmp =
-        tempfile::NamedTempFile::new_in(output.parent().context("audio output directory")?)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
     std::io::copy(&mut fs::File::open(mp3)?, tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
-    tmp.persist(output)?;
-    Ok(())
+    tmp.persist(&output)?;
+    Ok((output, label))
 }
 
 fn is_audio_event_only(source: &str) -> bool {
@@ -801,23 +941,29 @@ fn translate_canonical_document(
     lang: Language,
     fresh: bool,
     stages: &mut crate::Stages<'_>,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     let mut entries = Vec::with_capacity(canonical_doc.entries.len());
+    let mut versions = Vec::with_capacity(entries.capacity());
+    let mut hymt = Hymt::default();
     for (i, entry) in canonical_doc.entries.iter().enumerate() {
         if let Some(events) = &mut stages.0 {
             events.progress("Translating passage", i + 1, canonical_doc.entries.len());
         }
         let source = normalize_paragraph(&entry.text);
-        let text = translate_turn(dir, lang, &source, fresh)
+        let translation = translate_turn(&mut hymt, dir, lang, &source, fresh)
             .with_context(|| format!("translating S{:05}–S{:05}", entry.first_id, entry.last_id))?;
         entries.push(render::ParsedEntry {
             start: entry.start.clone(),
             first_id: entry.first_id,
             last_id: entry.last_id,
-            text,
+            text: translation.text,
         });
+        versions.push(translation.hymt_version);
     }
-    render::render_translated_markdown(canonical_doc, lang.code(), "hymt", &entries)
+    Ok((
+        render::render_translated_markdown(canonical_doc, lang.code(), "hymt", &entries)?,
+        common_hymt_version(versions.into_iter()),
+    ))
 }
 
 fn spoken_entries<'a>(
@@ -1017,7 +1163,7 @@ fn verified_casting(dir: &Path, dialogue: &str, voices: &[String; 2]) -> Result<
 }
 
 fn verified_casting_plan(dir: &Path, plan: &AudioPlan) -> Result<bool> {
-    let root = audio_root(dir, plan)?;
+    let root = dir.join(format!("audio-{}", audio_identity(plan)?));
     let cache = casting_attempt(&root)?;
     let Some(cache) = cache else { return Ok(false) };
     let sum: String = read(&cache.join("mp3.json"))?;
@@ -1078,7 +1224,7 @@ pub(crate) fn swap_saved(
     selected: &[String],
     pin: Option<&Baseline>,
     dest: &Path,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, String)> {
     let ep = crate::episode(root, id)?;
     let _lock = lock(&ep)?;
     let revision = match pin {
@@ -1205,22 +1351,28 @@ pub(crate) fn swap_saved(
         }
     };
     let meta: media::Metadata = read(&ep.join("metadata.json"))?;
-    let suffix = preset_suffix(&plan)?;
-    let mp3 = dest.join(format!(
-        "{}.{}{suffix}.swapped.mp3",
-        meta.filename(),
-        lang.code()
-    ));
+    let version = saved_transcript_version(&dir, &canonical, &doc);
+    let translation = translation_label(
+        lang,
+        &rev_name,
+        generation,
+        &translation_digest,
+        version.as_deref(),
+    );
     fs::create_dir_all(dest)?;
-    audio(&dir.join("swapped"), &plan, &Edition::default(), &mp3)?;
-    Ok(mp3)
+    audio(
+        &dir.join("swapped"),
+        &plan,
+        &Edition::default(),
+        (dest, &meta.filename(), &translation, ".swapped"),
+    )
 }
 
 pub(crate) fn swap_cli(root: &Path, id: &str, options: &Edition, dest: &Path) -> Result<PathBuf> {
     let lang = options
         .translate
         .context("voice swap requires --translate")?;
-    swap_saved(root, id, lang, &options.voice, None, dest)
+    swap_saved(root, id, lang, &options.voice, None, dest).map(|(path, _)| path)
 }
 
 pub fn generate(
@@ -1248,6 +1400,7 @@ pub fn generate(
         source.revision,
         crate::Artifact::Transcript,
         &canonical_path,
+        None,
     )?;
     let root = rev.join("translations").join(lang.code());
     let generation = generation(&root, opt.retranslate)?;
@@ -1281,22 +1434,21 @@ pub fn generate(
             })?;
             let same_passages = parsed.duration.is_empty()
                 || canonical_doc.entries.iter().all(|entry| {
-                    dir.join(format!(
-                        "{}.json",
-                        hash(normalize_paragraph(&entry.text).as_bytes())
-                    ))
-                    .is_file()
+                    translation_checkpoint(&dir, &normalize_paragraph(&entry.text)).is_file()
                 });
             if same_passages && translated_matches_canonical(&canonical_doc, &parsed) {
                 for (entry, source) in parsed.entries.iter_mut().zip(&canonical_doc.entries) {
                     entry.start.clone_from(&source.start);
                 }
-                Some(render::render_translated_markdown(
-                    &canonical_doc,
-                    lang.code(),
-                    "hymt",
-                    &parsed.entries,
-                )?)
+                Some((
+                    render::render_translated_markdown(
+                        &canonical_doc,
+                        lang.code(),
+                        "hymt",
+                        &parsed.entries,
+                    )?,
+                    saved_transcript_version(&dir, &canonical_doc, &parsed),
+                ))
             } else {
                 eprintln!("Transcript passages changed; reusing translation for matching passages");
                 None
@@ -1306,20 +1458,31 @@ pub fn generate(
         None
     };
     ensure_translation_source(&dir, &expected_source)?;
-    let markdown = match cached {
+    let (markdown, version) = match cached {
         Some(saved) => saved,
         None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1, stages)?,
     };
     atomic(&transcript_path, markdown.as_bytes())?;
 
-    let filename = format!("{}.{}", source.filename, lang.code());
-    let path = dest.join(format!("{filename}.md"));
+    let translation_digest = hash(markdown.as_bytes());
+    let translation = translation_label(
+        lang,
+        source.revision,
+        generation,
+        &translation_digest,
+        version.as_deref(),
+    );
+    let path = dest.join(crate::filename::translated(
+        source.filename,
+        &format!(".{translation}.md"),
+    ));
     atomic(&path, markdown.as_bytes())?;
     stages.ready(
         source.episode,
         &format!("{}/t{generation}", source.revision),
         crate::Artifact::Translation,
         &transcript_path,
+        Some(&translation),
     )?;
     eprintln!("Translated Markdown: {}", path.display());
     if opt.audio {
@@ -1342,9 +1505,7 @@ pub fn generate(
             )
         })?;
         let plan = build_audio_plan(opt, rev, &dir, &canonical_doc, &translated_doc, lang)?;
-        let suffix = preset_suffix(&plan)?;
-        let mp3 = dest.join(format!("{filename}{suffix}.mp3"));
-        audio(&dir, &plan, opt, &mp3)?;
+        let (mp3, label) = audio(&dir, &plan, opt, (dest, source.filename, &translation, ""))?;
         let baseline = match &plan {
             AudioPlan::MultiVoice {
                 dialogue,
@@ -1392,6 +1553,7 @@ pub fn generate(
             &format!("{}/t{generation}", source.revision),
             crate::Artifact::Speech,
             &mp3,
+            Some(&label),
         )?;
         eprintln!("Translated audio: {}", mp3.display());
         return Ok((mp3, saved_translated_md));

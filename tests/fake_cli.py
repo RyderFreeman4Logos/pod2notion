@@ -10,6 +10,14 @@ args = sys.argv[1:]
 tool = Path(sys.argv[0]).name
 root = Path(os.environ["MOCK_ROOT"])
 page_id = "0" * 32
+if tool == "hymt" and args == ["--version"]:
+    version = root / "hymt-version"
+    if version.is_file():
+        with (root / "hymt-version-probes").open("a") as log:
+            print(version.read_text().strip(), file=log)
+        print("hymt", version.read_text().strip(), "(git 0123456789abcdef)")
+        sys.exit(0)
+    sys.exit(2)
 with (root / "calls").open("a") as f:
     print(json.dumps([tool, *args]), file=f)
 
