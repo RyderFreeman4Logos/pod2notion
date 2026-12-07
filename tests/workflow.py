@@ -203,6 +203,45 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(cached.read_bytes(), original)
         self.assertEqual(self.count_asr(), 2)
 
+    def test_provider_alias_cli_reuses_exact_all_external_edition(self):
+        import tomllib
+
+        for name in ("hymt", "md2audio"):
+            (self.bin / name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        words = [dict(text="First.", start=0.2, end=0.5, type="word", speaker_id="speaker_0"),
+                 dict(text=" ", type="spacing"),
+                 dict(text="Second.", start=0.8, end=1.4, type="word", speaker_id="speaker_1")]
+        (self.root / "dubbing-asr.json").write_text(json.dumps({"text": "First. Second.", "words": words}))
+        self.call(URL, "--no-notion")
+        providers = self.root / "providers.toml"
+        private_comment = "fixture-provider-comment-not-for-the-cache"
+        providers.write_text(
+            f"# {private_comment}\nschema_version = 2\n[providers.preset]\nprofile='preset'\n"
+            "base_url='http://127.0.0.1:1'\nmodel='synthetic-preset'\nmodel_revision='v1'\n")
+        aliases = self.root / "aliases.toml"
+        aliases.write_text(
+            "schema_version = 2\n[speakers.Host]\nprovider='preset'\nvoice='host'\n"
+            "[speakers.Guest]\nprovider='preset'\nvoice='guest'\n")
+        command = ("resume", self.episode.name, "--translate", "zh", "--audio", "--no-notion",
+                   "--tts-provider-config", providers, "--tts-voice-catalog", aliases,
+                   "--voice-alias", "Host", "--voice-alias", "Guest")
+        result = self.call(*command)
+        self.assertNotIn(private_comment, result.stdout + result.stderr)
+        self.assertFalse(list(self.episode.rglob("providers.toml")))
+        calls = self.root / "calls"
+        stages = [row for row in map(json.loads, calls.read_text().splitlines()) if row[0] == "md2audio"]
+        self.assertEqual([r[1] for r in stages], ["capabilities", "voices", "plan", "synth"])
+        config = Path(stages[-1][stages[-1].index("--speaker-config") + 1])
+        self.assertEqual(tomllib.loads(config.read_text())["speakers"], {
+            "Voice1":{"provider":"preset", "voice":"host"},
+            "Voice2":{"provider":"preset", "voice":"guest"},
+        })
+        before = calls.read_bytes()
+        self.assertNotIn(private_comment.encode(), before)
+        self.call(*command)
+        self.assertEqual(calls.read_bytes(), before)
+        self.assertEqual(self.count_asr(), 1)
+
     def test_speaker_reference_opt_in_precedes_source_cleanup_and_prunes_expired_bundles(self):
         import hashlib
         import shutil

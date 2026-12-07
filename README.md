@@ -114,6 +114,54 @@ pod2notion render "$episode" --format vtt --stdout -o ./output
 `[telegram]`。重试已分配的工作时复用所选策略与音色。CLI 可显式
 更改策略选项，或用 `--resynthesize` 开始新的合成版本。
 
+如需使用 md2audio 配置中的音色别名，可通过 `--tts-provider-config FILE`
+选择服务配置，通过 `--tts-voice-catalog FILE` 提供 schema_version = 2 的
+说话人配置，再依次指定 `--voice-alias NAME`。目录可以同时包含 Edge
+和外部预设音色，播报仍由 md2audio 调度。
+
+示例使用 Edge 主持人音色和一个外部嘉宾音色。请替换服务地址、模型、
+模型版本和嘉宾音色。模型与音色名称由你的服务决定。
+[md2audio 服务配置](https://github.com/RyderFreeman4Logos/md2audio/blob/99a567c223b27d48df11bf567ea89e9970f98c5f/README.md)
+
+```toml
+# providers.toml
+schema_version = 2
+
+[providers.studio]
+profile = "preset"
+base_url = "http://127.0.0.1:8000"
+model = "approved-preset-model"
+model_revision = "deployed-revision"
+bearer_token_env = "STUDIO_TTS_TOKEN"
+```
+
+```toml
+# aliases.toml
+schema_version = 2
+
+[speakers.Host]
+voice = "zh-CN-YunyangNeural"
+
+[speakers.Guest]
+provider = "studio"
+voice = "approved-voice"
+```
+
+```bash
+pod2notion resume EPISODE --translate zh --audio --no-notion \
+  --tts-provider-config providers.toml --tts-voice-catalog aliases.toml \
+  --voice-alias Host --voice-alias Guest
+```
+
+Telegram 在 `[telegram.external_voices]` 使用 `tts_provider_config`、
+`tts_voice_catalog` 和 `voice_alias = ["Host", "Guest"]`。新工作读取当前
+配置。已有工作保留原路径、配置及别名文件的摘要，以及已确定的音色分配。
+md2audio 目前没有可无密钥往返使用的服务配置快照，所以保留旧版配置文件，
+并让待完成的工作继续使用相同字节。如果原路径上的配置已修改，请还原旧
+文件，或为新配置发起单独的音频版次。已核验的音频可直接复用。
+服务配置通过匿名临时文件传给 md2audio，节目缓存只保留必要的摘要和音色分配。
+参考条件音色通过单独审核的 `dub` 方案使用。
+
 `dub` 从已保存的 ASR 版次和原始音频准备私有参考。它结合原始词时间、
 停顿、标点和逐声道音量判断切分位置。每段使用自身的连续音频，ASR 说话人
 标签只用于核对旧译文范围。即使存在停顿也需要实际试听。无间隔换人、未标注的

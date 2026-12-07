@@ -758,7 +758,8 @@ impl Worker<'_> {
                     cfg.local_tts,
                     cfg.volume.clone(),
                 )?
-                .with_casting_preference(cfg.casting_preference())?;
+                .with_casting_preference(cfg.casting_preference())?
+                .with_provider_selection(&cfg.external_voices)?;
                 job.edition = Some(edition.clone());
                 edition
             }

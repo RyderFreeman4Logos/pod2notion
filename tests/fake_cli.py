@@ -36,6 +36,27 @@ if tool == "hymt":
     Path(args[args.index("-o") + 1]).write_text(f"{lang} {source}")
     sys.exit(0)
 if tool == "md2audio":
+    if args[0] == "capabilities":
+        reply({"schema": "unsupported" if (root / "incompatible-md2audio").exists()
+               else "md2audio.capabilities.v1", "provider_config_schema_version": 2})
+    if args[0] in ("voices", "plan"):
+        import tomllib
+        provider_path = Path(args[args.index("--provider-config") + 1])
+        speaker_path = Path(args[args.index("--speaker-config") + 1])
+        provider = tomllib.loads(provider_path.read_text())["providers"]
+        speakers = tomllib.loads(speaker_path.read_text())
+        assert speakers["schema_version"] == 2
+        catalog = {}
+        for label, binding in speakers["speakers"].items():
+            namespace = binding.get("provider", "edge")
+            catalog[label] = {"provider": namespace,
+                "profile": "edge" if namespace == "edge" else provider[namespace]["profile"],
+                "voice": binding["voice"]}
+        if args[0] == "voices":
+            reply({"schema": "md2audio.voice-catalog.v1", "speakers": catalog})
+        assert "--multi-speaker" in args and "--local-tts" not in args
+        reply({"schema": "md2audio.turn-preview.v1", "turns": list(catalog.values())})
+
     assert args and args[0] == "synth", args
     if "--segment-plan" in args:
         import hashlib
@@ -71,6 +92,12 @@ if tool == "md2audio":
         assert "--speaker-config" in args and "--voice" not in args, args
         cfg_path = Path(args[args.index("--speaker-config") + 1])
         assert cfg_path.is_file(), f"missing speaker config: {cfg_path}"
+        if "--provider-config" in args:
+            import tomllib
+            provider_path = args[args.index("--provider-config") + 1]
+            assert provider_path == "/dev/stdin"
+            config = tomllib.loads(Path(provider_path).read_text())
+            assert config["schema_version"] == 2 and config["providers"]
     else:
         assert "--voice" in args and "--speaker-config" not in args, args
         assert args[args.index("--voice") + 1], args

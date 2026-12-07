@@ -1,3 +1,6 @@
+mod provider;
+pub(crate) use provider::Selection as ProviderSelection;
+
 use crate::{media, render, store::*};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
@@ -90,6 +93,10 @@ pub struct Edition {
     reuse_defaults: CastingPreference,
     #[arg(skip)]
     telegram_delivery: bool,
+    #[command(flatten)]
+    selection: ProviderSelection,
+    #[arg(skip)]
+    provider_pin: Option<provider::Pin>,
     /// Use one voice for every speaker (the preferred voice or one supplied with --voice)
     #[arg(long, requires = "audio")]
     single_voice: bool,
@@ -288,6 +295,14 @@ pub(crate) struct Baseline {
     voices: [String; 2],
     translation_digest: String,
     dialogue_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    qualified: Option<QualifiedPair>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct QualifiedPair {
+    provider: provider::Pin,
+    bindings: [provider::VoiceBinding; 2],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -299,6 +314,7 @@ enum AudioPlan {
     MultiVoice {
         dialogue: String,
         config: String,
+        provider: Option<provider::Pin>,
         swap_eligible: bool,
     },
 }
@@ -320,16 +336,44 @@ fn voice_config<'a>(names: impl Iterator<Item = &'a str>) -> Result<String> {
     Ok(toml::to_string(&BTreeMap::from([("speakers", speakers)]))?)
 }
 
-fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
-    let fingerprint = match plan {
+fn audio_identity(plan: &AudioPlan) -> Result<String> {
+    Ok(match plan {
         AudioPlan::SingleVoice { speech, voice } => {
             hash(&serde_json::to_vec(&("single-voice", speech, voice))?)
         }
         AudioPlan::MultiVoice {
+            dialogue,
+            config,
+            provider: Some(pin),
+            ..
+        } => hash(&serde_json::to_vec(&(
+            "md2audio-provider-v2",
+            dialogue,
+            config,
+            &pin.provider_blake3,
+        ))?),
+        AudioPlan::MultiVoice {
             dialogue, config, ..
         } => hash(&serde_json::to_vec(&("multi-voice", dialogue, config))?),
-    };
-    Ok(dir.join(format!("audio-{fingerprint}")))
+    })
+}
+
+fn audio_root(dir: &Path, plan: &AudioPlan) -> Result<PathBuf> {
+    Ok(dir.join(format!("audio-{}", audio_identity(plan)?)))
+}
+
+fn preset_suffix(plan: &AudioPlan) -> Result<String> {
+    if matches!(
+        plan,
+        AudioPlan::MultiVoice {
+            provider: Some(_),
+            ..
+        }
+    ) {
+        Ok(format!(".preset-{}", &audio_identity(plan)?[..12]))
+    } else {
+        Ok(String::new())
+    }
 }
 
 #[derive(Debug)]
@@ -392,7 +436,18 @@ impl Edition {
         Ok(edition)
     }
 
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    pub(crate) fn with_provider_selection(mut self, selection: &ProviderSelection) -> Result<Self> {
+        if !self.single_voice {
+            selection.validate(self.single_voice, !self.voice.is_empty())?;
+            self.provider_pin = selection.pin()?;
+        }
+        Ok(self)
+    }
+
     pub(crate) fn validate_backend(&self) -> Result<()> {
+        self.selection
+            .validate(self.single_voice, !self.voice.is_empty())?;
         ensure!(
             !(self.random_reuse && self.single_voice),
             "random_reuse and single_voice are mutually exclusive"
@@ -470,8 +525,20 @@ impl Edition {
 
     fn cast(&self, dir: &Path, episode: &str, lang: Language, speech: &[usize]) -> Result<String> {
         let pool = self.resolve_voice_pool(dir, episode, lang)?;
+        let order = self.cast_order(dir, episode, lang, speech, &pool)?;
+        voice_config(order.into_iter().map(|index| pool[index].as_str()))
+    }
+
+    fn cast_order(
+        &self,
+        dir: &Path,
+        episode: &str,
+        lang: Language,
+        speech: &[usize],
+        pool: &[String],
+    ) -> Result<Vec<usize>> {
         if speech.len() <= pool.len() {
-            return voice_config(pool.iter().take(speech.len()).map(String::as_str));
+            return Ok((0..speech.len()).collect());
         }
         if !self.random_reuse {
             return Err(VoiceShortage {
@@ -486,13 +553,24 @@ impl Edition {
         let selected = if self.telegram_delivery {
             None
         } else {
-            let input = hash(&serde_json::to_vec(&(
-                episode,
-                lang,
-                speech,
-                &self.voice,
-                self.reuse,
-            ))?);
+            let input = if self.selection.tts_provider_config.is_some() {
+                hash(&serde_json::to_vec(&(
+                    "md2audio-provider-v2",
+                    episode,
+                    lang,
+                    speech,
+                    pool,
+                    self.reuse,
+                ))?)
+            } else {
+                hash(&serde_json::to_vec(&(
+                    episode,
+                    lang,
+                    speech,
+                    &self.voice,
+                    self.reuse,
+                ))?)
+            };
             Some(casting.join(format!("cli-{input}.json")))
         };
         if let Some(path) = &selected
@@ -515,7 +593,14 @@ impl Edition {
                 mapping.len() == speech.len(),
                 "pinned casting does not match the source"
             );
-            return voice_config(mapping.iter().map(String::as_str));
+            return mapping
+                .iter()
+                .map(|voice| {
+                    pool.iter()
+                        .position(|candidate| candidate == voice)
+                        .context("pinned voice is unavailable")
+                })
+                .collect();
         }
         let policy = settings.random_reuse_policy.unwrap_or_default();
         let threshold = settings.principal_speaker_min_share.unwrap_or(0.10);
@@ -534,25 +619,26 @@ impl Edition {
                     .count()
             }
         };
-        let mut mapping = vec![""; speech.len()];
-        for (&label, voice) in ranked[..exclusive].iter().zip(&pool) {
-            mapping[label] = voice;
+        let mut mapping = vec![0; speech.len()];
+        for (index, &label) in ranked[..exclusive].iter().enumerate() {
+            mapping[label] = index;
         }
-        let mut shared: Vec<_> = pool[exclusive..].iter().map(String::as_str).collect();
-        shared.sort_by_cached_key(|voice| hash(format!("{episode}\0{voice}").as_bytes()));
+        let mut shared: Vec<_> = (exclusive..pool.len()).collect();
+        shared.sort_by_cached_key(|&index| hash(format!("{episode}\0{}", pool[index]).as_bytes()));
         for (i, &label) in ranked[exclusive..].iter().enumerate() {
             mapping[label] = shared[i % shared.len()];
         }
         let json = serde_json::json!({
             "schema":"speaker-overflow-v1", "policy":policy, "principal_speaker_min_share":threshold,
-            "source_spoken_character_counts":speech, "ordered_voice_pool":pool, "voice1_indexed_assignment":mapping
+            "source_spoken_character_counts":speech, "ordered_voice_pool":pool,
+            "voice1_indexed_assignment":mapping.iter().map(|&index| &pool[index]).collect::<Vec<_>>()
         });
         let identity = hash(&serde_json::to_vec(&json)?);
         save(&casting.join(format!("{identity}.json")), &json)?;
         if let Some(path) = &selected {
             save(path, &identity)?;
         }
-        voice_config(mapping.into_iter())
+        Ok(mapping)
     }
 }
 
@@ -587,6 +673,7 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
         let tmp = tempfile::tempdir_in(&cache)?;
         let candidate = tmp.path().join("audio.mp3");
         let mut cmd = Command::new("md2audio");
+        cmd.stdin(Stdio::null());
         match plan {
             AudioPlan::SingleVoice { speech, voice } => {
                 let script = cache.join("speech.md");
@@ -596,7 +683,10 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
                     .arg(&script);
             }
             AudioPlan::MultiVoice {
-                dialogue, config, ..
+                dialogue,
+                config,
+                provider,
+                ..
             } => {
                 let script = cache.join("dialogue.md");
                 let voices = cache.join("voices.toml");
@@ -607,6 +697,10 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
                     .arg("-o")
                     .arg(&candidate)
                     .arg(&script);
+                if let Some(pin) = provider {
+                    pin.check_plan(&script, &voices)?;
+                    pin.configure(&mut cmd)?;
+                }
             }
         }
         if opt.local_tts {
@@ -623,7 +717,6 @@ fn audio(dir: &Path, plan: &AudioPlan, opt: &Edition, output: &Path) -> Result<(
         let status = cmd
             .env_remove("POD2NOTION_TELEGRAM_TOKEN")
             .env_remove("ELEVENLABS_API_KEY")
-            .stdin(Stdio::null())
             .stdout(std::io::stderr())
             .stderr(Stdio::inherit())
             .status()
@@ -887,22 +980,44 @@ fn build_audio_plan(
         &translated_doc.segments_fingerprint,
         opt.random_reuse,
     )?;
-    let config = opt.cast(dir, &translated_doc.episode, lang, &speech)?;
+    let provider = match &opt.provider_pin {
+        Some(pin) => Some(pin.clone()),
+        None => opt.selection.pin()?,
+    };
+    let config = if let Some(pin) = &provider {
+        let voices = pin.pool(dir)?;
+        let pool: Vec<_> = voices
+            .iter()
+            .map(|voice| format!("{}:{}", voice.provider, voice.voice))
+            .collect();
+        let order = opt.cast_order(dir, &translated_doc.episode, lang, &speech, &pool)?;
+        provider::voice_config(order.into_iter().map(|index| voices[index].clone()))?
+    } else {
+        opt.cast(dir, &translated_doc.episode, lang, &speech)?
+    };
     Ok(AudioPlan::MultiVoice {
         dialogue,
         config,
+        provider,
         swap_eligible,
     })
 }
 
 fn verified_casting(dir: &Path, dialogue: &str, voices: &[String; 2]) -> Result<bool> {
     let config = voice_config(voices.iter().map(String::as_str))?;
-    let plan = AudioPlan::MultiVoice {
-        dialogue: dialogue.into(),
-        config,
-        swap_eligible: true,
-    };
-    let root = audio_root(dir, &plan)?;
+    verified_casting_plan(
+        dir,
+        &AudioPlan::MultiVoice {
+            dialogue: dialogue.into(),
+            config,
+            provider: None,
+            swap_eligible: true,
+        },
+    )
+}
+
+fn verified_casting_plan(dir: &Path, plan: &AudioPlan) -> Result<bool> {
+    let root = audio_root(dir, plan)?;
     let cache = casting_attempt(&root)?;
     let Some(cache) = cache else { return Ok(false) };
     let sum: String = read(&cache.join("mp3.json"))?;
@@ -1030,7 +1145,8 @@ pub(crate) fn swap_saved(
     } else {
         None
     };
-    let pair = if let Some(pin) = pin.or(saved.as_ref()) {
+    let baseline = pin.or(saved.as_ref());
+    let pair = if let Some(pin) = baseline {
         ensure!(
             pin.episode == id
                 && pin.language == lang
@@ -1049,22 +1165,52 @@ pub(crate) fn swap_saved(
             .map(|[a, b]: &[String; 2]| [a.clone(), b.clone()])
             .map_err(|_| anyhow::anyhow!("specify exactly two original --voice values in order"))?
     };
-    ensure!(
-        !pair[0].eq_ignore_ascii_case(&pair[1]),
-        "voice swap requires two distinct voices"
-    );
-    ensure!(
-        verified_casting(&dir, &dialogue, &pair)?,
-        "the original casting does not have verified cached audio"
-    );
-    let config = voice_config(pair.iter().rev().map(String::as_str))?;
-    let plan = AudioPlan::MultiVoice {
-        dialogue,
-        config,
-        swap_eligible: false,
+    let plan = if let Some(qualified) = baseline.and_then(|info| info.qualified.as_ref()) {
+        let provider = Some(qualified.provider.clone());
+        let config = provider::voice_config(qualified.bindings.iter().cloned())?;
+        ensure!(
+            verified_casting_plan(
+                &dir,
+                &AudioPlan::MultiVoice {
+                    dialogue: dialogue.clone(),
+                    config,
+                    provider: provider.clone(),
+                    swap_eligible: true,
+                }
+            )?,
+            "the original casting does not have verified cached audio"
+        );
+        let config = provider::voice_config(qualified.bindings.iter().rev().cloned())?;
+        AudioPlan::MultiVoice {
+            dialogue,
+            config,
+            provider,
+            swap_eligible: false,
+        }
+    } else {
+        ensure!(
+            !pair[0].eq_ignore_ascii_case(&pair[1]),
+            "voice swap requires two distinct voices"
+        );
+        ensure!(
+            verified_casting(&dir, &dialogue, &pair)?,
+            "the original casting does not have verified cached audio"
+        );
+        let config = voice_config(pair.iter().rev().map(String::as_str))?;
+        AudioPlan::MultiVoice {
+            dialogue,
+            config,
+            provider: None,
+            swap_eligible: false,
+        }
     };
     let meta: media::Metadata = read(&ep.join("metadata.json"))?;
-    let mp3 = dest.join(format!("{}.{}.swapped.mp3", meta.filename(), lang.code()));
+    let suffix = preset_suffix(&plan)?;
+    let mp3 = dest.join(format!(
+        "{}.{}{suffix}.swapped.mp3",
+        meta.filename(),
+        lang.code()
+    ));
     fs::create_dir_all(dest)?;
     audio(&dir.join("swapped"), &plan, &Edition::default(), &mp3)?;
     Ok(mp3)
@@ -1196,12 +1342,14 @@ pub fn generate(
             )
         })?;
         let plan = build_audio_plan(opt, rev, &dir, &canonical_doc, &translated_doc, lang)?;
-        let mp3 = dest.join(format!("{filename}.mp3"));
+        let suffix = preset_suffix(&plan)?;
+        let mp3 = dest.join(format!("{filename}{suffix}.mp3"));
         audio(&dir, &plan, opt, &mp3)?;
         let baseline = match &plan {
             AudioPlan::MultiVoice {
                 dialogue,
                 config,
+                provider,
                 swap_eligible: true,
             } => {
                 let revision = source
@@ -1209,7 +1357,20 @@ pub fn generate(
                     .strip_prefix('r')
                     .context("invalid revision")?
                     .parse()?;
-                two_voices(config).map(|voices| Baseline {
+                let qualified = match provider {
+                    Some(pin) => provider::two_bindings(config)?.map(|bindings| QualifiedPair {
+                        provider: pin.clone(),
+                        bindings,
+                    }),
+                    None => None,
+                };
+                let names = match &qualified {
+                    Some(voices) => {
+                        Some(voices.bindings.each_ref().map(|voice| voice.voice.clone()))
+                    }
+                    None => two_voices(config),
+                };
+                names.map(|voices| Baseline {
                     episode: source.episode.into(),
                     revision,
                     generation,
@@ -1217,6 +1378,7 @@ pub fn generate(
                     voices,
                     translation_digest: hash(saved_translated_md.as_bytes()),
                     dialogue_digest: hash(dialogue.as_bytes()),
+                    qualified,
                 })
             }
             _ => None,

@@ -1118,6 +1118,58 @@ class Delivery(TelegramFixture):
         self.assertEqual(len(self.paid()), count)
         self.assertEqual(self.file_gets, seen)
 
+    def test_provider_pool_is_validated_and_pinned_across_resumes_and_swap(self):
+        import tomllib
+
+        provider = self.root / "provider.toml"
+        preset = ("schema_version=2\n[providers.hq]\nprofile='preset'\n"
+                  "base_url='http://127.0.0.1:1'\nmodel='synthetic-model'\nmodel_revision='fixture-v1'\n")
+        provider.write_text(preset)
+        voices = self.root / "aliases.toml"
+        voices.write_text("schema_version=2\n[speakers.Host]\nvoice='zh-CN-YunyangNeural'\n"
+                          "[speakers.Guest]\nprovider='hq'\nvoice='local-guest'\n")
+        self.extra = (f"[telegram.external_voices]\ntts_provider_config='{provider}'\n"
+                      f"tts_voice_catalog='{voices}'\nvoice_alias=['Host','Guest']\n")
+
+        (self.root / "incompatible-md2audio").touch()
+        self.poll(update(1, message_id=1001))
+        self.assertEqual(self.job()["stage"], "TTS")
+        self.assertFalse(any(row[:2] == ["md2audio", "synth"] for row in self.calls()))
+        (self.root / "incompatible-md2audio").unlink()
+        (self.root / "lose-audio").touch()
+        self.poll(update(2, "/resume " + URL, message_id=1002))
+        self.assertEqual(self.job()["stage"], "TTS")
+
+        def synths():
+            return [row for row in self.calls() if row[:2] == ["md2audio", "synth"]]
+
+        attempt, = synths()
+        first = tomllib.loads(Path(attempt[attempt.index("--speaker-config") + 1]).read_text())
+        self.assertNotIn("--local-tts", attempt)
+        self.assertEqual(first["speakers"]["Voice1"]["provider"], "edge")
+        self.assertEqual(first["speakers"]["Voice2"], {"provider":"hq", "voice":"local-guest"})
+        self.assertEqual(first["schema_version"], 2)
+
+        provider.write_text(preset.replace("fixture-v1", "fixture-v2"))
+        failed = self.poll(update(3, "/resume " + URL, message_id=1003))
+        self.assertIn("restore the pinned config", failed.stderr)
+        self.assertEqual(len(synths()), 1)
+        provider.write_text(preset)
+        self.poll(update(4, "/resume " + URL, message_id=1004))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(len(synths()), 2)
+        self.assertEqual(self.job()["casting"]["qualified"]["bindings"][1]["voice"], "local-guest")
+        reply = next(m for m in self.audio_messages.values() if " 中文配音 " in m["caption"])
+        request = update(5, "/swapvoices", message_id=1005)
+        request["message"]["reply_to_message"] = reply
+        self.poll(request)
+        swapped = synths()[-1]
+        swapped_config = tomllib.loads(Path(swapped[swapped.index("--speaker-config") + 1]).read_text())
+        self.assertEqual(swapped_config["speakers"]["Voice1"], first["speakers"]["Voice2"])
+        self.assertEqual(swapped_config["speakers"]["Voice2"], first["speakers"]["Voice1"])
+        self.assertEqual(len(self.paid()), 1)
+
     def test_resume_voice_override_can_recover_after_switching_to_local_tts(self):
         (self.root/"short").unlink()
         (self.root/"split-speakers").touch()
