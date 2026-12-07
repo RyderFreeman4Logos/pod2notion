@@ -187,6 +187,7 @@ fn check_status(name: &str, status: ExitStatus) -> Result<()> {
 struct Cached {
     path: PathBuf,
     sum: String,
+    hymt_version: Option<String>,
 }
 
 // A receipt selects one immutable blob. A failed forced run leaves the previous receipt usable.
@@ -194,7 +195,7 @@ fn stage(
     dir: &Path,
     ext: &str,
     force: bool,
-    produce: impl FnOnce(&Path) -> Result<()>,
+    produce: impl FnOnce(&Path) -> Result<Option<String>>,
 ) -> Result<Cached> {
     fs::create_dir_all(dir)?;
     let receipt = dir.join("current.json");
@@ -210,11 +211,17 @@ fn stage(
             "damaged document cache in {}",
             dir.display()
         );
-        return Ok(Cached { path, sum });
+        let hymt_version =
+            store::read(&dir.join(format!("{sum}.hymt-version.json"))).unwrap_or(None);
+        return Ok(Cached {
+            path,
+            sum,
+            hymt_version,
+        });
     }
     let tmp = tempfile::tempdir_in(dir)?;
     let out = tmp.path().join(format!("output.{ext}"));
-    produce(&out)?;
+    let hymt_version = produce(&out)?;
     let meta = fs::symlink_metadata(&out).context("stage did not produce its output")?;
     ensure!(
         meta.is_file() && meta.len() > 0,
@@ -234,8 +241,16 @@ fn stage(
     let path = dir.join(format!("{sum}.{ext}"));
     fs::rename(&out, &path)?;
     File::open(dir)?.sync_all()?;
+    let version_path = dir.join(format!("{sum}.hymt-version.json"));
+    if hymt_version.is_some() || version_path.try_exists()? {
+        store::save(&version_path, &hymt_version)?;
+    }
     store::save(&receipt, &sum)?;
-    Ok(Cached { path, sum })
+    Ok(Cached {
+        path,
+        sum,
+        hymt_version,
+    })
 }
 
 fn export(blob: &Cached, dest: &Path, source: &fs::Metadata) -> Result<()> {
@@ -257,15 +272,20 @@ fn export(blob: &Cached, dest: &Path, source: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
-fn synthesize(cache: &Path, input: &Cached, voice: &str, options: &Options) -> Result<Cached> {
+fn synthesize(
+    cache: &Path,
+    input: &Cached,
+    voice: &str,
+    options: &Options,
+) -> Result<(Cached, String)> {
     let key = store::hash(&serde_json::to_vec(&(
         &input.sum,
         voice,
         options.local_tts,
         &options.volume,
     ))?);
-    stage(
-        &cache.join("audio").join(key),
+    let audio = stage(
+        &cache.join("audio").join(&key),
         "mp3",
         options.resynthesize,
         |out| {
@@ -277,9 +297,10 @@ fn synthesize(cache: &Path, input: &Cached, voice: &str, options: &Options) -> R
             if let Some(volume) = &options.volume {
                 cmd.arg("--volume").arg(volume);
             }
-            invoke(cmd.arg(&input.path))
+            invoke(cmd.arg(&input.path)).map(|()| None)
         },
-    )
+    )?;
+    Ok((audio, key))
 }
 
 fn voice<'a>(options: &'a Options, lang: &str, original: bool) -> Result<&'a str> {
@@ -321,7 +342,7 @@ pub fn run(
     output_dir: &Path,
     options: &Options,
     progress: impl Fn(&str),
-    mut ready: impl FnMut(Artifact, &Path) -> Result<()>,
+    mut ready: impl FnMut(Artifact, &Path, Option<(&str, &str)>) -> Result<()>,
 ) -> Result<()> {
     ensure!(supported(file), "unsupported document extension");
     let source_meta = fs::metadata(file)?;
@@ -374,7 +395,7 @@ pub fn run(
                 }
                 invoke(&mut cmd)?;
             }
-            Ok(())
+            Ok(None)
         },
     )?;
     let source_lang = if chinese(&fs::read_to_string(&normalized.path)?) {
@@ -394,20 +415,24 @@ pub fn run(
         output_dir
     };
     fs::create_dir_all(output_dir)?;
-    let mut deliver = |kind, blob: &Cached, suffix: &str| -> Result<()> {
-        let dest = output_dir.join(format!("{stem}.{suffix}"));
+    let mut deliver = |kind, blob: &Cached, label: Option<&str>, ext: &str| -> Result<()> {
+        let name = match label {
+            Some(label) => crate::filename::translated(&stem, &format!(".{label}.{ext}")),
+            None => format!("{stem}.original.{ext}"),
+        };
+        let dest = output_dir.join(name);
         export(blob, &dest, &source_meta)?;
-        ready(kind, &dest)
+        ready(kind, &dest, label.map(|label| (stem.as_str(), label)))
     };
     if orig {
         progress("Synthesizing original audio");
-        let audio = synthesize(
+        let (audio, _) = synthesize(
             &cache,
             &normalized,
             voice(options, source_lang, true)?,
             options,
         )?;
-        deliver(Artifact::OriginalAudio, &audio, "original.mp3")?;
+        deliver(Artifact::OriginalAudio, &audio, None, "mp3")?;
     }
     if translate {
         progress("Translating document");
@@ -416,7 +441,7 @@ pub fn run(
             "md",
             options.retranslate,
             |out| {
-                let mut cmd = Command::new("hymt");
+                let (mut cmd, executable) = crate::edition::Hymt::command();
                 cmd.args([
                     "translate-doc",
                     "--yes",
@@ -434,14 +459,23 @@ pub fn run(
                 invoke(cmd.arg(&normalized.path))?;
                 let md = fs::read_to_string(out)?;
                 ensure!(!md.lines().any(|s| s == "Translation incomplete. Untranslated original paragraphs were retained unchanged. Body line numbers below exclude this notice."), "hymt returned an incomplete translation");
-                Ok(())
+                Ok(crate::edition::Hymt::default().version(executable))
             },
         )?;
-        deliver(Artifact::Translation, &translated, &format!("{target}.md"))?;
+        let identity = store::hash(&serde_json::to_vec(&(
+            &sum,
+            &normalized.sum,
+            &translated.sum,
+        ))?);
+        let hymt = crate::edition::hymt_label(translated.hymt_version.as_deref());
+        let label = format!("{target}.{hymt}-{}", &identity[..12]);
+        deliver(Artifact::Translation, &translated, Some(&label), "md")?;
         if let Some(voice) = translated_voice {
             progress("Synthesizing translated audio");
-            let audio = synthesize(&cache, &translated, voice, options)?;
-            deliver(Artifact::Speech, &audio, &format!("{target}.mp3"))?;
+            let (audio, key) = synthesize(&cache, &translated, voice, options)?;
+            let identity = store::hash(&serde_json::to_vec(&(key, &audio.sum))?);
+            let label = format!("{label}.audio-{}", &identity[..12]);
+            deliver(Artifact::Speech, &audio, Some(&label), "mp3")?;
         }
     }
     Ok(())

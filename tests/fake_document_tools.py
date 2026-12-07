@@ -10,6 +10,12 @@ from pathlib import Path
 root = Path(os.environ["MOCK_ROOT"])
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
+if name == "hymt" and args == ["--version"]:
+    version = root / "hymt-version"
+    if version.is_file():
+        print("hymt", version.read_text().strip(), "(git 0123456789abcdef)")
+        sys.exit(0)
+    sys.exit(2)
 with (root / "calls").open("a") as log:
     print(json.dumps([name, *args]), file=log)
 assert not {"POD2NOTION_TELEGRAM_TOKEN", "ELEVENLABS_API_KEY"}.intersection(os.environ)

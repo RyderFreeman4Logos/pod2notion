@@ -162,7 +162,7 @@ impl Worker<'_> {
         let dest = ep
             .join("delivery/swapped")
             .join(store::hash(&serde_json::to_vec(pin)?));
-        let result =
+        let (result, label) =
             edition::swap_saved(self.root, &pin.episode, pin.language, &[], Some(pin), &dest)?;
         let meta = store::read(&ep.join("metadata.json"))?;
         let title = self.deliver_metadata(job, path, &meta, Some((&ep, pin.language)))?;
@@ -174,8 +174,7 @@ impl Worker<'_> {
                 &format!("{} r{}/t{}", pin.episode, pin.revision, pin.generation),
                 Some(&title),
             ),
-            Artifact::Speech,
-            &result,
+            (Artifact::Speech, &result, Some(&label)),
         )?;
         job.notice = Some("Swapped voices delivered.".into());
         Ok(())

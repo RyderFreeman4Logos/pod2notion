@@ -1,4 +1,8 @@
-use super::{ApprovedPlan, edition::Language, sha256, store};
+use super::{
+    ApprovedPlan, dubbed_name,
+    edition::{Language, hymt_label},
+    sha256, store,
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -102,7 +106,23 @@ impl TelegramShare {
         Ok(share)
     }
 
-    pub(crate) fn audio(&self, ep: &Path) -> Result<PathBuf> {
+    fn attachment_label(&self, version: Option<&str>) -> String {
+        let identity = store::hash(
+            format!(
+                "{}:{}:{}",
+                self.plan_blake3, self.provider_config_sha256, self.audio_blake3
+            )
+            .as_bytes(),
+        );
+        let hymt = hymt_label(version);
+        format!(
+            "{}.{hymt}-synthetic-dub-{}",
+            self.language.code(),
+            &identity[..12]
+        )
+    }
+
+    pub(crate) fn audio(&self, ep: &Path) -> Result<(PathBuf, String)> {
         let manifest_id = self
             .manifest
             .strip_prefix("source-evidence-")
@@ -121,22 +141,23 @@ impl TelegramShare {
             &self.provider_config_sha256,
         ))?);
         let target = self.language.code();
-        let expected = format!("{target}.synthetic-dub-{variant}-{}.mp3", self.audio_blake3);
-        ensure!(
-            self.filename == expected,
-            "invalid approved dubbing filename"
-        );
         let bundle = ep
             .canonicalize()?
             .join(format!("r{}/dubbing/{}", self.revision, self.bundle));
-        let audio = bundle.join(expected);
+        let plan = bundle.join(format!("plan-{target}-{}.json", self.plan_blake3));
+        let approval: ApprovedPlan =
+            store::read(&bundle.join(format!("approved-{}.json", self.review_sha256)))?;
+        let version = approval.hymt_version.as_deref();
+        ensure!(
+            self.filename == dubbed_name(target, &variant, &self.audio_blake3, version)
+                || self.filename == dubbed_name(target, &variant, &self.audio_blake3, None),
+            "invalid approved dubbing filename"
+        );
+        let audio = bundle.join(&self.filename);
         ensure!(
             audio.canonicalize()? == audio && fs::symlink_metadata(&audio)?.is_file(),
             "approved dubbed audio is missing"
         );
-        let plan = bundle.join(format!("plan-{target}-{}.json", self.plan_blake3));
-        let approval: ApprovedPlan =
-            store::read(&bundle.join(format!("approved-{}.json", self.review_sha256)))?;
         ensure!(
             approval.digest == self.plan_blake3
                 && store::digest(&plan)? == self.plan_blake3
@@ -144,6 +165,6 @@ impl TelegramShare {
                 && store::digest(&audio)? == self.audio_blake3,
             "reviewed dubbed edition differs from its approval"
         );
-        Ok(audio)
+        Ok((audio, self.attachment_label(version)))
     }
 }

@@ -393,7 +393,14 @@ enum Artifact {
 /// All callbacks run under the episode lock. Returning an error stops the pipeline.
 pub(crate) trait StageEvents {
     fn progress(&mut self, stage: &str, index: usize, total: usize);
-    fn ready(&mut self, episode: &str, revision: &str, kind: Artifact, path: &Path) -> Result<()>;
+    fn ready(
+        &mut self,
+        episode: &str,
+        revision: &str,
+        kind: Artifact,
+        path: &Path,
+        translation: Option<&str>,
+    ) -> Result<()>;
     fn casting(&mut self, _: Option<edition::Baseline>) -> Result<()> {
         Ok(())
     }
@@ -412,9 +419,16 @@ pub(crate) trait StageEvents {
 #[derive(Default)]
 pub(crate) struct Stages<'a>(pub Option<&'a mut dyn StageEvents>);
 impl Stages<'_> {
-    fn ready(&mut self, episode: &str, rev: &str, kind: Artifact, path: &Path) -> Result<()> {
+    fn ready(
+        &mut self,
+        episode: &str,
+        rev: &str,
+        kind: Artifact,
+        path: &Path,
+        translation: Option<&str>,
+    ) -> Result<()> {
         if let Some(callback) = self.0.as_mut() {
-            callback.ready(episode, rev, kind, path)?;
+            callback.ready(episode, rev, kind, path, translation)?;
         }
         Ok(())
     }
@@ -695,6 +709,7 @@ fn process_stages(
             &rev_name,
             Artifact::OriginalAudio,
             &ep.join(&audio.file),
+            None,
         )?;
         if !complete {
             asr::transcribe(
@@ -868,7 +883,7 @@ fn run() -> Result<()> {
             &output_dir,
             &options,
             |_| {},
-            |_, path| {
+            |_, path, _| {
                 writeln!(io::stdout().lock(), "{}", path.display())?;
                 Ok(())
             },

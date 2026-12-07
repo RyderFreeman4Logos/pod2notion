@@ -782,6 +782,8 @@ struct TranslationReceipt {
 struct ApprovedPlan {
     digest: String,
     translations: Vec<TranslationReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hymt_version: Option<String>,
 }
 
 fn translation(
@@ -790,7 +792,7 @@ fn translation(
     evidence: &Evidence<'_>,
     chunks: &mut [SynthesisSegment<'_>],
     cache: &Path,
-) -> Result<Vec<TranslationReceipt>> {
+) -> Result<(Vec<TranslationReceipt>, Option<String>)> {
     let revision = &format!("r{}", evidence.revision);
     let episode = evidence.episode;
     let asr = evidence.asr_fingerprint;
@@ -810,7 +812,7 @@ fn translation(
                 asr,
                 segments,
             )?;
-            let saved = fs::read_to_string(path)?;
+            let saved = fs::read_to_string(&path)?;
             let translated = render::parse_translated_markdown(
                 &saved,
                 episode,
@@ -824,11 +826,14 @@ fn translation(
                 translated,
                 generation,
                 store::hash(saved.as_bytes()),
+                path,
             ));
         }
     }
     fs::create_dir_all(cache)?;
     let mut receipts = Vec::with_capacity(chunks.len());
+    let mut versions = Vec::with_capacity(chunks.len());
+    let mut hymt = edition::Hymt::default();
     for (chunk, evidence) in chunks.iter_mut().zip(evidence.chunks) {
         let first = evidence.words.first().unwrap().segment;
         let last = evidence.words.last().unwrap().segment;
@@ -838,26 +843,33 @@ fn translation(
                 .find(|entry| entry.first_id == first && entry.last_id == last)
                 .map(|entry| entry.text.clone())
         };
-        let verified = cached
-            .as_ref()
-            .and_then(|(original, translated, generation, digest)| {
-                let source = get(original)?;
-                if source
-                    .split_whitespace()
-                    .eq(evidence.text.split_whitespace())
-                {
-                    Some((get(translated)?, *generation, digest.clone()))
-                } else {
-                    None
-                }
-            });
+        let verified =
+            cached
+                .as_ref()
+                .and_then(|(original, translated, generation, digest, path)| {
+                    let source = get(original)?;
+                    if source
+                        .split_whitespace()
+                        .eq(evidence.text.split_whitespace())
+                    {
+                        let text = get(translated)?;
+                        let version = edition::saved_turn_version(path.parent()?, &source, &text);
+                        Some((text, *generation, digest.clone(), version))
+                    } else {
+                        None
+                    }
+                });
         let (generation, translation_digest) = match verified {
-            Some((exact, generation, digest)) => {
+            Some((exact, generation, digest, version)) => {
                 chunk.text = exact;
+                versions.push(version);
                 (Some(generation), Some(digest))
             }
             None => {
-                chunk.text = edition::translate_turn(cache, format, &evidence.text, false)?;
+                let translated =
+                    edition::translate_turn(&mut hymt, cache, format, &evidence.text, false)?;
+                chunk.text = translated.text;
+                versions.push(translated.hymt_version);
                 (None, None)
             }
         };
@@ -874,7 +886,7 @@ fn translation(
             canonical_translation_blake3: translation_digest,
         });
     }
-    Ok(receipts)
+    Ok((receipts, edition::common_hymt_version(versions.into_iter())))
 }
 
 const SPEAKER_REFERENCE_DIR: &str = "speaker-references";
@@ -1115,7 +1127,7 @@ pub(crate) fn run_locked(ep: &Path, id: &str, number: u32, opt: &Options) -> Res
     }
     let receipt = bundle.join(format!("approved-{review}.json"));
     let plan_path = |digest: &str| bundle.join(format!("plan-{target}-{digest}.json"));
-    let (path, digest) = if receipt.try_exists()? {
+    let (path, digest, hymt_version) = if receipt.try_exists()? {
         let saved: ApprovedPlan = store::read(&receipt)?;
         ensure!(
             saved.digest.len() == 64 && saved.digest.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -1126,9 +1138,9 @@ pub(crate) fn run_locked(ep: &Path, id: &str, number: u32, opt: &Options) -> Res
             store::digest(&path)? == saved.digest,
             "approved dubbing plan checksum mismatch"
         );
-        (path, saved.digest)
+        (path, saved.digest, saved.hymt_version)
     } else {
-        let translations = translation(
+        let (translations, hymt_version) = translation(
             &rev,
             language,
             &evidence,
@@ -1148,9 +1160,10 @@ pub(crate) fn run_locked(ep: &Path, id: &str, number: u32, opt: &Options) -> Res
             &ApprovedPlan {
                 digest: digest.clone(),
                 translations,
+                hymt_version: hymt_version.clone(),
             },
         )?;
-        (path, digest)
+        (path, digest, hymt_version)
     };
     let Some(config) = &opt.provider_config else {
         return Ok(path);
@@ -1163,7 +1176,14 @@ pub(crate) fn run_locked(ep: &Path, id: &str, number: u32, opt: &Options) -> Res
         );
     }
     let config = ProviderConfig::read(config)?;
-    let output = synthesize(&bundle, target, &path, &digest, &config)?;
+    let output = synthesize(
+        &bundle,
+        target,
+        &path,
+        &digest,
+        &config,
+        hymt_version.as_deref(),
+    )?;
     #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
     if let Some(chat) = opt.telegram_chat {
         let approval = share::TelegramShare::write(
@@ -1199,17 +1219,26 @@ struct SynthesisReceipt {
     audio_blake3: String,
 }
 
+fn dubbed_name(target: &str, variant: &str, digest: &str, version: Option<&str>) -> String {
+    let hymt = edition::hymt_label(version);
+    if hymt == "hymt" {
+        format!("{target}.synthetic-dub-{variant}-{digest}.mp3")
+    } else {
+        format!("{target}.{hymt}.synthetic-dub-{variant}-{digest}.mp3")
+    }
+}
+
 pub(crate) fn synthesize(
     bundle: &Path,
     target: &str,
     path: &Path,
     digest: &str,
     config: &ProviderConfig,
+    hymt_version: Option<&str>,
 ) -> Result<PathBuf> {
     let variant = store::hash(&serde_json::to_vec(&(digest, &config.sha256))?);
     let receipt = bundle.join(format!("synthesized-{variant}.json"));
-    let output_path =
-        |hash: &str| bundle.join(format!("{target}.synthetic-dub-{variant}-{hash}.mp3"));
+    let output_path = |hash: &str| bundle.join(dubbed_name(target, &variant, hash, hymt_version));
     if receipt.try_exists()? {
         let saved: SynthesisReceipt = store::read(&receipt)?;
         ensure!(
@@ -1223,6 +1252,11 @@ pub(crate) fn synthesize(
             "saved dubbed edition identity differs"
         );
         let path = output_path(&saved.audio_blake3);
+        let path = if hymt_version.is_some() && !path.try_exists()? {
+            bundle.join(dubbed_name(target, &variant, &saved.audio_blake3, None))
+        } else {
+            path
+        };
         ensure!(
             fs::symlink_metadata(&path)?.is_file() && store::digest(&path)? == saved.audio_blake3,
             "cached dubbed audio checksum mismatch"

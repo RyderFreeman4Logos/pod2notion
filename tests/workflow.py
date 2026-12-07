@@ -98,10 +98,13 @@ class Workflow(unittest.TestCase):
         self.assertFalse((self.root / "hymt-inputs").exists())
         self.assertIn("approval does not match", self.call(*dub, "--approve-review", "bad", success=False).stderr)
         approved = (*dub, "--approve-review", review)
+        version = self.root / "hymt-version"
+        version.write_text("0.1.0")
         plan = json.loads(Path(self.call(*approved).stdout.strip()).read_text())
         self.assertEqual(["xvector", "icl"], [c["reference"]["mode"] for c in plan["segments"]])
         self.assertEqual("This is the answer.", plan["segments"][1]["reference"]["text"])
         self.assertNotIn("text", plan["segments"][0]["reference"])
+        version.write_text("0.2.0")
         self.assertEqual([c["text"] for c in plan["segments"]], ["zh 你好，世界。", "zh This is the answer."])
         provider = self.root / "provider.toml"
         provider.touch()
@@ -109,6 +112,7 @@ class Workflow(unittest.TestCase):
         self.call(*approved, "--provider-config", provider, success=False)
         self.assertFalse(list(manifest.parent.glob("*.mp3")))
         result = Path(self.call(*approved, "--provider-config", provider).stdout.strip())
+        self.assertIn(".hymt-v0.1.0.synthetic-dub-", result.name)
         self.assertEqual(result.read_bytes(), (self.root / "tts.mp3").read_bytes())
         (self.root / "lose-dubbing").touch()
         self.assertEqual(Path(self.call(*approved, "--provider-config", provider).stdout.strip()), result)
@@ -439,19 +443,22 @@ class Workflow(unittest.TestCase):
         for name in ("hymt", "md2audio"):
             (self.bin/name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
         (self.root/"audio-events").touch()
+        (self.root/"hymt-version").write_text("0.1.0")
         args = ["--translate", "zh", "--audio", "--no-notion"]
         old = ["--voice", "zh-TW-HsiaoChenNeural", "--voice", "zh-CN-YunyangNeural"]
-        self.call(URL, *args, *old)
-        original = self.root/f"{EXPORT_STEM}.zh.mp3"
+        original = self.root / self.call(URL, *args, *old).stdout.strip()
+        self.assertRegex(original.name, r"\.zh\.hymt-v0\.1\.0-r1-t1-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.mp3$")
         mp3 = original.read_bytes()
         episode = self.episode
         next(episode.glob("download/*.m4a")).unlink()
         for name in ("hymt", "elevenlabs", "yt-dlp", "ntn"):
             (self.bin/name).unlink()
         out = self.call(URL, *args, "--swap-voices")
-        self.assertEqual(out.stdout.strip(), f"./{EXPORT_STEM}.zh.swapped.mp3")
+        swapped = self.root / out.stdout.strip()
+        self.assertEqual(swapped.name.split(".audio-")[0], original.name.split(".audio-")[0])
+        self.assertRegex(swapped.name, r"\.audio-[a-f0-9]{12}\.swapped\.mp3$")
         self.assertEqual(original.read_bytes(), mp3)
-        self.assertEqual((self.root/f"{EXPORT_STEM}.zh.swapped.mp3").read_bytes(), mp3)
+        self.assertEqual(swapped.read_bytes(), mp3)
         calls = [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
         base, alternate = [row for row in calls if row[0] == "md2audio"]
         self.assertEqual(Path(base[-1]).read_bytes(), Path(alternate[-1]).read_bytes())
@@ -731,10 +738,14 @@ else:
             return [row for row in map(json.loads,(self.root/"calls").read_text().splitlines()) if row[0]==tool]
 
         zh=[URL,"--translate","zh","--no-notion"]
+        version = self.root / "hymt-version"
+        version.write_text("0.1.0")
         (self.root/"lose-translation").touch()
         self.assertIn("incomplete translation", self.call(*zh, success=False).stderr)
         self.assertEqual(len(calls("hymt")),2)
+        version.write_text("0.2.0")
         md=Path(self.call(*zh).stdout.strip())
+        self.assertIn(".zh.hymt-r1-t1-", md.name)
         self.assertEqual(len(calls("hymt")),4)
         self.assertEqual(calls("md2audio"),[])
         self.assertEqual(self.call("--translate","zh",URL,"--no-notion","--stdout").stdout,(self.root/md).read_text())
@@ -756,7 +767,9 @@ else:
                 self.assertIn(hint,failure.stderr)
         check_shortage()
         self.assertEqual(len(calls("md2audio")),2)
-        self.call(*limited,"--single-voice")
+        single_path = self.root / self.call(*limited, "--single-voice").stdout.strip()
+        self.assertNotEqual(single_path, mp3)
+        self.assertEqual(single_path.read_bytes(), mp3.read_bytes())
         single=calls("md2audio")[-1]
         self.assertNotIn("--multi-speaker",single)
         self.assertNotIn("--speaker-config",single)
@@ -780,11 +793,15 @@ else:
         self.assertEqual(configs[0],configs[1])
         self.assertEqual(configs[0].parent.name,"a2")
         self.assertEqual((self.root/"audio-cache").read_text(),str(configs[0].parent/"cache"))
-        self.call(*zh,"--retranslate")
+        next_md = self.root / self.call(*zh, "--retranslate").stdout.strip()
+        self.assertIn(".zh.hymt-v0.2.0-r1-t2-", next_md.name)
+        self.assertNotEqual(next_md, self.root / md)
+        self.assertTrue((self.root / md).is_file())
         self.assertEqual(len(calls("hymt")),7)
         self.assertTrue(all("--no-cache" in row for row in calls("hymt")[-3:]))
         en=[URL,"--translate","en","--audio","--single-voice","--voice","EN_en-US-JennyNeural.mp3","--no-notion"]
-        self.call(*en)
+        english = self.root / self.call(*en).stdout.strip()
+        self.assertIn(".en.hymt-v0.2.0-r1-t1-", english.name)
         audio=calls("md2audio")[-1]
         self.assertNotIn("--multi-speaker",audio)
         self.assertNotIn("--speaker-config",audio)
@@ -793,9 +810,12 @@ else:
         self.assertEqual(self.count_asr(),1)
         self.assertEqual(len(calls("yt-dlp")),2)
         self.env["PATH"]=""
-        (self.root/f"{EXPORT_STEM}.en.mp3").unlink()
+        english.unlink()
         target=self.root/self.call(*en,"-o","again").stdout.strip()
+        self.assertEqual(target.name, english.name)
         self.assertEqual(target.read_bytes(),b"fake mp3")
+        self.assertEqual((self.root/"hymt-version-probes").read_text().splitlines(),
+                         ["0.1.0", "0.2.0", "0.2.0", "0.2.0"])
 
     def install_recovery_mock(self):
         tool = self.bin / "elevenlabs"
@@ -1154,11 +1174,11 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         (self.bin / "md2audio").unlink()
         (self.bin / "elevenlabs").unlink()
         # This invocation uses the direct cached-Markdown branch.
-        self.call(*args, "--no-notion")
+        mp3 = self.root / self.call(*args, "--no-notion").stdout.strip()
         self.assertIn("Schema: compact-v3", canonical.read_text())
         self.assertEqual(translated.read_text(), modern_translation)
         self.assertIn("- Opening (S00001–S00002)", modern_translation)
-        self.assertEqual((self.root / f"{EXPORT_STEM}.zh.mp3").read_bytes(), b"fake mp3")
+        self.assertEqual(mp3.read_bytes(), b"fake mp3")
 
         (self.root / "lose-update").touch()
         self.call(*args, success=False)
@@ -1232,7 +1252,8 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.assertEqual(mp3.read_bytes(), b"fake mp3")
         ep = self.episode
 
-        zh_md = (self.root / f"{EXPORT_STEM}.zh.md").read_text()
+        translated, = self.root.glob(f"{EXPORT_STEM}.zh.hymt-*.md")
+        zh_md = translated.read_text()
         for marker in [
             "Schema: translated-v2",
             "Language: zh",
@@ -1379,7 +1400,8 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
             self.assertNotIn(leaked, all_notion_text)
 
         # Translated Markdown is speaker-free; TTS uses 4 anonymous Voice slots with zero leaked metadata.
-        zh_md = (self.root / f"{EXPORT_STEM}.zh.md").read_text()
+        translated, = self.root.glob(f"{EXPORT_STEM}.zh.hymt-*.md")
+        zh_md = translated.read_text()
         self.assertIn("Schema: translated-v2", zh_md)
         self.assertIn("**S00001**", zh_md)
         self.assertIn("**S00004–S00007**", zh_md)
@@ -1829,21 +1851,23 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.env["PATH"] = saved_path
         self.assertTrue(canonical_path.read_text().startswith(r"# Renamed Title \<v2\>"))
 
-        self.call(URL, "--translate", "zh", "--audio", "--no-notion")
-        self.call(
+        multi_path = self.root / self.call(URL, "--translate", "zh", "--audio", "--no-notion").stdout.strip()
+        single_path = self.root / self.call(
             URL, "--translate", "zh", "--audio", "--single-voice",
             "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
-        )
+        ).stdout.strip()
         self.assertTrue((ep / "r1/translations/zh/t1/transcript.md").read_text().startswith(r"# Renamed Title \<v2\>"))
-        self.assertTrue((self.root / f"{EXPORT_STEM}.zh.md").read_text().startswith(r"# Renamed Title \<v2\>"))
+        translated = self.root / (multi_path.name.split(".audio-")[0] + ".md")
+        self.assertTrue(translated.read_text().startswith(r"# Renamed Title \<v2\>"))
         self.assertEqual(self.count_asr(), 1)
         self.assertEqual(len(calls("hymt")), 3)
         self.assertEqual(len(calls("md2audio")), 2)
 
         # 4. Independent offline stage replay works with PATH="".
         self.env["PATH"] = ""
-        (self.root / f"{EXPORT_STEM}.zh.md").unlink()
-        (self.root / f"{EXPORT_STEM}.zh.mp3").unlink()
+        translated.unlink()
+        multi_path.unlink()
+        single_path.unlink()
         multi_out = self.root / self.call(
             URL, "--translate", "zh", "--audio", "--no-notion", "-o", "replay-multi"
         ).stdout.strip()
@@ -1853,8 +1877,10 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         ).stdout.strip()
         self.assertEqual(multi_out.read_bytes(), b"fake mp3")
         self.assertEqual(single_out.read_bytes(), b"fake mp3")
-        self.assertTrue((self.root / "replay-multi" / f"{EXPORT_STEM}.zh.md").is_file())
-        self.assertTrue((self.root / "replay-single" / f"{EXPORT_STEM}.zh.md").is_file())
+        self.assertEqual(multi_out.name, multi_path.name)
+        self.assertEqual(single_out.name, single_path.name)
+        self.assertTrue((multi_out.parent / translated.name).is_file())
+        self.assertTrue((single_out.parent / translated.name).is_file())
 
         # 5. Fail-closed guards: corrupt canonical Markdown, tampered segments.json, mismatched source.json.
         valid_canonical = canonical_path.read_text()
@@ -1955,7 +1981,7 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.assertIn("hymt", missing_hymt.stderr)
         self.assertEqual(delta, [])
         self.assertEqual(tools, set())
-        self.assertFalse((self.root / "scope-no-hymt" / f"{EXPORT_STEM}.zh.md").exists())
+        self.assertFalse(list((self.root / "scope-no-hymt").glob(f"{EXPORT_STEM}.zh.hymt-*.md")))
         self.assertEqual(self.count_asr(), 2)
 
         # 5. --translate zh --no-notion with hymt and md2audio present:
@@ -1982,8 +2008,8 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.assertEqual(delta, [])
         self.assertEqual(tools, set())
         self.assertEqual(t1_md_path.read_text(), saved_zh_md)
-        self.assertEqual((self.root / "scope-no-tts" / f"{EXPORT_STEM}.zh.md").read_text(), saved_zh_md)
-        self.assertFalse((self.root / "scope-no-tts" / f"{EXPORT_STEM}.zh.mp3").exists())
+        self.assertEqual((self.root / "scope-no-tts" / zh_md_path.name).read_text(), saved_zh_md)
+        self.assertFalse(list((self.root / "scope-no-tts").glob(f"{EXPORT_STEM}.zh.hymt-*.mp3")))
         self.assertEqual(self.count_asr(), 2)
 
         # 7. --translate zh --audio --no-notion with md2audio restored:

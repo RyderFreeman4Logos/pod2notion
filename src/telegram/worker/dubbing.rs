@@ -23,14 +23,15 @@ impl Job {
         {
             return false;
         }
-        let translated = format!(".{}.md", self.translation_language(fallback).code());
-        let delivered = |suffix: &str| {
-            self.sent.iter().any(|receipt| {
-                receipt.delivered && receipt.filename.strip_prefix(&self.filename) == Some(suffix)
-            })
-        };
+        let lang = self.translation_language(fallback);
         // Preset synthesis follows delivery of both the original and translated Markdown.
-        delivered(".md") && delivered(&translated)
+        self.sent.iter().any(|receipt| {
+            receipt.delivered && receipt.filename.strip_prefix(&self.filename) == Some(".md")
+        }) && self.sent.iter().any(|receipt| {
+            receipt.delivered
+                && receipt.filename.ends_with(".md")
+                && receipt.translation_language(&self.filename) == Some(lang)
+        })
     }
 
     fn dubbing_status_matches(&self, text: &str, fallback: Language) -> bool {
@@ -176,7 +177,7 @@ impl Worker<'_> {
     pub(super) fn process_dubbing(&self, path: &Path, job: &mut Job, pin: &Delivery) -> Result<()> {
         let ep = crate::episode(self.root, &pin.episode)?;
         let share = TelegramShare::read(&ep, &pin.episode, &pin.approval, job.chat, job.topic)?;
-        let audio = share.audio(&ep)?;
+        let (audio, translation) = share.audio(&ep)?;
         let meta: crate::media::Metadata = store::read(&ep.join("metadata.json"))?;
         let title = self.deliver_metadata(job, path, &meta, Some((&ep, share.language)))?;
         let label = format!(
@@ -191,8 +192,7 @@ impl Worker<'_> {
             path,
             &ep,
             (&label, Some(&title)),
-            Artifact::DubbedSpeech,
-            &audio,
+            (Artifact::DubbedSpeech, &audio, Some(&translation)),
         )?;
         job.notice = Some("AI-translated dubbed audio delivered.".into());
         Ok(())

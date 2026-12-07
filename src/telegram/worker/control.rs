@@ -652,7 +652,14 @@ impl StageEvents for Delivery<'_, '_> {
             .progress
             .set(format!("{stage} ({index}/{total})"));
     }
-    fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
+    fn ready(
+        &mut self,
+        ep: &str,
+        rev: &str,
+        kind: Artifact,
+        file: &Path,
+        translation: Option<&str>,
+    ) -> Result<()> {
         let lang = self
             .job
             .translation_language(self.worker.cfg.telegram.language);
@@ -675,8 +682,7 @@ impl StageEvents for Delivery<'_, '_> {
             self.path,
             &self.worker.root.join("episodes").join(ep),
             (&format!("{ep} {rev}"), Some(&title)),
-            kind,
-            file,
+            (kind, file, translation),
         )
     }
     fn preflight(&mut self, ep: &str, rev: &str, duration: f64, remaining_secs: f64) -> Result<()> {

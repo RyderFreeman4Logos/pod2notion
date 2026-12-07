@@ -420,6 +420,8 @@ class Delivery(TelegramFixture):
         self.assertIn("zh ", self.media[-1][1])
         self.assertIn("中文 AI 合成配音", self.media[-1][1])
         self.assertTrue(any("synthetic-dub" in name for name in self.upload_names))
+        dub_title = [f for m, f in self.wire if m == "sendAudio"][-1]["title"].decode()
+        self.assertRegex(dub_title, r"^\[zh\.hymt-synthetic-dub-[a-f0-9]{12}\]")
         self.assertEqual(self.calls(), before)
         self.assertEqual(len(list((self.state / "jobs").glob("*.json"))), 2)
         self.poll(request(5, "dub", completion))
@@ -428,6 +430,7 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.media[-1][0], "DubbedSpeech")
         self.assertEqual(len(self.media), 6)
         self.assertIsInstance(self.media[-1][2], str)
+        self.assertEqual([f for m, f in self.wire if m == "sendAudio"][-1]["title"], dub_title)
         self.assertEqual(self.calls(), before)
         self.assertEqual(len(self.paid()), 1)
         self.assertFalse(any("references/" in str(payload) for _, payload in self.wire))
@@ -569,30 +572,54 @@ class Delivery(TelegramFixture):
         self.assertTrue(any("zh Source description" in row["text"] for row in metadata))
         old_path, = (self.state / "jobs").glob("*.json")
         old = json.loads(old_path.read_text())
+        original = next(sent.copy() for sent in old["sent"] if sent["filename"].endswith(".m4a"))
         old.pop("edition", None)
+        old.pop("casting", None)
+        for sent in old["sent"]:
+            if sent.pop("translation", None):
+                sent["filename"] = old["filename"] + ".zh." + sent["filename"].rsplit(".", 1)[-1]
         old_path.write_text(json.dumps(old))
+        uploads = len(self.upload_names)
         before = len(self.media)
         counts = self.calls()
         self.extra = "language='en'\n"
+        (self.root / "hymt-version").write_text("9.9.9")
         self.poll(update(2, "/resend " + URL))
-        self.assertEqual(len(self.paid()), 1)
         self.assertEqual(len(self.media), 2 * before)
-        self.assertTrue(all(isinstance(row[2], str) for row in self.media[before:]))
-        self.assertTrue(all("zh Original bilingual title" in row[1]
-            for row in self.media[before:] if row[0] in ("Translation", "Speech")))
+        self.assertEqual([type(row[2]) for row in self.media[before:]], [str, str, bytes, bytes])
+        self.assertTrue(all("zh Original bilingual title" in row[1] for row in self.media[-2:]))
+        md, audio = self.upload_names[uploads:]
+        self.assertRegex(md, r"\.zh\.hymt-r1-t1-[a-f0-9]{12}\.md$")
+        self.assertRegex(audio, r"\.zh\.hymt-r1-t1-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.mp3$")
+        self.assertTrue(all(len(name.encode()) <= 240 for name in (md, audio)))
+        sends = [f for m, f in self.wire if m == "sendAudio"]
+        self.assertNotIn("title", sends[-2])
+        self.assertEqual(sends[-2]["audio"], original["file_id"])
+        current_original = next(sent for sent in self.job()["sent"] if sent["variant"] == original["variant"])
+        self.assertEqual(current_original["filename"], original["filename"])
+        self.assertNotIn("translation", current_original)
+        track_title = sends[-1]["title"].decode()
+        self.assertTrue(track_title.startswith("[zh." + audio.rsplit(".zh.", 1)[1].removesuffix(".mp3") + "]"))
+        audio_id = next(s["file_id"] for s in self.job()["sent"] if s["filename"] == audio)
+        self.poll(update(3, "/resend " + URL))
+        latest = [f for m, f in self.wire if m == "sendAudio"][-1]
+        self.assertEqual(latest["audio"], audio_id)
+        self.assertEqual(latest["title"], track_title)
+        self.assertEqual(self.upload_names[uploads:], [md, audio])
+        self.assertEqual(len(self.paid()), 1)
         self.assertFalse(any(row[0] in ("hymt", "md2audio") for row in self.calls()[len(counts):]))
-        self.assertEqual(len(self.translated_metadata_messages()), 6)
+        self.assertEqual(len(self.translated_metadata_messages()), 9)
 
         before = len(self.media)
         title = "中文原节目 🎧"
         (self.root / "metadata-fixture.json").write_text(json.dumps({"title": title}))
-        self.poll(update(3, OTHER))
+        self.poll(update(4, OTHER))
         fresh = self.media[before:]
         self.assertEqual([kind for kind, *_ in fresh], ["OriginalAudio", "Transcript", "Translation", "Speech"])
         for kind, caption, *_ in fresh:
             expected = f"en {title}" if kind in ("Translation", "Speech") else title
             self.assertTrue(caption.startswith(f"{expected} · {kind} ("))
-        delivered = [row["text"] for row in self.translated_metadata_messages()[6:]]
+        delivered = [row["text"] for row in self.translated_metadata_messages()[9:]]
         self.assertTrue(any(f"en {title}" in text for text in delivered))
         self.assertTrue(any("No description was provided by the source." in text for text in delivered))
 
@@ -678,6 +705,10 @@ class Delivery(TelegramFixture):
         audio = json.loads((ep / "audio.json").read_text())
         self.assertEqual((ep / audio["file"]).read_bytes(), raw)
         self.assertFalse(any(row[0] == "yt-dlp" for row in self.calls()))
+        self.assertTrue(any(".zh.hymt-r1-t1-" in name and name.endswith(".md") for name in self.upload_names))
+        titles = [f.get("title") for m, f in self.wire if m == "sendAudio"]
+        self.assertIsNone(titles[0])
+        self.assertIn(b"[zh.hymt-r1-t1-", titles[-1])
 
         seen = list(self.file_gets)
         self.poll(attach(5, "document", "/pod"))
@@ -904,7 +935,11 @@ class Delivery(TelegramFixture):
         sent = [m["caption"] for m in self.audio_messages.values() if any(label in m["caption"] for label in ("Swapped voices", "已交换音色"))]
         self.assertEqual(len(sent), len(set(sent)))
         self.assertEqual(len(sent), len(set(files)))
-        self.assertTrue(all(".zh.swapped.part" in name for name in files))
+        self.assertTrue(all(".zh.hymt-" in name and ".swapped.part" in name for name in files))
+        swapped_titles = [f["title"].decode() for m, f in self.wire
+                          if m == "sendAudio" and ".swapped" in f.get("title", b"").decode()]
+        self.assertTrue(all(".swapped.part" in title for title in swapped_titles))
+        self.assertEqual(len(swapped_titles), len(files))
         swaps = [row for row in self.calls()[len(before):] if row[0] != "ffprobe"]
         (synthesis,) = swaps
         self.assertEqual(synthesis[0], "md2audio")
@@ -1328,7 +1363,8 @@ class Delivery(TelegramFixture):
         self.assertTrue(all(n.startswith("YouTube Episode_5iSl7R6DtaE") for n in self.upload_names))
         self.assertTrue(any(".part001-of-" in n for n in self.upload_names))
         self.assertIn("YouTube Episode_5iSl7R6DtaE.md", self.upload_names)
-        self.assertIn("YouTube Episode_5iSl7R6DtaE.zh.md", self.upload_names)
+        self.assertTrue(any(re.fullmatch(r"YouTube Episode_5iSl7R6DtaE\.zh\.hymt-r1-t1-[a-f0-9]{12}\.md", n)
+                            for n in self.upload_names))
         for i, (_, caption, file, calls) in enumerate(audio):
             self.assertIn(f"({i+1}/{len(audio)})", caption)
             self.assertLessEqual(len(file), 14000)
@@ -1341,10 +1377,17 @@ class Delivery(TelegramFixture):
         self.assertNotIn("md2audio", [row[0] for row in translation[3]])
         retries = [t for s,t in self.times if s=="Translation"]
         self.assertGreaterEqual(retries[1]-retries[0], 1)
+        job_path, = (self.state / "jobs").glob("*.json")
+        legacy = self.job()
+        for sent in legacy["sent"]:
+            if sent.pop("translation", None):
+                sent["filename"] = legacy["filename"] + ".zh.md"
+        job_path.write_text(json.dumps(legacy))
+        media_before = len(self.media)
         before = self.calls()
         self.poll(update(1), update(2, "/resume " + URL))
         self.assertEqual(self.job()["status"], "Done")
-        self.assertEqual(self.media[-1][0], "Speech")
+        self.assertEqual([row[0] for row in self.media[media_before:]], ["Speech"])
         self.assertEqual(self.calls(), before)
         self.assertEqual(len(self.paid()), 1)
         self.assertIn("--local-tts", next(r for r in before if r[0] == "md2audio"))
@@ -1357,7 +1400,7 @@ class Delivery(TelegramFixture):
         self.assertEqual([m[0] for m in resent], ["OriginalAudio", "Transcript", "Translation", "Speech"])
         self.assertIsInstance(resent[0][2], bytes)
         self.assertIn("(1/1)", resent[0][1])
-        self.assertTrue(all(isinstance(m[2], str) for m in resent[1:]))
+        self.assertEqual([type(m[2]) for m in resent[1:]], [str, bytes, str])
         self.assertEqual(self.job()["smaller"], [])
         self.assertEqual(len(list((self.state/"jobs").glob("*.json"))), 1)
 
@@ -2206,11 +2249,15 @@ class Documents(TelegramFixture):
         self.assertTrue(any("translate" in s.lower() or "译文" in s for s in self.messages))
         self.assertNotIn("getFile", self.requests)
         start = len(self.wire)
+        (self.root / "hymt-version").write_text("0.1.0")
         self.poll(self.document(4, "/TrAnSlAtE 译文音频 --to en", chat=GROUP,
                                 body="会议将在中午开始。\n".encode()))
         self.assertCountEqual([row[0] for row in self.media], ["document", "audio"])
         doc = next(row[2] for row in self.media if row[0] == "document")
         self.assertIn(b"Translation (en)", doc)
+        self.assertTrue(any(".en.hymt-v0.1.0-" in name and name.endswith(".md") for name in self.upload_names))
+        track, = [f["title"] for m, f in self.wire[start:] if m == "sendAudio"]
+        self.assertRegex(track.decode(), r"^\[en\.hymt-v0\.1\.0-[a-f0-9]{12}\.audio-[a-f0-9]{12}\]")
         self.assertEqual(self.file_gets, ["documents/file_4.md"])
         for method, fields in self.wire[start:]:
             if method in ("sendAudio", "sendDocument", "sendMessage"):
