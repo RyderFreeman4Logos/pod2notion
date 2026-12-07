@@ -207,6 +207,10 @@ pub fn download(
             return Ok(audio);
         }
     }
+    ensure!(
+        meta.extractor_key != "LocalAudio",
+        "cached uploaded source is missing; supply the original audio file again"
+    );
     let destination = dir.join("download");
     fs::create_dir_all(&destination)?;
     ensure!(
@@ -260,15 +264,109 @@ pub fn download(
         duration: probe(&path)?,
         hash: digest(&path)?,
     };
+    install_audio(dir, &path, audio)
+}
+
+/// Copy the upload before hashing or probing so later changes to the input cannot alter the cache.
+pub(crate) fn import(root: &Path, input: &Path, limit: Option<u64>) -> Result<String> {
+    use std::io::Read;
+    ensure!(input.metadata()?.is_file(), "expected a regular audio file");
+    fs::create_dir_all(root)?;
+    let mut staged = tempfile::NamedTempFile::new_in(root.canonicalize()?)?;
+    let mut input_file = fs::File::open(input)?;
+    ensure!(
+        input_file.metadata()?.is_file(),
+        "expected a regular audio file"
+    );
+    let bytes = if let Some(limit) = limit {
+        std::io::copy(&mut input_file.take(limit.saturating_add(1)), &mut staged)?
+    } else {
+        std::io::copy(&mut input_file, &mut staged)?
+    };
+    ensure!(
+        bytes > 0 && limit.is_none_or(|limit| bytes <= limit),
+        "empty or oversized audio input"
+    );
+    let hash = digest(staged.path())?;
+    let title = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Uploaded audio")
+        .to_owned();
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+    let mut meta = Metadata {
+        extractor_key: "LocalAudio".into(),
+        id: hash.clone(),
+        title,
+        output_stem: None,
+        webpage_url: String::new(),
+        uploader: None,
+        upload_date: None,
+        description: None,
+        tags: None,
+        duration: None,
+        chapters: None,
+    };
+    let id = meta.key();
+    let ep = root.join("episodes").join(&id);
+    let _lock = lock(&ep)?;
+    let metadata = ep.join("metadata.json");
+    let receipt = ep.join("audio.json");
+    let existing: Option<Audio> = receipt.try_exists()?.then(|| read(&receipt)).transpose()?;
+    if let Some(audio) = &existing
+        && audio.path(&ep, true)?.try_exists()?
+    {
+        ensure!(
+            audio.hash == hash && digest(&audio.path(&ep, true)?)? == hash,
+            "cached audio checksum mismatch"
+        );
+        return Ok(id);
+    }
+    if metadata.try_exists()? {
+        meta = read(&metadata)?;
+        ensure!(
+            meta.id == hash && meta.extractor_key == "LocalAudio",
+            "cached upload identity mismatch"
+        );
+    }
+    let duration = probe(staged.path())?;
+    meta.duration = Some(duration);
+    if !metadata.try_exists()? {
+        save(&metadata, &meta)?;
+    }
+    let file = existing.map_or_else(
+        || format!("download/{}.{ext}", meta.filename()),
+        |audio| audio.file,
+    );
+    fs::create_dir_all(ep.join("download"))?;
+    let audio = Audio {
+        file,
+        bytes,
+        duration,
+        hash,
+    };
+    audio.path(&ep, true)?;
+    install_audio(&ep, staged.path(), audio)?;
+    Ok(id)
+}
+
+fn install_audio(dir: &Path, path: &Path, audio: Audio) -> Result<Audio> {
+    let destination = dir.join("download");
+    let receipt = dir.join("audio.json");
     if receipt.exists() {
         ensure!(
             read::<Audio>(&receipt)?.hash == audio.hash,
             "downloaded source differs from cached audio"
         );
     }
-    let original = destination.join(filename);
+    let original = dir.join(&audio.file);
     // Recover a verified original left between publication and receipt creation.
-    let installed = match fs::hard_link(&path, &original) {
+    let installed = match fs::hard_link(path, &original) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             ensure!(

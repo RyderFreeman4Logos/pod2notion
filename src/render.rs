@@ -481,6 +481,9 @@ fn segments_summary(count: usize) -> String {
     }
 }
 pub(crate) fn public_source(m: &Metadata) -> String {
+    if m.extractor_key == "LocalAudio" {
+        return "(uploaded audio)".into();
+    }
     if crate::url_norm::has_userinfo(&m.webpage_url) {
         return "(private URL omitted)".into();
     }

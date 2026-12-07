@@ -34,6 +34,30 @@ class Workflow(unittest.TestCase):
     def episode(self):
         return next((self.root / ".local/share/pod2notion/episodes").iterdir())
 
+    def test_local_audio_snapshot_and_offline_preview(self):
+        original = self.root / "My audio.WAV"
+        original.write_bytes(b"local source audio")
+        preview = json.loads(self.call("ingest", "--audio-file", original, "--asr-preview").stdout)
+        self.assertGreater(preview["remaining_billable_seconds"], 0)
+        ep = self.episode
+        self.assertFalse((ep/"revision.json").exists())
+        self.call("ingest", "--audio-file", original, "--no-notion")
+        audio = json.loads((ep/"audio.json").read_text())
+        cached = ep / audio["file"]
+        self.assertEqual(cached.read_bytes(), original.read_bytes())
+        same = self.root / "Same bytes.ogg"
+        same.write_bytes(original.read_bytes())
+        original.write_bytes(b"edited audio")
+        self.call("ingest", "--audio-file", same, "--no-notion")
+        self.assertEqual(len(list(ep.parent.iterdir())), 1)
+        self.assertEqual(cached.read_bytes(), same.read_bytes())
+        self.assertEqual(self.count_asr(), 1)
+        calls = [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
+        self.assertFalse(any(row[0] in ("yt-dlp", "ntn") for row in calls))
+        cached.write_bytes(b"corrupt")
+        self.assertIn("checksum mismatch", self.call("ingest", "--audio-file", same, success=False).stderr)
+        self.assertEqual(cached.read_bytes(), b"corrupt")
+
     def test_native_settings_validate_and_preserve_legacy_replay(self):
         self.call(URL, "--no-notion")
         ep = self.episode

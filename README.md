@@ -84,6 +84,8 @@ pod2notion doctor
 ```sh
 pod2notion 'https://x.com/miriberkeley/status/2122788506519134377' -o ./output
 pod2notion ingest 'https://example.org/episode' --no-notion
+pod2notion ingest --audio-file interview.wav --no-notion
+pod2notion ingest --audio-file interview.wav --asr-preview
 pod2notion ingest --batch urls.txt -o ./output
 ```
 
@@ -98,6 +100,8 @@ pod2notion render "$episode" --granular -o ./output
 pod2notion render "$episode" --format srt -o ./output
 pod2notion render "$episode" --format vtt --stdout -o ./output
 ```
+
+本地录音使用 `ingest --audio-file FILE`，无需公开链接。文件先按原字节导入缓存，同一份音频即使改名也复用已有节目和 ASR。默认保留原音频，`retain_audio = false` 可在处理后清理缓存副本。预览会准备缓存并显示待提交时长与费用估算。
 
 Markdown 与 Notion 默认输出 `compact-v3`，译文使用 `translated-v2`。段落定位为 `S00001–S00012` 或 `S00001`。简洁读稿仍保留发布日期、来源、ASR 版次与指纹，以及全文结束标记。原始响应、`segments.json` 和字幕保留时间。`--timestamped` 可显式导出保留时间的紧凑视图（`compact-v2`），`--granular` 输出含逐段时间的 `granular-v2`。这两个选项可用于 `ingest`、`resume` 和 `render`。节目目录中的 `rN/transcript.original.md` 始终保存默认读稿。旧版导出可以从缓存离线重放到新版，维持原有段号与指纹；同一节目重新发布会更新原 Notion 页面。
 

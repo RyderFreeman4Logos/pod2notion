@@ -45,8 +45,11 @@ enum Action {
     /// Download, transcribe, export and optionally publish an episode
     Ingest {
         url: Option<String>,
-        #[arg(long, conflicts_with = "url", required_unless_present = "url")]
+        #[arg(long, conflicts_with_all = ["url", "audio_file"], required_unless_present_any = ["url", "audio_file"])]
         batch: Option<PathBuf>,
+        /// Ingest a local audio file without a URL
+        #[arg(long, conflicts_with = "url")]
+        audio_file: Option<PathBuf>,
         #[command(flatten)]
         run: Run,
     },
@@ -808,8 +811,16 @@ fn run() -> Result<()> {
                 Ok(())
             },
         ),
-        Action::Ingest { url, batch, run } => {
-            if let Some(url) = url {
+        Action::Ingest {
+            url,
+            batch,
+            audio_file,
+            run,
+        } => {
+            if let Some(input) = audio_file {
+                let id = media::import(&root, &input, None)?;
+                process(&root, &id, &run, &cfg)
+            } else if let Some(url) = url {
                 process_url(&root, &url, &run, &cfg)
             } else {
                 let text = fs::read_to_string(batch.context("expected --batch or URL")?)?;
