@@ -370,7 +370,7 @@ impl Worker<'_> {
                     .and_then(|s| s.to_str())
                     .context("missing document export name")?
                     .to_owned();
-                self.deliver(job, path, &output, "Document export", kind, file)
+                self.deliver(job, path, &output, ("Document export", None), kind, file)
             },
         )?;
         job.notice = Some("Completed.".into());

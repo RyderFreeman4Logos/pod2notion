@@ -264,6 +264,27 @@ fn message_topic(msg: &Value) -> Option<i64> {
 }
 
 impl Job {
+    fn translation_language(&self, fallback: crate::edition::Language) -> crate::edition::Language {
+        self.swap
+            .as_ref()
+            .map(|pin| pin.language)
+            .or_else(|| self.edition.as_ref().and_then(|edition| edition.translate))
+            .or_else(|| self.casting.as_ref().map(|casting| casting.language))
+            .or_else(|| {
+                self.sent.iter().find_map(|receipt| {
+                    let suffix = receipt.filename.strip_prefix(&self.filename)?;
+                    if suffix.starts_with(".zh.") {
+                        Some(crate::edition::Language::Zh)
+                    } else if suffix.starts_with(".en.") {
+                        Some(crate::edition::Language::En)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(fallback)
+    }
+
     fn start_delivery(&mut self) {
         self.smaller.clear();
         self.metadata = None;
@@ -466,7 +487,7 @@ impl Worker<'_> {
         job: &mut Job,
         path: &Path,
         artifact_root: &Path,
-        label: &str,
+        (label, caption_title): (&str, Option<&str>),
         kind: Artifact,
         file: &Path,
     ) -> Result<()> {
@@ -483,7 +504,7 @@ impl Worker<'_> {
         );
         let is_audio = matches!(kind, Artifact::OriginalAudio | Artifact::Speech);
         let swapped = job.swap.is_some();
-        let lang = job.swap.as_ref().map_or(cfg.language, |pin| pin.language);
+        let lang = job.translation_language(cfg.language);
         let variant_suffix = if swapped { ".swapped" } else { "" };
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
@@ -529,12 +550,27 @@ impl Worker<'_> {
             let mut resize = false;
             for (index, part) in parts.iter().enumerate() {
                 let edition = if swapped { " · Swapped voices" } else { "" };
-                let suffix = format!(" {kind:?} ({}/{}){edition}", index + 1, parts.len());
+                let part_number = format!("({}/{})", index + 1, parts.len());
+                let suffix = format!(" {kind:?} {part_number}{edition}");
                 let receipt_label = format!("{label}{suffix}");
-                let caption = if job.title.is_empty() {
+                let local = match (job.document.is_none(), lang, kind) {
+                    (true, crate::edition::Language::Zh, Artifact::Translation) => "中文译文",
+                    (true, crate::edition::Language::Zh, Artifact::Speech) => "中文配音",
+                    _ => "",
+                };
+                let localized;
+                let shown_suffix = if local.is_empty() {
+                    suffix.as_str()
+                } else {
+                    let variant = if swapped { " · 已交换音色" } else { "" };
+                    localized = format!(" {local} {part_number}{variant}");
+                    localized.as_str()
+                };
+                let title = caption_title.unwrap_or(&job.title);
+                let caption = if title.is_empty() {
                     receipt_label.clone()
                 } else {
-                    attachment_caption(&job.title, &format!(" ·{suffix}"))
+                    attachment_caption(title, &format!(" ·{shown_suffix}"))
                 };
                 // The delivery receipt identifies the artifact, regardless of caption wording.
                 let variant =
@@ -694,7 +730,7 @@ impl Worker<'_> {
                     None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
                 };
                 let edition = Edition::delivery(
-                    cfg.language,
+                    job.translation_language(cfg.language),
                     voices,
                     random_reuse,
                     single_voice,

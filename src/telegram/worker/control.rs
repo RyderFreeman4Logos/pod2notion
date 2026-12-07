@@ -628,23 +628,26 @@ impl StageEvents for Delivery<'_, '_> {
             .set(format!("{stage} ({index}/{total})"));
     }
     fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
-        match kind {
+        let lang = self
+            .job
+            .translation_language(self.worker.cfg.telegram.language);
+        let title = match kind {
             Artifact::OriginalAudio => self
                 .worker
                 .deliver_metadata(self.job, self.path, self.meta, None)?,
-            Artifact::Translation => self.worker.deliver_metadata(
+            Artifact::Transcript => self.meta.title.clone(),
+            Artifact::Translation | Artifact::Speech => self.worker.deliver_metadata(
                 self.job,
                 self.path,
                 self.meta,
-                Some(self.episode_dir),
+                Some((self.episode_dir, lang)),
             )?,
-            _ => {}
-        }
+        };
         self.worker.deliver(
             self.job,
             self.path,
             &self.worker.root.join("episodes").join(ep),
-            &format!("{ep} {rev}"),
+            (&format!("{ep} {rev}"), Some(&title)),
             kind,
             file,
         )

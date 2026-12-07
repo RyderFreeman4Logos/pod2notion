@@ -211,7 +211,8 @@ class TelegramFixture(unittest.TestCase):
                             if case.files:
                                 stage = key
                             else:
-                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech) \(\d+/\d+\)(?: · Swapped voices)?$", label)[1]
+                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech|中文译文|中文配音) \(\d+/\d+\)(?: · (?:Swapped voices|已交换音色))?$", label)[1]
+                                stage = {"中文译文": "Translation", "中文配音": "Speech"}.get(stage, stage)
                                 case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech") else "document")
                             case.times.append((stage, time.monotonic()))
                             if case.reject and case.reject[0][0] == stage:
@@ -357,6 +358,51 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
 
 class Delivery(TelegramFixture):
+    def test_translated_captions_use_cached_target_metadata_on_legacy_resend(self):
+        title = "Original bilingual title 🎧 " + "🎵" * 650
+        description = "Source description " + "文字" * 2100
+        (self.root / "metadata-fixture.json").write_text(json.dumps({"title":title, "description":description}))
+        self.poll(update(1))
+        self.assertEqual(len(self.paid()), 1)
+        for kind, caption, _, _ in self.media:
+            if kind in ("Translation", "Speech"):
+                self.assertTrue(caption.startswith("zh Original bilingual title"))
+                self.assertIn("中文译文" if kind == "Translation" else "中文配音", caption)
+            else:
+                self.assertTrue(caption.startswith("Original bilingual title"))
+            self.assertLessEqual(len(caption.encode("utf-16-le")) // 2, 1024)
+        metadata = self.translated_metadata_messages()
+        self.assertEqual(len(metadata), 3)
+        self.assertTrue(any("zh Source description" in row["text"] for row in metadata))
+        old_path, = (self.state / "jobs").glob("*.json")
+        old = json.loads(old_path.read_text())
+        old.pop("edition", None)
+        old_path.write_text(json.dumps(old))
+        before = len(self.media)
+        counts = self.calls()
+        self.extra = "language='en'\n"
+        self.poll(update(2, "/resend " + URL))
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(len(self.media), 2 * before)
+        self.assertTrue(all(isinstance(row[2], str) for row in self.media[before:]))
+        self.assertTrue(all("zh Original bilingual title" in row[1]
+            for row in self.media[before:] if row[0] in ("Translation", "Speech")))
+        self.assertFalse(any(row[0] in ("hymt", "md2audio") for row in self.calls()[len(counts):]))
+        self.assertEqual(len(self.translated_metadata_messages()), 6)
+
+        before = len(self.media)
+        title = "中文原节目 🎧"
+        (self.root / "metadata-fixture.json").write_text(json.dumps({"title": title}))
+        self.poll(update(3, OTHER))
+        fresh = self.media[before:]
+        self.assertEqual([kind for kind, *_ in fresh], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        for kind, caption, *_ in fresh:
+            expected = f"en {title}" if kind in ("Translation", "Speech") else title
+            self.assertTrue(caption.startswith(f"{expected} · {kind} ("))
+        delivered = [row["text"] for row in self.translated_metadata_messages()[6:]]
+        self.assertTrue(any(f"en {title}" in text for text in delivered))
+        self.assertTrue(any("No description was provided by the source." in text for text in delivered))
+
     def test_unauthorized_and_oversized_audio_attachments_never_download(self):
         self.extra = "max_audio_input_bytes=500000\n"
         entries = []
@@ -622,7 +668,7 @@ class Delivery(TelegramFixture):
         self.poll(group(1, topic=topic))
         self.assertEqual(self.job()["status"], "Done")
         self.assertFalse(list((self.data/"episodes").glob("*/download/*.m4a")))
-        replies = [m for m in self.audio_messages.values() if " Speech " in m["caption"]]
+        replies = [m for m in self.audio_messages.values() if any(label in m["caption"] for label in (" Speech ", " 中文配音 "))]
         self.assertGreater(len(replies), 1)
         self.assertEqual(len(self.job()["cast_messages"]), len(replies))
         tts = [row for row in self.calls() if row[0] == "md2audio"]
@@ -644,7 +690,7 @@ class Delivery(TelegramFixture):
         def reject_second(method, fields):
             if method == "sendAudio":
                 caption = fields["caption"].decode()
-                if "Swapped voices" in caption:
+                if "Swapped voices" in caption or "已交换音色" in caption:
                     if " (1/" in caption:
                         preserved.extend(cache.glob("*/*swapped*.mp3"))
                     if " (2/" in caption:
@@ -662,7 +708,7 @@ class Delivery(TelegramFixture):
         files = [name for name in self.upload_names if ".swapped." in name]
         self.assertGreater(len(files), 1)
         self.assertEqual(len(set(files)), len(files) - 1)  # The rejected second part was retried once.
-        sent = [m["caption"] for m in self.audio_messages.values() if "Swapped voices" in m["caption"]]
+        sent = [m["caption"] for m in self.audio_messages.values() if any(label in m["caption"] for label in ("Swapped voices", "已交换音色"))]
         self.assertEqual(len(sent), len(set(sent)))
         self.assertEqual(len(sent), len(set(files)))
         self.assertTrue(all(".zh.swapped.part" in name for name in files))
@@ -1311,7 +1357,9 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(deletes[0][1], 20001)
         self.assertGreater(deletes[0][0], progress[0][0])
         self.assertGreater(deletes[-1][0], posts[-1][0])
-        self.assertTrue(all(label.startswith(title + " · ") for _, label, _, _ in self.media))
+        for kind, caption, _, _ in self.media:
+            expected_title = f"zh {title}" if kind in ("Translation", "Speech") else title
+            self.assertTrue(caption.startswith(expected_title + " · "), (kind, caption))
         self.assertTrue(all("This is its ending" not in name for name in self.upload_names))
         self.assertEqual(len(self.paid()), 1)
 

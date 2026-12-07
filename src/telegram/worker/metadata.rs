@@ -5,13 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::Path};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct DeliveryState {
     reference: String,
     receipts: Vec<Receipt>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     digest: String,
     message_id: Option<i64>,
@@ -145,8 +145,8 @@ impl Worker<'_> {
         job: &mut Job,
         path: &Path,
         meta: &Metadata,
-        translated_episode: Option<&Path>,
-    ) -> Result<()> {
+        translated_episode: Option<(&Path, edition::Language)>,
+    ) -> Result<String> {
         let translated = translated_episode.is_some();
         let mut heading = "Episode";
         let mut title = meta.title.as_str();
@@ -159,10 +159,9 @@ impl Worker<'_> {
             "episode metadata"
         }
         .into();
-        if let Some(ep) = translated_episode {
+        if let Some((ep, lang)) = translated_episode {
             self.progress
                 .set("Translating episode title and description");
-            let lang = self.cfg.telegram.language;
             let dir = ep.join("metadata-translations").join(lang.code());
             fs::create_dir_all(&dir)?;
             translated_title = edition::translate_turn(&dir, lang, title, false)?;
@@ -245,6 +244,6 @@ impl Worker<'_> {
                 .message_id = Some(id);
             store::save(path, job)?;
         }
-        Ok(())
+        Ok(title.to_owned())
     }
 }
