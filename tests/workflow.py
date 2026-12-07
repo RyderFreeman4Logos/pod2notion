@@ -844,11 +844,6 @@ else:
         self.assertIn("zh-CN-YunyangNeural",config)
         self.assertIn("zh-TW-HsiaoChenNeural",config)
         limited=[*zh,"--audio","--voice","TW_zh-TW-HsiaoChenNeural","--voice","zh-TW-HsiaoChenNeural"]
-        def check_shortage():
-            failure=self.call(*limited,success=False)
-            for hint in ["2 speakers, 1 distinct voice", "--random-reuse", "--single-voice"]:
-                self.assertIn(hint,failure.stderr)
-        check_shortage()
         self.assertEqual(len(calls("md2audio")),2)
         single_path = self.root / self.call(*limited, "--single-voice").stdout.strip()
         self.assertNotEqual(single_path, mp3)
@@ -859,11 +854,11 @@ else:
         self.assertEqual(single[single.index("--voice")+1],"zh-TW-HsiaoChenNeural")
         self.assertEqual(Path(single[-1]).name,"speech.md")
         self.assertEqual(Path(single[-1]).read_text(),"zh first line\n\nzh second line\n\nzh third line\n\n")
-        self.call(*limited,"--random-reuse")
+        shared_mp3=self.call(*limited).stdout
         shared=calls("md2audio")[-1]
         shared_config=Path(shared[shared.index("--speaker-config")+1]).read_text()
         self.assertEqual(shared_config.count('voice = "zh-TW-HsiaoChenNeural"'),2)
-        check_shortage()
+        self.assertEqual(self.call(*limited,"--random-reuse").stdout,shared_mp3)
         self.call(*limited,"--single-voice","--random-reuse",success=False)
         self.assertEqual(len(calls("hymt")),4)
         self.assertEqual(len(calls("md2audio")),4)
@@ -1368,11 +1363,14 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.assertIn("Voice2", voices)
         self.assertNotIn("Voice3", voices)
 
-        one_voice = self.call(
+        self.call(
             URL, "--translate", "zh", "--audio", "--voice", "zh-CN-YunyangNeural", "--no-notion",
-            success=False,
         )
-        self.assertIn("2 speakers, 1 distinct voice", one_voice.stderr)
+        shared = calls("md2audio")[-1]
+        self.assertEqual(Path(shared[-1]).read_text(), dialogue)
+        config = Path(shared[shared.index("--speaker-config") + 1]).read_text()
+        self.assertEqual(config.count('voice = "zh-CN-YunyangNeural"'), 2)
+        self.assertNotIn("Voice3", config)
 
     def test_speaker_free_canonical_ignores_stale_speakers_toml_and_migrates_v1_notion(self):
         (self.root / "split-speakers").touch()

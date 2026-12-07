@@ -691,7 +691,7 @@ class Delivery(TelegramFixture):
 
     def test_approved_dub_can_follow_a_verified_terminal_preset_failure(self):
         self.prepare_dubbing_fixture()
-        self.groups('voices=["zh-CN-YunyangNeural"]\n')
+        self.groups('voices=["zh-CN-YunyangNeural"]\nrandom_reuse=false\n')
         topic = 85
         self.reject = [("Translation", 403)]
         self.poll(group(1, topic=topic))
@@ -1384,41 +1384,37 @@ class Delivery(TelegramFixture):
         self.assertEqual(len(self.media), 12)
         self.assertEqual(len(self.paid()), 1)
 
-    def test_random_reuse_is_explicit_and_fixed_per_speaker(self):
+    def test_ranked_sharing_is_default_and_fixed_per_speaker(self):
+        import tomllib
+
         (self.root/"short").unlink()
         (self.root/"split-speakers").touch()
         voices = ["zh-CN-YunyangNeural", "zh-TW-HsiaoChenNeural"]
         self.extra = f"voices={json.dumps(voices)}\n"
-        failed = self.poll(update(1))
-        self.assertIn("4 speakers, 2 distinct voices", failed.stderr)
-        self.assertEqual(self.job()["stage"], "TTS")
-        self.assertFalse(any(row[0] == "md2audio" for row in self.calls()))
-
-        random, single = self.messages[-1].splitlines()[1:]
-        self.assertEqual(random, "/resume --random-reuse " + self.job()["url"])
-        self.assertEqual(single, "/resume --single-voice " + self.job()["url"])
-        delivered = [row[0] for row in self.media]
         (self.root/"lose-audio").touch()
-        self.poll(update(2, random))
-        self.assertTrue(self.job()["cached_asr_only"])
+        self.poll(update(1))
+        self.assertEqual(self.job()["stage"], "TTS")
+        delivered = [row[0] for row in self.media]
+
         def cast():
             call = [row for row in self.calls() if row[0] == "md2audio"][-1]
-            return Path(call[call.index("--speaker-config") + 1]).read_text()
+            return tomllib.loads(Path(call[call.index("--speaker-config") + 1]).read_text())["speakers"]
+
         first = cast()
-        self.assertEqual(first.count("voice = "), 4)
-        for voice in voices:
-            self.assertIn(f'voice = "{voice}"', first)
+        self.assertEqual([first[f"Voice{i}"]["voice"] for i in range(1, 5)], [voices[1]] * 3 + [voices[0]])
         self.extra = f"voices={json.dumps(voices[::-1])}\nrandom_reuse_policy='threshold'\nprincipal_speaker_min_share=1.0\n"
-        self.poll(update(3, "/resume " + URL))
+        self.poll(update(2, "/resume " + URL))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(cast(), first)
         self.assertEqual([row[0] for row in self.media], delivered + ["Speech"])
         self.assertEqual(len(self.paid()), 1)
 
-        self.extra = f"voices={json.dumps(voices)}\n"
-        self.poll(update(4, OTHER))
+        self.extra = f"voices={json.dumps(voices)}\nrandom_reuse=false\n"
+        failed = self.poll(update(3, OTHER))
+        self.assertIn("4 speakers, 2 distinct voices", failed.stderr)
         self.assertEqual([j["stage"] for j in self.jobs() if j["status"] == "Failed"], ["TTS"])
-        self.poll(update(5, "/resume --single-voice " + OTHER))
+        self.assertIn("/resume --random-reuse", self.messages[-1])
+        self.poll(update(4, "/resume --single-voice " + OTHER))
         self.assertTrue(all(j["status"] == "Done" for j in self.jobs()))
         single = [row for row in self.calls() if row[0] == "md2audio"][-1]
         self.assertEqual(single[single.index("--voice") + 1], voices[0])
@@ -1433,7 +1429,7 @@ class Delivery(TelegramFixture):
 
     def test_uploaded_audio_voice_shortage_recovers_from_caption(self):
         self.cap = 2_000_000
-        self.extra = 'voices=["zh-CN-YunyangNeural"]\nmax_audio_input_bytes=2000000\n'
+        self.extra = 'voices=["zh-CN-YunyangNeural"]\nrandom_reuse=false\nmax_audio_input_bytes=2000000\n'
         (self.root / "file-limit").write_text("2000000")
         (self.root / "short").unlink()
         (self.root / "split-speakers").touch()
@@ -1517,7 +1513,7 @@ class Delivery(TelegramFixture):
     def test_resume_voice_override_can_recover_after_switching_to_local_tts(self):
         (self.root/"short").unlink()
         (self.root/"split-speakers").touch()
-        self.extra = 'voices=["zh-CN-YunyangNeural"]\n'
+        self.extra = 'voices=["zh-CN-YunyangNeural"]\nrandom_reuse=false\n'
         self.poll(update(1))
         (self.root/"lose-audio").touch()
         self.poll(update(2, "/resume --random-reuse " + URL))
