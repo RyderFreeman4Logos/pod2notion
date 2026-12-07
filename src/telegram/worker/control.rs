@@ -254,6 +254,7 @@ impl Worker<'_> {
         let mut voice_mode = None;
         let mut vad = None;
         let mut asr_preview = false;
+        let mut no_preset = false;
         let mut raw = raw;
         while raw.starts_with("--") {
             let (flag, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
@@ -266,12 +267,22 @@ impl Worker<'_> {
                 }
                 "--vad" | "--no-vad" if vad.is_none() => vad = Some(flag == "--vad"),
                 "--asr-preview" if cmd != "/resume" && cmd != "/resend" => asr_preview = true,
+                "--no-preset" if cmd == "/pod" && !no_preset => no_preset = true,
                 _ => {
-                    self.bot.send_text(chat, "Use --vad, --no-vad or --asr-preview before the URL or in the audio caption. /resume also accepts --single-voice or --random-reuse for cached TTS.", reply, topic)?;
+                    self.bot.send_text(chat, "Use --vad, --no-vad or --asr-preview before the URL or in the audio caption. Use /pod --no-preset to skip preset audio. /resume accepts --single-voice or --random-reuse for cached TTS.", reply, topic)?;
                     return Ok(());
                 }
             }
             raw = rest.trim();
+        }
+        if no_preset && asr_preview {
+            self.bot.send_text(
+                chat,
+                "Use /pod --no-preset to start an episode job without preset audio. For a quote, use /pod --asr-preview.",
+                reply,
+                topic,
+            )?;
+            return Ok(());
         }
         let (key, url, document, upload) = if let Some((file, name)) = audio_attachment {
             let upload = match Upload::parse(file, name, cfg.audio_input_limit()) {
@@ -341,6 +352,15 @@ impl Worker<'_> {
             if j.user != user && !owner {
                 return Ok(());
             }
+            if no_preset && !j.no_preset {
+                self.bot.send_text(
+                    chat,
+                    "Preset selection is pinned for this job. You can request an approved dub from its job status.",
+                    reply,
+                    topic,
+                )?;
+                return Ok(());
+            }
             if let Some(requested) = vad
                 && j.vad.or(j.vad_default) != Some(requested)
             {
@@ -356,7 +376,8 @@ impl Worker<'_> {
                 (cmd, j.status),
                 ("" | "/pod", Status::Done | Status::Failed)
             );
-            let can_recast = j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
+            let can_recast =
+                !j.no_preset && j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
             let cached = (upload.is_none() && can_replay || voice_mode.is_some() && can_recast)
                 && match self.cached_response(&j) {
                     Ok(complete) => complete,
@@ -477,6 +498,7 @@ impl Worker<'_> {
                 vad,
                 vad_default: Some(self.cfg.vad.unwrap_or(false)),
                 asr_preview,
+                no_preset,
                 update: id,
                 epoch,
                 status: Status::Pending,

@@ -2,6 +2,7 @@ use super::{Job, Status, Worker, check_space, control::can_queue, message_topic,
 use crate::{
     Artifact,
     dubbing::share::{TelegramShare, digest_id},
+    edition::Language,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,35 @@ use std::path::Path;
 pub(super) struct Delivery {
     episode: String,
     approval: String,
+}
+
+impl Job {
+    pub(super) fn preset_failed_after_translation(&self, fallback: Language) -> bool {
+        if self.no_preset
+            || self.status != Status::Failed
+            || !matches!(self.stage.as_str(), "TTS" | "Speech upload")
+        {
+            return false;
+        }
+        let translated = format!(".{}.md", self.translation_language(fallback).code());
+        let delivered = |suffix: &str| {
+            self.sent.iter().any(|receipt| {
+                receipt.delivered && receipt.filename.strip_prefix(&self.filename) == Some(suffix)
+            })
+        };
+        // Preset synthesis follows delivery of both the original and translated Markdown.
+        delivered(".md") && delivered(&translated)
+    }
+
+    fn dubbing_status_matches(&self, text: &str, fallback: Language) -> bool {
+        match self.status {
+            Status::Done => text == "Completed." || text.starts_with("Completed.\n"),
+            Status::Failed if self.preset_failed_after_translation(fallback) => {
+                text.starts_with(&format!("Failed at {}. ", self.stage))
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Worker<'_> {
@@ -51,7 +81,6 @@ impl Worker<'_> {
                 && (job.user == user || owner)
                 && job.topic == topic
                 && job.progress_id == reply_id
-                && job.status == Status::Done
                 && job.notice.is_none()
                 && !job.asr_preview
                 && job.document.is_none()
@@ -59,7 +88,7 @@ impl Worker<'_> {
                 && job.dub.is_none()
                 && reply["text"]
                     .as_str()
-                    .is_some_and(|s| s == "Completed." || s.starts_with("Completed.\n"))
+                    .is_some_and(|s| job.dubbing_status_matches(s, cfg.language))
         });
         let Some(source) = source else {
             return Ok(());

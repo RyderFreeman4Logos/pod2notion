@@ -61,6 +61,8 @@ struct Job {
     vad_default: Option<bool>,
     #[serde(default)]
     asr_preview: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_preset: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edition: Option<crate::edition::Edition>,
     update: i64,
@@ -742,6 +744,12 @@ impl Worker<'_> {
         let publish = self.publish(job);
         let edition = match &job.edition {
             Some(edition) => edition.clone(),
+            None if job.no_preset => {
+                let mut edition = Edition::default();
+                edition.translate = Some(job.translation_language(cfg.language));
+                job.edition = Some(edition.clone());
+                edition
+            }
             None => {
                 let (random_reuse, single_voice, voices) = match job.voice_mode {
                     Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
@@ -982,7 +990,7 @@ impl Worker<'_> {
                         } else if job.upload.is_some() {
                             "Check the operator log, then repost the original audio in this topic to retry.".into()
                         } else if job.dub.is_some() {
-                            "Check the dubbing approval and local cache. Reply to the original completion with /dub and the approval to retry.".into()
+                            "Check the dubbing approval and local cache. Reply to the original job status with /dub and the approval to retry.".into()
                         } else if job.swap.is_some() {
                             "Check the operator log and reply to the original translated audio with /swapvoices to resume.".into()
                         } else if metadata::pending(&job) {
@@ -1004,7 +1012,13 @@ impl Worker<'_> {
                         } else {
                             "Check the operator log, then send /resume URL.".into()
                         };
-                        job.notice = Some(format!("Failed at {}. {guidance}", job.stage));
+                        let dub_hint =
+                            if job.preset_failed_after_translation(self.cfg.telegram.language) {
+                                "To deliver approved dubbing, reply here with /dub APPROVAL. "
+                            } else {
+                                ""
+                            };
+                        job.notice = Some(format!("Failed at {}. {dub_hint}{guidance}", job.stage));
                         store::save(&path, &job)?;
                     }
                 }

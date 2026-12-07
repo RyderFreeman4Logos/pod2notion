@@ -208,10 +208,15 @@ pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID --approve-rev
 
 需要把已合成的配音交付给 Telegram 时，运行同一条已审核的 `dub` 命令，
 并加上 `--telegram-chat CHAT_ID`。群组可用 `--telegram-topic TOPIC_ID`
-限定交付话题。命令输出批准编号。授权请求人在原节目完成消息下回复
-`/dub APPROVAL` 即可交付，重新发送用 `/resend_dub APPROVAL`。只有审核
-通过且已完成的 MP3 可交付。Telegram 配音有独立收据、语种和合成标记。
-参考音频和原文审核清单仅保存在本地私有目录。
+限定交付话题。命令输出批准编号。授权请求人可在原节目完成消息下回复
+`/dub APPROVAL`。译文已送达时，也可在预设语音合成或上传失败的消息下回复。
+重新发送用 `/resend_dub APPROVAL`。只有审核通过且已完成的 MP3 可交付。
+Telegram 配音有独立收据、语种和合成标记。参考音频和原文审核清单仅保存在
+本地私有目录。
+
+默认提交会生成预设语音，也可随后交付审核通过的配音。新提交时使用
+`/pod --no-preset URL`，或在音频附件说明中写 `/pod --no-preset`，即可跳过
+预设语音。重试和重新发送沿用该节目的选择。
 
 参考目录位于相应版次的 `dubbing/` 下，不会自动发布。手动清理该目录前先
 确认其中保存的审批记录、方案和合成结果是否仍需保留。缺少原片时请恢复匹配
@@ -406,7 +411,12 @@ The bot also accepts audio attachments, audio sent as a file, and voice notes.
 Send `/pod --vad`, `/pod --no-vad`, or `/pod --asr-preview` in the caption.
 For a URL, put the flags before the link. A preview shows duration and estimated
 ASR cost without submitting audio to ASR. The bot pins the selected VAD default
-when it queues a job. Repost an audio attachment in the original topic to retry.
+when it queues a job. To skip preset speech for a new job, send
+`/pod --no-preset URL` or use `/pod --no-preset` in the audio caption. Retries
+and resends keep that choice. Reply with `/dub APPROVAL` to the original job's
+completion message to deliver an approved dub. You can also reply to its preset
+synthesis or speech upload failure message after Telegram received the translated
+Markdown. Repost an audio attachment in the original topic to retry.
 If the bot says a metadata delivery is uncertain, reply to that metadata message
 with the same audio. If the message did not arrive, send the same audio with
 `/resend` in the caption. If original metadata delivery stopped before the
