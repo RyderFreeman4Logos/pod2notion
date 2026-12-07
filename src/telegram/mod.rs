@@ -56,6 +56,8 @@ pub struct Config {
     language: crate::edition::Language,
     voices: Vec<String>,
     random_reuse: bool,
+    random_reuse_policy: Option<crate::edition::ReusePolicy>,
+    principal_speaker_min_share: Option<f64>,
     single_voice: bool,
     local_tts: bool,
     volume: Option<String>,
@@ -90,6 +92,8 @@ impl Default for Config {
             language: Default::default(),
             voices: vec![],
             random_reuse: false,
+            random_reuse_policy: None,
+            principal_speaker_min_share: None,
             single_voice: false,
             local_tts: false,
             volume: None,
@@ -105,6 +109,13 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn casting_preference(&self) -> crate::edition::CastingPreference {
+        crate::edition::CastingPreference {
+            random_reuse_policy: self.random_reuse_policy,
+            principal_speaker_min_share: self.principal_speaker_min_share,
+        }
+    }
+
     fn mode(&self) -> Mode {
         self.mode.unwrap_or(if cfg!(feature = "telegram-bot") {
             Mode::Cloud

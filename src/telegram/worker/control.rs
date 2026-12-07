@@ -54,11 +54,14 @@ impl Worker<'_> {
         }
         Ok(ok)
     }
-    fn cached_response(&self, url: &str) -> Result<bool> {
-        let norm = url_norm::canonicalize_url(url)?;
-        let Some(id) = crate::locate_cached(self.root, url, &norm)? else {
-            return Ok(false);
+    fn cached_response(&self, job: &Job) -> Result<bool> {
+        let id = if let Some(upload) = &job.upload {
+            upload.episode.clone()
+        } else {
+            let norm = url_norm::canonicalize_url(&job.url)?;
+            crate::locate_cached(self.root, &job.url, &norm)?
         };
+        let Some(id) = id else { return Ok(false) };
         let ep = crate::episode(self.root, &id)?;
         if !ep.join("revision.json").try_exists()? {
             return Ok(false);
@@ -328,9 +331,8 @@ impl Worker<'_> {
                 ("" | "/pod", Status::Done | Status::Failed)
             );
             let can_recast = j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
-            let cached = upload.is_none()
-                && (can_replay || voice_mode.is_some() && can_recast)
-                && match self.cached_response(&j.url) {
+            let cached = (upload.is_none() && can_replay || voice_mode.is_some() && can_recast)
+                && match self.cached_response(&j) {
                     Ok(complete) => complete,
                     Err(err) => {
                         eprintln!("Cannot check cached ASR response: {err:#}");
@@ -343,6 +345,7 @@ impl Worker<'_> {
                     return Ok(());
                 }
                 j.voice_mode = Some(mode);
+                j.edition = None;
                 j.cached_asr_only = true;
             }
             if let Some(upload) = upload {

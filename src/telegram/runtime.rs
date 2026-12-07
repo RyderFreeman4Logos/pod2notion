@@ -95,6 +95,8 @@ fn validate(settings: &crate::Config) -> Result<()> {
         }
     }
     let cfg = &settings.telegram;
+    settings.casting.validate()?;
+    cfg.casting_preference().validate()?;
     ensure!(
         cfg.owner_user_id.is_none_or(|id| id > 0),
         "owner_user_id must be positive"

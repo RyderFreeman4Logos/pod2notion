@@ -22,9 +22,13 @@ model = "scribe_v3"
 # glossary = ["/absolute/path/to/asr-glossary.txt"]
 
 # Only used by the explicit telegram command. Inject POD2NOTION_TELEGRAM_TOKEN separately.
-# [telegram]
-# max_audio_input_bytes = 20_000_000
-# local_audio_file_root = "/var/lib/telegram-bot-api" # local mode only
+# # [casting]
+# random_reuse_policy = "ranked"
+# principal_speaker_min_share = 0.10
+
+[telegram]
+# random_reuse_policy = "ranked"
+# principal_speaker_min_share = 0.10
 # mode = "cloud"
 # max_upload_bytes = 50000000
 # For the official --local server:

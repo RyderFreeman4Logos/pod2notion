@@ -60,6 +60,8 @@ struct Job {
     vad_default: Option<bool>,
     #[serde(default)]
     asr_preview: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edition: Option<crate::edition::Edition>,
     update: i64,
     #[serde(default)]
     epoch: u64,
@@ -455,7 +457,8 @@ impl Worker<'_> {
         Ok(jobs)
     }
     fn publish(&self, job: &Job) -> bool {
-        self.cfg.telegram.notion_parent.is_some()
+        !(job.cached_asr_only && job.voice_mode.is_some())
+            && self.cfg.telegram.notion_parent.is_some()
             && (job.chat > 0 || self.cfg.telegram.group_notion_publish)
     }
     fn deliver(
@@ -680,30 +683,43 @@ impl Worker<'_> {
         job.filename = meta.filename();
         job.title = meta.title.chars().take(1024).collect();
         let publish = self.publish(job);
-        let (random_reuse, single_voice, voices) = match job.voice_mode {
-            Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
-            Some(VoiceMode::SingleVoice) => (false, true, &cfg.voices[..cfg.voices.len().min(1)]),
-            None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
+        let edition = match &job.edition {
+            Some(edition) => edition.clone(),
+            None => {
+                let (random_reuse, single_voice, voices) = match job.voice_mode {
+                    Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
+                    Some(VoiceMode::SingleVoice) => {
+                        (false, true, &cfg.voices[..cfg.voices.len().min(1)])
+                    }
+                    None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
+                };
+                let edition = Edition::delivery(
+                    cfg.language,
+                    voices,
+                    random_reuse,
+                    single_voice,
+                    cfg.local_tts,
+                    cfg.volume.clone(),
+                )?
+                .with_casting_preference(cfg.casting_preference())?;
+                job.edition = Some(edition.clone());
+                edition
+            }
         };
         let mut settings = self.cfg.clone();
         let vad_default = *job.vad_default.get_or_insert(settings.vad.unwrap_or(false));
         settings.vad = Some(vad_default);
+        settings.casting = Default::default();
         store::save(path, job)?;
         let run = Run {
             download_url,
             vad: job.vad,
             asr_preview: job.asr_preview,
             cached_asr_only: job.cached_asr_only,
+            cached_recast: job.cached_asr_only && job.voice_mode.is_some(),
             downloader: cfg.restricted_downloader.clone(),
             download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
-            edition: Edition::delivery(
-                cfg.language,
-                voices,
-                random_reuse,
-                single_voice,
-                cfg.local_tts,
-                cfg.volume.clone(),
-            )?,
+            edition,
             export: Export {
                 output_dir: ep.join("delivery"),
                 ..Export::default()
@@ -881,10 +897,17 @@ impl Worker<'_> {
                         let guidance: std::borrow::Cow<'static, str> = if let Some(shortage) =
                             e.downcast_ref::<crate::edition::VoiceShortage>()
                         {
-                            format!(
-                                "{} speaker labels, {} distinct {} voices. Choose how to continue:\n/resume --random-reuse {url}\n/resume --single-voice {url}",
-                                shortage.speakers, shortage.voices, shortage.language.code()
-                            ).into()
+                            let prefix = format!(
+                                "{} speaker labels, {} distinct {} voices.",
+                                shortage.speakers,
+                                shortage.voices,
+                                shortage.language.code()
+                            );
+                            if job.upload.is_some() {
+                                format!("{prefix} Repost the same audio with /resume --random-reuse or /resume --single-voice in its caption.").into()
+                            } else {
+                                format!("{prefix} Choose how to continue:\n/resume --random-reuse {url}\n/resume --single-voice {url}").into()
+                            }
                         } else if job.stage == "TTS"
                             && self.cfg.telegram.local_tts
                             && matches!(job.voice_mode, Some(VoiceMode::RandomReuse))

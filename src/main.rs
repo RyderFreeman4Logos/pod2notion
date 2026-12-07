@@ -126,6 +126,8 @@ struct Run {
     download_limit: Option<u64>,
     #[arg(skip)]
     cached_asr_only: bool,
+    #[arg(skip)]
+    cached_recast: bool,
     #[command(flatten)]
     edition: edition::Edition,
     #[command(flatten)]
@@ -194,6 +196,8 @@ struct Config {
     asr: asr::Native,
     retain_audio: Option<bool>,
     vad: Option<bool>,
+    #[serde(default)]
+    casting: edition::CastingPreference,
     keyterms: Option<Vec<String>>,
     #[serde(default)]
     contextual_keyterms: keyterms::Options,
@@ -453,7 +457,8 @@ fn process_stages(
     cfg: &Config,
     stages: &mut Stages<'_>,
 ) -> Result<String> {
-    r.edition.validate_backend()?;
+    let edition = r.edition.with_casting_preference(cfg.casting)?;
+    edition.validate_backend()?;
     let ep = episode(root, id)?;
     let _lock = lock(&ep)?;
     eprintln!("Episode {id}");
@@ -620,7 +625,16 @@ fn process_stages(
             "rendered revision has lost raw ASR data; restore its backup"
         );
     }
-    if stages.0.is_some() || !complete {
+    let cached_source_missing = if r.cached_recast {
+        let receipt = ep.join("audio.json");
+        !(receipt.try_exists()?
+            && read::<media::Audio>(&receipt)?
+                .path(&ep, true)?
+                .try_exists()?)
+    } else {
+        false
+    };
+    if (stages.0.is_some() || !complete) && !cached_source_missing {
         let estimate = if complete {
             asr::Submissions::default()
         } else {
@@ -679,7 +693,7 @@ fn process_stages(
     let mut result;
     let document;
     let mut for_publication = None;
-    if let Some(lang) = r.edition.translate
+    if let Some(lang) = edition.translate
         && r.no_notion
         && !defer_publication
         && !r.export.granular
@@ -704,14 +718,8 @@ fn process_stages(
             asr_fingerprint: &asr_fp,
             segments_fingerprint: &seg_fp,
         };
-        let (local_output, translated_doc) = edition::generate(
-            &source,
-            &dir,
-            &r.export.output_dir,
-            lang,
-            &r.edition,
-            stages,
-        )?;
+        let (local_output, translated_doc) =
+            edition::generate(&source, &dir, &r.export.output_dir, lang, &edition, stages)?;
         let canonical_bytes = fs::read(dir.join("transcript.original.md"))?;
         atomic(
             &r.export.output_dir.join(format!("{}.md", meta.filename())),
@@ -722,7 +730,7 @@ fn process_stages(
     } else {
         let t = export(&ep, &dir, id, &r.export)?;
         let translated;
-        let (local_output, doc_ref) = if let Some(lang) = r.edition.translate {
+        let (local_output, doc_ref) = if let Some(lang) = edition.translate {
             let source = edition::SourceProvenance {
                 filename: &meta.filename(),
                 episode: id,
@@ -730,14 +738,8 @@ fn process_stages(
                 asr_fingerprint: &t.doc.asr_fingerprint,
                 segments_fingerprint: &t.doc.segments_fingerprint,
             };
-            translated = edition::generate(
-                &source,
-                &dir,
-                &r.export.output_dir,
-                lang,
-                &r.edition,
-                stages,
-            )?;
+            translated =
+                edition::generate(&source, &dir, &r.export.output_dir, lang, &edition, stages)?;
             (&translated.0, &translated.1)
         } else {
             (&t.path, &t.output)

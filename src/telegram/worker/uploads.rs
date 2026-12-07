@@ -29,7 +29,7 @@ pub(super) struct Upload {
     name: String,
     pub(super) size: Option<u64>,
     #[serde(default)]
-    episode: Option<String>,
+    pub(super) episode: Option<String>,
 }
 
 fn audio_file(file: &Value) -> bool {
@@ -118,7 +118,9 @@ impl Worker<'_> {
         if let Some(id) = &upload.episode {
             let ep = crate::episode(self.root, id)?;
             let audio: media::Audio = store::read(&ep.join("audio.json"))?;
-            if audio.path(&ep, true)?.try_exists()? {
+            if audio.path(&ep, true)?.try_exists()?
+                || job.cached_asr_only && job.voice_mode.is_some()
+            {
                 return Ok(id.clone());
             }
         }

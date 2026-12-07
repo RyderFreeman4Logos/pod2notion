@@ -878,12 +878,14 @@ class Delivery(TelegramFixture):
         self.assertEqual(first.count("voice = "), 4)
         for voice in voices:
             self.assertIn(f'voice = "{voice}"', first)
+        self.extra = f"voices={json.dumps(voices[::-1])}\nrandom_reuse_policy='threshold'\nprincipal_speaker_min_share=1.0\n"
         self.poll(update(3, "/resume " + URL))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(cast(), first)
         self.assertEqual([row[0] for row in self.media], delivered + ["Speech"])
         self.assertEqual(len(self.paid()), 1)
 
+        self.extra = f"voices={json.dumps(voices)}\n"
         self.poll(update(4, OTHER))
         self.assertEqual([j["stage"] for j in self.jobs() if j["status"] == "Failed"], ["TTS"])
         self.poll(update(5, "/resume --single-voice " + OTHER))
@@ -898,6 +900,37 @@ class Delivery(TelegramFixture):
             self.extra = f"random_reuse=true\nsingle_voice=true\nlocal_tts={local}\n"
             self.assertIn("random_reuse", self.poll(expected=1).stderr)
         self.assertEqual(self.requests, before)
+
+    def test_uploaded_audio_voice_shortage_recovers_from_caption(self):
+        self.cap = 2_000_000
+        self.extra = 'voices=["zh-CN-YunyangNeural"]\nmax_audio_input_bytes=2000000\n'
+        (self.root / "file-limit").write_text("2000000")
+        (self.root / "short").unlink()
+        (self.root / "split-speakers").touch()
+        data = (self.root / "input.m4a").read_bytes()
+        self.file_bodies["audio/input.m4a"] = data
+        attrs = {"file_id": "audio-shortage", "file_unique_id": "audio-shortage",
+                 "file_name": "input.m4a", "file_size": len(data)}
+        self.files["audio-shortage"] = {**attrs, "file_path": "audio/input.m4a"}
+
+        def upload(n, caption):
+            update_with_audio = update(n, message_id=1000 + n)
+            msg = update_with_audio["message"]
+            del msg["text"]
+            msg.update(audio=attrs, caption=caption)
+            return update_with_audio
+
+        self.poll(upload(1, "/pod"))
+        self.assertEqual(self.job()["stage"], "TTS")
+        self.assertIn("Repost the same audio with /resume --random-reuse", self.messages[-1])
+        count = len(self.paid())
+        seen = list(self.file_gets)
+        cached, = (self.data / "episodes").glob("*/download/*.m4a")
+        cached.unlink()
+        self.poll(upload(2, "/resume --random-reuse"))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), count)
+        self.assertEqual(self.file_gets, seen)
 
     def test_resume_voice_override_can_recover_after_switching_to_local_tts(self):
         (self.root/"short").unlink()

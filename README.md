@@ -105,6 +105,15 @@ pod2notion render "$episode" --format vtt --stdout -o ./output
 
 ### 保留原声特征的译配
 
+预设语音不足时，`--random-reuse` 按原文发言字符总量排序。默认
+`--random-reuse-policy ranked` 为前 N−1 个标签保留独立音色，其余标签
+统一使用最后一个音色。`threshold` 为排名前两位与达到发言比例阈值的
+标签保留音色，始终留出至少一个供其他标签共享。可用
+`--principal-speaker-min-share` 设置阈值，默认 0.10，在 ranked 模式下
+不参与分配。CLI 配置放在 `[casting]`，Telegram 默认值放在
+`[telegram]`。重试已分配的工作时复用所选策略与音色。CLI 可显式
+更改策略选项，或用 `--resynthesize` 开始新的合成版本。
+
 `dub` 从已保存的 ASR 版次和原始音频准备私有参考。它结合原始词时间、
 停顿、标点和逐声道音量判断切分位置。每段使用自身的连续音频，ASR 说话人
 标签只用于核对旧译文范围。即使存在停顿也需要实际试听。无间隔换人、未标注的
