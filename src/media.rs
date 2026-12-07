@@ -517,6 +517,7 @@ pub(crate) struct Stream {
     pub channels: u32,
     pub sample_format: String,
     pub channel_layout: Option<String>,
+    flac_preserves_precision: bool,
 }
 
 pub(crate) fn stream(source: &Path) -> Result<Stream> {
@@ -528,7 +529,7 @@ pub(crate) fn stream(source: &Path) -> Result<Stream> {
                 "-select_streams",
                 "a:0",
                 "-show_entries",
-                "stream=sample_rate,channels,sample_fmt,channel_layout",
+                "stream=sample_rate,channels,sample_fmt,channel_layout,codec_name,bits_per_raw_sample",
                 "-of",
                 "json",
             ])
@@ -547,14 +548,30 @@ pub(crate) fn stream(source: &Path) -> Result<Stream> {
         rate > 0 && (1..=64).contains(&channels),
         "invalid source audio format"
     );
+    let sample_format = stream["sample_fmt"]
+        .as_str()
+        .context("missing sample format")?;
+    // FFmpeg's FLAC encoder stores at most 24 bits. A 24-bit PCM
+    // decoder uses an s32 container, so the sample format alone is insufficient.
+    let flac_preserves_precision = match sample_format {
+        "u8" | "u8p" | "s16" | "s16p" => true,
+        "s32" | "s32p" => {
+            matches!(
+                stream["codec_name"].as_str(),
+                Some("pcm_s24le" | "pcm_s24be" | "flac" | "alac")
+            ) && stream["bits_per_raw_sample"]
+                .as_str()
+                .and_then(|bits| bits.parse::<u32>().ok())
+                .is_some_and(|bits| (1..=24).contains(&bits))
+        }
+        _ => false,
+    };
     Ok(Stream {
         rate,
         channels: channels as u32,
-        sample_format: stream["sample_fmt"]
-            .as_str()
-            .context("missing sample format")?
-            .into(),
+        sample_format: sample_format.into(),
         channel_layout: stream["channel_layout"].as_str().map(str::to_owned),
+        flac_preserves_precision,
     })
 }
 
@@ -603,6 +620,16 @@ pub fn parts(audio: &Audio, source: &Path, vad: bool, channels: Option<u8>) -> R
         return Ok(unprocessed());
     }
     let format = stream(source);
+    if !derivative
+        && format
+            .as_ref()
+            .is_ok_and(|format| !format.flac_preserves_precision)
+    {
+        eprintln!(
+            "VAD kept the original audio because FLAC would not preserve its decoded precision"
+        );
+        return Ok(unprocessed());
+    }
     let analysis = if vad {
         format.as_ref().ok().and_then(|format| {
             let rate = u64::from(format.rate);
@@ -1080,6 +1107,58 @@ echo '{"id":"1","extractor_key":"Fixture","filepath":"source.wav"}'
                 .iter()
                 .any(|&[a, b]| a <= 8 * 16_000 && b >= 83 * 1600)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_vad_preserves_float_audio_that_flac_would_round() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("precise.wav");
+        checked(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    r"aevalsrc=if(between(t\,1\,10)\,0\,0.00000001*sin(2*PI*440*t)):s=16000:d=11",
+                    "-c:a",
+                    "pcm_f32le",
+                ])
+                .arg(&source),
+        )?;
+        let format = stream(&source)?;
+        let (frames, removed) = quiet_ranges(&source, &format, 0., 8 * 16_000, 24_000)?;
+        assert!(!removed.is_empty());
+        let flac = dir.path().join("roundtrip.flac");
+        slice_samples(&source, &flac, [0, frames], "flac", "flac")?;
+        assert_eq!(sample_count(&flac)?, frames);
+        let decode = |path: &Path| -> Result<Vec<u8>> {
+            Ok(checked(
+                audio_input("ffmpeg")
+                    .args(["-nostdin", "-v", "error", "-i"])
+                    .arg(path)
+                    .args(["-map", "0:a:0", "-f", "f64le", "pipe:1"]),
+            )?
+            .stdout)
+        };
+        assert_ne!(decode(&source)?, decode(&flac)?);
+        let audio = Audio {
+            file: String::new(),
+            bytes: source.metadata()?.len(),
+            duration: probe(&source)?,
+            hash: digest(&source)?,
+        };
+        let planned = parts(&audio, &source, true, None)?;
+        let [part] = planned.as_slice() else {
+            panic!("expected one ASR part")
+        };
+        assert_eq!(part.duration(), audio.duration);
+        assert!(part.samples.is_none());
+        assert!(part.kept.is_empty());
+        assert_eq!(digest(&source)?, audio.hash);
         Ok(())
     }
 

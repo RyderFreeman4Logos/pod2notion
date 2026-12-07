@@ -98,3 +98,22 @@ The comparison is limited to these placements and levels. A separate
 coordinator benchmark found that Silero v6.3 with a −52 dBFS guard could
 remove an entire 0.48 s synthetic acknowledgement or a 10.976 s quiet,
 noisy public reference. Its −75 dBFS guard retained the tested inserts.
+
+On the synthetic fixture above, a separate run used Silero v6.3
+(SHA-256 `f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31`)
+with per-channel probability below 0.05, a −75 dBFS peak guard, a 9-second
+minimum window and 1.75-second pads. It removed 4.798375 seconds of labeled
+speech at a gain of 0.00003 in one channel. With the production 8-second
+minimum and 1.5-second pads, the exact-zero policy kept all labeled
+speech and removed 35.184 seconds of digital silence.
+These results describe the fixtures and gains tested.
+
+An exact interval map preserves positions. Converting floating-point
+decoded audio to FLAC can still change sample values. The local round-trip
+test verifies this with a quiet tone next to digital silence. For a file
+that can already be submitted as one part, optional VAD keeps its original
+bytes when FLAC cannot preserve the decoded precision. Preview then reports
+zero removed seconds and zero savings. Input that requires splitting or
+container conversion still follows the existing FLAC path. The provider's
+format list specifies WAV and FLAC containers. IEEE floating-point WAV
+acceptance is unverified. [ElevenLabs input formats](https://elevenlabs.io/docs/overview/capabilities/speech-to-text#which-audio-and-video-formats-are-supported-in-the-api)

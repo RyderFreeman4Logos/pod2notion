@@ -60,10 +60,13 @@ for name, (x, truth) in cases.items():
         "legacy_near_digital_-120dBFS": peak > .000001,
         "exact_zero_all_channels": peak > 0,
     }
+    guarded = "silero_any_channel_0.05+peak_-75dBFS"
+    keep[guarded] = (channel >= .05) | (peak > 10 ** (-75 / 20))
     for label, active in keep.items():
+        minimum, pad = (9, 1.75) if label == guarded else (8, 1.5)
         cuts = np.zeros(len(x), dtype=bool)
         indices = np.flatnonzero(np.diff(np.r_[True,active,True]))
         for a,b in indices.reshape(-1,2):
-            if (b-a)*width >= 8*rate:
-                cuts[a*width+int(1.5*rate):b*width-int(1.5*rate)] = True
+            if (b-a)*width >= minimum*rate:
+                cuts[a*width+int(pad*rate):b*width-int(pad*rate)] = True
         print(f'{name}, {label}, {np.count_nonzero(cuts & truth)/rate:.6f}, {np.count_nonzero(cuts)/rate:.6f}')
