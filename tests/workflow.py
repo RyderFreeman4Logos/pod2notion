@@ -34,6 +34,89 @@ class Workflow(unittest.TestCase):
     def episode(self):
         return next((self.root / ".local/share/pod2notion/episodes").iterdir())
 
+    def test_strict_edge_verification_and_cached_resume(self):
+        import hashlib
+        import time
+
+        for tool in ("hymt", "md2audio"):
+            (self.bin/tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+
+        def calls():
+            return [json.loads(row) for row in (self.root/"calls").read_text().splitlines()]
+
+        args = (URL, "--no-notion", "--translate", "zh", "--audio", "--single-voice")
+        ordinary = self.root / self.call(*args).stdout.strip()
+        old_bytes = ordinary.read_bytes()
+        translation = self.episode/"r1/translations/zh/t1/transcript.md"
+        old_translation = translation.read_bytes()
+        config = self.root/"verification.toml"
+        config.write_text("free_account_confirmed=true\n")
+        opts = (*args, "--verify-edge", "--verification-config", config)
+        control = self.root/"edge-mock-status"
+        deadline = int(time.time()) + 900
+        control.write_text(json.dumps(dict(status="deferred", resume_after_unix=deadline + .5)))
+        offset = len(calls())
+        result = self.call(*opts, success=False)
+        self.assertEqual(result.returncode, 4)
+        self.assertIn(f"Unix time {deadline + 1}", result.stderr)
+        self.assertNotIn("PRIVATE_ASR_DIFF", result.stderr)
+        self.assertEqual([row[1] for row in calls()[offset:]], ["capabilities", "synth"])
+        request, = self.episode.glob("r1/translations/zh/t1/edge-verified-*/request.json")
+        resume = ("resume-edge-verification", request)
+        cache = request.parent
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+        report = cache/"verification-report.json"
+        deferred = report.read_bytes()
+        self.assertFalse((cache/"verified.mp3").exists())
+        self.assertEqual(self.call(*resume, success=False).returncode, 4)
+        self.assertEqual(len(calls()), offset + 2)
+
+        control.unlink()
+        result = self.call(*resume, "--verify-offline")
+        verified = self.root / result.stdout.strip()
+        self.assertIn(".audio-edge-verified-", verified.name)
+        self.assertIn("1/1 segments ASR-consistent. Recorded ASR uploads 0", result.stderr)
+        self.assertEqual(ordinary.read_bytes(), old_bytes)
+        self.assertEqual(translation.read_bytes(), old_translation)
+        self.assertEqual(next(cache.glob("report-*.json")).read_bytes(), deferred)
+        data = json.loads(report.read_text())
+        self.assertEqual(data["input_file_sha256"], hashlib.sha256((cache/"speech.md").read_bytes()).hexdigest())
+        self.assertEqual(data["output"]["sha256"], hashlib.sha256(verified.read_bytes()).hexdigest())
+
+        offset = len(calls())
+        self.assertEqual(self.root / self.call(*resume).stdout.strip(), verified)
+        self.assertEqual([row[:2] for row in calls()[offset:]], [
+            ["md2audio", "capabilities"], ["md2audio", "verify-report"],
+        ])
+        for path in (cache/"speech.md", cache/"verified.mp3", report, verified):
+            with self.subTest(path=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(saved + b"tampered")
+                self.call(*resume, success=False)
+                self.assertEqual(path.read_bytes(), saved + b"tampered")
+                path.write_bytes(saved)
+        (self.root/"edge-wrong-result").touch()
+        self.assertIn("result bindings", self.call(*resume, success=False).stderr)
+        (self.root/"edge-wrong-result").unlink()
+        (self.root/"edge-wrong-policy").touch()
+        self.assertIn("required report schema and policy", self.call(*resume, success=False).stderr)
+        self.assertTrue(all(row[:2] in (["md2audio", "capabilities"], ["md2audio", "verify-report"])
+                            for row in calls()[offset:]))
+
+    def test_strict_edge_requires_offline_validator(self):
+        for tool in ("hymt", "md2audio"):
+            (self.bin/tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        config = self.root/"verification.toml"
+        config.touch()
+        args = (URL, "--no-notion", "--translate", "zh", "--audio", "--verify-edge",
+                "--verification-config", config)
+        (self.root/"reject-edge-validator").touch()
+        result = self.call(*args, "--verify-offline", success=False)
+        self.assertIn("verify-report rejected", result.stderr)
+        self.assertFalse(list(self.root.glob("*.mp3")))
+        self.assertFalse(list(self.episode.rglob("verified-report.sha256.json")))
+        self.assertEqual(self.count_asr(), 1)
+
     def test_local_audio_snapshot_and_offline_preview(self):
         original = self.root / "My audio.WAV"
         original.write_bytes(b"local source audio")

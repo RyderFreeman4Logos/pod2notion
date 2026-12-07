@@ -51,6 +51,7 @@ model = "scribe_v3"
 # single_voice = false
 # local_tts = false             # true requires single_voice and a numeric voice, default 0
 # volume = "1.50"               # local_tts only
+# edge_verification_config = "/private/md2audio-verification.toml" # enable explicit /pod --verify-edge
 # Use "workspace" for private top-level pages with a compatible Notion connection.
 # notion_parent = "page:YOUR_PRIVATE_PARENT_UUID"
 # max_queued = 8

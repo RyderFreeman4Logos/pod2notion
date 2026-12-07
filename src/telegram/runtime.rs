@@ -46,12 +46,14 @@ impl Runtime {
     }
 
     pub(super) fn reload(&mut self) {
-        if let Err(e) = fs::read_to_string(&self.path)
-            .context("reading Telegram configuration")
-            .and_then(|text| self.apply(&text))
-        {
+        if let Err(e) = self.try_reload() {
             eprintln!("Telegram config reload failed; keeping previous settings: {e:#}");
         }
+    }
+
+    pub(super) fn try_reload(&mut self) -> Result<()> {
+        let text = fs::read_to_string(&self.path).context("reading Telegram configuration")?;
+        self.apply(&text)
     }
 
     fn apply(&mut self, text: &str) -> Result<()> {

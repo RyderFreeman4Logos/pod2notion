@@ -14,6 +14,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, SystemTime},
 };
+use store::sha256;
 
 #[derive(Clone, Copy, Default, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -232,12 +233,6 @@ struct SynthesisSegment<'a> {
     text: String,
     reference: Reference<'a>,
     source: Interval,
-}
-
-fn sha256(path: &Path) -> Result<String> {
-    let mut sum = Sha256::new();
-    io::copy(&mut fs::File::open(path)?, &mut sum)?;
-    Ok(format!("{:x}", sum.finalize()))
 }
 
 fn source_ranges(

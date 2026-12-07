@@ -72,6 +72,16 @@ enum Action {
         #[command(flatten)]
         run: Run,
     },
+    /// Resume a saved strict Edge job. Authorizes upload of generated candidates unless offline.
+    ResumeEdgeVerification {
+        /// request.json printed when strict Edge verification starts
+        request: PathBuf,
+        #[arg(short = 'o', long, default_value = ".")]
+        output_dir: PathBuf,
+        /// Use only saved verification evidence
+        #[arg(long)]
+        verify_offline: bool,
+    },
     /// Export directly from saved provider JSON without external tools
     Render {
         episode: String,
@@ -402,6 +412,15 @@ pub(crate) trait StageEvents {
         translation: Option<&str>,
     ) -> Result<()>;
     fn casting(&mut self, _: Option<edition::Baseline>) -> Result<()> {
+        Ok(())
+    }
+    fn edge_verification(&mut self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+    fn authorize_edge_upload(&mut self, _: &Path) -> Result<()> {
+        Ok(())
+    }
+    fn edge_verified(&mut self, _: &str) -> Result<()> {
         Ok(())
     }
     /// Estimate approval using episode duration and the audio still requiring new submissions.
@@ -799,22 +818,36 @@ fn process_stages(
             Some(t) => t,
             None => export(&ep, &dir, id, &r.export)?,
         };
-        match notion::Notion::connect() {
-            Ok(n) => {
-                let target = parent.as_deref().unwrap_or("workspace");
-                save(&ep.join("destination.json"), &target)?;
-                result = notion::publish(&n, &dir, target, id, &t)?;
-            }
-            Err(e) if e.is::<notion::Unavailable>() && parent.is_none() && !r.republish => {
-                eprintln!("{e}; exported locally")
-            }
-            Err(e) => return Err(e),
+        if let Some(url) = publish_transcript(&ep, &dir, id, &t, parent.as_deref(), r.republish)? {
+            result = url;
         }
     }
     if !defer_publication && cfg.retain_audio == Some(false) {
         remove_source_audio(&ep, false)?;
     }
     Ok(if r.export.stdout { document } else { result })
+}
+
+fn publish_transcript(
+    ep: &Path,
+    dir: &Path,
+    id: &str,
+    transcript: &Transcript,
+    parent: Option<&str>,
+    republish: bool,
+) -> Result<Option<String>> {
+    match notion::Notion::connect() {
+        Ok(n) => {
+            let target = parent.unwrap_or("workspace");
+            save(&ep.join("destination.json"), &target)?;
+            Ok(Some(notion::publish(&n, dir, target, id, transcript)?))
+        }
+        Err(e) if e.is::<notion::Unavailable>() && parent.is_none() && !republish => {
+            eprintln!("{e}; exported locally");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Remove the downloaded file while holding the episode lock, retaining the receipt for replay.
@@ -916,6 +949,10 @@ fn run() -> Result<()> {
             run,
             recover_only,
         } => {
+            ensure!(
+                !run.edition.verify_edge(),
+                "use resume-edge-verification with the saved request.json"
+            );
             if recover_only {
                 let ep = episode(&root, &id)?;
                 let _lock = lock(&ep)?;
@@ -929,6 +966,18 @@ fn run() -> Result<()> {
                 );
             }
             process(&root, &id, &run, &cfg)
+        }
+        Action::ResumeEdgeVerification {
+            request,
+            output_dir,
+            verify_offline,
+        } => {
+            let request = edition::verification::Request::load(&root, &request)?;
+            let _lock = lock(&request.episode_dir)?;
+            fs::create_dir_all(&output_dir)?;
+            let verified = request.run(&output_dir, verify_offline, &mut Stages::default())?;
+            println!("{}", verified.path.display());
+            Ok(())
         }
         Action::Render {
             episode: id,
@@ -1101,7 +1150,10 @@ fn main() -> std::process::ExitCode {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("pod2notion: {e:#}");
-            std::process::ExitCode::FAILURE
+            e.downcast_ref::<edition::verification::Failure>()
+                .map_or(std::process::ExitCode::FAILURE, |failure| {
+                    failure.code.into()
+                })
         }
     }
 }
