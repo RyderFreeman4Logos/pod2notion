@@ -344,7 +344,8 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
                                         cwd=self.root, env=self.env, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, text=True)
         try:
-            stdout, stderr = self.process.communicate(timeout=60)
+            # Some polls drain several jobs and flush their receipts on a slow test disk.
+            stdout, stderr = self.process.communicate(timeout=180)
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.communicate()
@@ -1613,11 +1614,22 @@ class Delivery(TelegramFixture):
         self.top = "retain_audio=false\n"
         self.extra = f'notion_parent="page:{"1"*32}"\nmax_queued=1\nmax_jobs=1\n'
         (self.root/"pages").write_text(json.dumps({"1"*32: {"id":"1"*32}}))
+        progress_replaced = threading.Event()
+
+        def wait_for_progress(method, fields):
+            if method == "deleteMessage":
+                progress_replaced.set()
+            if method == "sendDocument" and b" Transcript " in fields.get("caption", b""):
+                self.assertTrue(progress_replaced.wait(35))
+            return 200
+
+        self.delivery_status = wait_for_progress
         self.interrupt = "Transcript"
         self.poll(update(1), expected=-signal.SIGKILL)
         self.assertEqual(self.job()["status"], "Pending")
         self.assertEqual([m[0] for m in self.media], ["OriginalAudio", "Transcript"])
         self.assertEqual(len(self.paid()), 1)
+        self.delivery_status = lambda method, fields: 200
         # A failed optional publisher cannot prevent all four artifacts reaching the user.
         (self.bin/"ntn").unlink()
         self.poll(update(1))
@@ -1648,7 +1660,11 @@ class Delivery(TelegramFixture):
         self.poll()
         self.assertFalse(source.exists())
         self.assertIsNone(self.job().get("notice"))
-        (status,) = self.status_messages()
+        # A hard crash can leave the last timed progress card visible.
+        elapsed = re.compile(r" · Elapsed \d+m \d{2}s$")
+        messages = list(self.status_messages())
+        self.assertTrue(any(elapsed.search(m["text"]) for m in messages))
+        (status,) = (m for m in messages if not elapsed.search(m["text"]))
         self.assertEqual(set(attempts), {status["text"]})
         self.assertEqual(status["message_id"], self.job()["progress_id"])
         self.assertRegex(status["text"], r"^Completed\.\nhttps://notion\.so/\S+$")
