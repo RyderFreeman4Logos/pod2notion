@@ -5,9 +5,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 #[derive(Clone, Copy, Default, Serialize, ValueEnum)]
@@ -57,6 +58,14 @@ struct Word {
     channel: Option<u64>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct WireReference {
+    audio_path: String,
+    sha256: String,
+    frames: u64,
+    codec: String,
+}
+
 #[derive(Serialize)]
 struct Chunk {
     id: String,
@@ -67,6 +76,7 @@ struct Chunk {
     warnings: Vec<&'static str>,
     audio_path: String,
     sha256: String,
+    wire: Option<WireReference>,
 }
 
 #[derive(Serialize)]
@@ -84,6 +94,7 @@ struct Evidence<'a> {
     sample_rate: u32,
     channels: u32,
     sample_format: &'a str,
+    channel_layout: Option<&'a str>,
     chunks: &'a [Chunk],
 }
 
@@ -326,6 +337,12 @@ fn chunk_words(
         {
             warnings.push("overlapping non-speech event");
         }
+        let mut channel = words.iter().filter_map(|word| word.channel);
+        if let Some(first) = channel.next()
+            && channel.any(|value| value != first)
+        {
+            warnings.push("multiple source channels");
+        }
         let duration = end_sample - start_sample;
         if duration < rate * 3 {
             warnings.push("reference shorter than 3 seconds");
@@ -344,6 +361,7 @@ fn chunk_words(
             warnings,
             audio_path,
             sha256: String::new(),
+            wire: None,
         });
     }
     for i in 1..chunks.len() {
@@ -365,16 +383,146 @@ fn chunk_words(
     Ok((chunks, segments))
 }
 
-fn wave_codec(sample_fmt: &str) -> Result<&'static str> {
-    match sample_fmt.trim_end_matches('p') {
-        "u8" => Ok("pcm_u8"),
-        "s16" => Ok("pcm_s16le"),
-        "s32" => Ok("pcm_s32le"),
-        "s64" => Ok("pcm_s64le"),
-        "flt" => Ok("pcm_f32le"),
-        "dbl" => Ok("pcm_f64le"),
-        _ => anyhow::bail!("unsupported native decoded sample format for lossless reference"),
+struct NativePcm {
+    file: fs::File,
+    codec: &'static str,
+    raw: &'static str,
+    frame_bytes: u64,
+}
+
+impl NativePcm {
+    fn decode(dir: &Path, source: &Path, format: &media::Stream, frames: u64) -> Result<Self> {
+        let (codec, raw, width) = match format.sample_format.trim_end_matches('p') {
+            "u8" => ("pcm_u8", "u8", 1),
+            "s16" => ("pcm_s16le", "s16le", 2),
+            "s32" => ("pcm_s32le", "s32le", 4),
+            "flt" => ("pcm_f32le", "f32le", 4),
+            "dbl" => ("pcm_f64le", "f64le", 8),
+            _ => anyhow::bail!("unsupported native decoded sample format for lossless reference"),
+        };
+        let file = tempfile::tempfile_in(dir)?;
+        store::checked(
+            media::audio_input("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-xerror", "-y", "-i"])
+                .arg(source)
+                .args(["-map", "0:a:0", "-c:a", codec, "-f", raw])
+                .arg("pipe:1")
+                .stdout(Stdio::from(file.try_clone()?)),
+        )?;
+        let frame_bytes = u64::from(format.channels) * width;
+        ensure!(
+            file.metadata()?.len()
+                == frames
+                    .checked_mul(frame_bytes)
+                    .context("PCM spool size overflow")?,
+            "native PCM spool disagrees with the source timeline"
+        );
+        Ok(Self {
+            file,
+            codec,
+            raw,
+            frame_bytes,
+        })
     }
+
+    fn cut(
+        &mut self,
+        dir: &Path,
+        format: &media::Stream,
+        chunk: &Chunk,
+        output: &Path,
+    ) -> Result<()> {
+        let mut clip = tempfile::NamedTempFile::new_in(dir)?;
+        self.file
+            .seek(SeekFrom::Start(chunk.start_sample * self.frame_bytes))?;
+        let bytes = (chunk.end_sample - chunk.start_sample) * self.frame_bytes;
+        ensure!(
+            io::copy(&mut self.file.by_ref().take(bytes), clip.as_file_mut())? == bytes,
+            "native PCM spool ended before the requested interval"
+        );
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-xerror",
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            self.raw,
+        ])
+        .args([
+            "-sample_rate",
+            &format.rate.to_string(),
+            "-ac",
+            &format.channels.to_string(),
+        ]);
+        if let Some(layout) = &format.channel_layout {
+            cmd.args(["-channel_layout", layout]);
+        }
+        store::checked(
+            cmd.arg("-i")
+                .arg(clip.path())
+                .args(["-c:a", self.codec, "-f", "wav"])
+                .arg(output),
+        )?;
+        Ok(())
+    }
+}
+
+fn verify_wave(
+    path: &Path,
+    source: &media::Stream,
+    sample_format: &str,
+    frames: u64,
+) -> Result<()> {
+    let actual = media::stream(path)?;
+    ensure!(
+        actual.rate == source.rate
+            && actual.channels == source.channels
+            && actual.sample_format == sample_format
+            && (actual.channel_layout == source.channel_layout
+                || (source.channels <= 2
+                    && [
+                        source.channel_layout.as_deref(),
+                        actual.channel_layout.as_deref()
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .all(|layout| layout
+                        == if source.channels == 1 {
+                            "mono"
+                        } else {
+                            "stereo"
+                        })))
+            && media::sample_count(path)? == frames,
+        "reference format or frame count differs from the source interval"
+    );
+    Ok(())
+}
+
+fn install_reference(candidate: tempfile::NamedTempFile, target: &Path) -> Result<String> {
+    let hash = sha256(candidate.path())?;
+    if target.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(target)?.is_file() && sha256(target)? == hash,
+            "cached reference checksum mismatch"
+        );
+    } else {
+        candidate.as_file().sync_all()?;
+        candidate.persist_noclobber(target)?;
+    }
+    Ok(hash)
+}
+
+fn verified_digest(bundle: &Path, relative: &str, digest: &str) -> Result<()> {
+    let path = bundle.join(relative);
+    ensure!(
+        fs::symlink_metadata(&path)?.is_file() && sha256(&path)? == digest,
+        "saved reference checksum mismatch"
+    );
+    Ok(())
 }
 
 fn prepare(
@@ -382,6 +530,7 @@ fn prepare(
     source: &Path,
     audio: &media::Audio,
     format: &media::Stream,
+    samples: u64,
     chunks: &mut [Chunk],
     manifest: &Path,
 ) -> Result<()> {
@@ -391,13 +540,33 @@ fn prepare(
         references.canonicalize()? == bundle.canonicalize()?.join("references"),
         "reference directory outside bundle"
     );
-    let codec = wave_codec(&format.sample_format)?;
     let saved: Option<serde_json::Value> = manifest
         .try_exists()?
         .then(|| store::read(manifest))
         .transpose()?;
+    let mut spool = if saved.is_none() {
+        Some(NativePcm::decode(bundle, source, format, samples)?)
+    } else {
+        None
+    };
+    let wire_supported = (8_000..=48_000).contains(&format.rate)
+        && (1..=2).contains(&format.channels)
+        && format.channel_layout.as_deref().is_none_or(|layout| {
+            layout
+                == if format.channels == 1 {
+                    "mono"
+                } else {
+                    "stereo"
+                }
+        });
+    let native_format = format.sample_format.trim_end_matches('p');
     for (index, chunk) in chunks.iter_mut().enumerate() {
-        let target = bundle.join(&chunk.audio_path);
+        let frames = chunk.end_sample - chunk.start_sample;
+        let wire_path = if native_format == "s16" {
+            chunk.audio_path.clone()
+        } else {
+            format!("references/{}.pcm16.wav", chunk.id)
+        };
         if let Some(evidence) = &saved {
             let item = &evidence["chunks"][index];
             let digest = item["sha256"]
@@ -407,40 +576,67 @@ fn prepare(
                 item["id"] == chunk.id
                     && item["audio_path"] == chunk.audio_path
                     && item["start_sample"].as_u64() == Some(chunk.start_sample)
-                    && item["end_sample"].as_u64() == Some(chunk.end_sample)
-                    && fs::symlink_metadata(&target)?.is_file()
-                    && sha256(&target)? == digest,
+                    && item["end_sample"].as_u64() == Some(chunk.end_sample),
                 "saved reference evidence differs for {}",
                 chunk.id
             );
+            verified_digest(bundle, &chunk.audio_path, digest)?;
             chunk.sha256 = digest.to_owned();
+            if wire_supported {
+                let wire: WireReference = serde_json::from_value(item["wire"].clone())?;
+                ensure!(
+                    wire.audio_path == wire_path
+                        && wire.codec == "pcm_s16le"
+                        && wire.frames == frames,
+                    "saved PCM16 reference evidence differs for {}",
+                    chunk.id
+                );
+                verified_digest(bundle, &wire_path, &wire.sha256)?;
+                chunk.wire = Some(wire);
+            }
             continue;
         }
         let candidate = tempfile::NamedTempFile::new_in(&references)?;
-        media::slice_samples(
-            source,
+        spool.as_mut().context("missing native PCM spool")?.cut(
+            &references,
+            format,
+            chunk,
             candidate.path(),
-            [chunk.start_sample, chunk.end_sample],
-            codec,
-            "wav",
         )?;
-        ensure!(
-            media::sample_count(candidate.path())? == chunk.end_sample - chunk.start_sample,
-            "reference sample count differs for {}",
-            chunk.id
-        );
-        let hash = sha256(candidate.path())?;
-        if target.try_exists()? {
-            ensure!(
-                fs::symlink_metadata(&target)?.is_file() && sha256(&target)? == hash,
-                "cached reference differs for {}",
-                chunk.id
-            );
-        } else {
-            candidate.as_file().sync_all()?;
-            candidate.persist_noclobber(&target)?;
+        verify_wave(candidate.path(), format, native_format, frames)?;
+        let target = bundle.join(&chunk.audio_path);
+        chunk.sha256 = install_reference(candidate, &target)?;
+        if wire_supported {
+            let sha256 = if native_format == "s16" {
+                chunk.sha256.clone()
+            } else {
+                let candidate = tempfile::NamedTempFile::new_in(&references)?;
+                store::checked(
+                    media::audio_input("ffmpeg")
+                        .args(["-nostdin", "-v", "error", "-xerror", "-y", "-i"])
+                        .arg(&target)
+                        .args([
+                            "-map",
+                            "0:a:0",
+                            "-map_metadata",
+                            "-1",
+                            "-c:a",
+                            "pcm_s16le",
+                            "-f",
+                            "wav",
+                        ])
+                        .arg(candidate.path()),
+                )?;
+                verify_wave(candidate.path(), format, "s16", frames)?;
+                install_reference(candidate, &bundle.join(&wire_path))?
+            };
+            chunk.wire = Some(WireReference {
+                audio_path: wire_path,
+                sha256,
+                frames,
+                codec: "pcm_s16le".into(),
+            });
         }
-        chunk.sha256 = hash;
     }
     fs::File::open(&references)?.sync_all()?;
     ensure!(
@@ -601,7 +797,7 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
         .collect::<Result<Vec<_>>>()?;
     let (mut chunks, segments) = chunk_words(&parts, &maps, format.rate, &quiet)?;
     let segments_fingerprint = render::fingerprint(&segments)?;
-    let settings = ("source-pause-v1", &asr_fingerprint, &opt.authorization_ref);
+    let settings = ("source-pause-v2", &asr_fingerprint, &opt.authorization_ref);
     let key = store::hash(&serde_json::to_vec(&settings)?);
     let bundle = rev.join("dubbing").join(&key);
     let _bundle_lock = store::lock(&bundle)?;
@@ -619,7 +815,15 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
     let target = opt.target.code();
     let review_variant = store::hash(&serde_json::to_vec(&(target, opt.mode, &icl_chunks))?);
     let manifest = bundle.join(format!("source-evidence-{review_variant}.json"));
-    prepare(&bundle, &source, &audio, &format, &mut chunks, &manifest)?;
+    prepare(
+        &bundle,
+        &source,
+        &audio,
+        &format,
+        samples,
+        &mut chunks,
+        &manifest,
+    )?;
     let evidence = Evidence {
         schema: settings.0,
         episode: id,
@@ -634,6 +838,7 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
         sample_rate: format.rate,
         channels: format.channels,
         sample_format: &format.sample_format,
+        channel_layout: format.channel_layout.as_deref(),
         chunks: &chunks,
     };
     let bytes = serde_json::to_vec_pretty(&evidence)?;
@@ -655,12 +860,6 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
         "approval does not match current reference evidence"
     );
     let rate = u64::from(format.rate);
-    ensure!(
-        (8_000..=48_000).contains(&rate)
-            && (1..=2).contains(&format.channels)
-            && matches!(format.sample_format.as_str(), "s16" | "s16p"),
-        "the current synthesis profile requires mono/stereo native PCM16 at 8–48 kHz; the lossless reference export is available"
-    );
     let proven_language = |part: usize| match parts[part]
         .0
         .language_code
@@ -684,12 +883,15 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
         } else {
             opt.mode
         };
+        let wire = chunk.wire.as_ref().context(
+            "synthesis requires conventional mono/stereo at 8–48 kHz; the native reference is available for review",
+        )?;
         records.push(SynthesisSegment {
             id: &chunk.id,
             text: String::new(),
             reference: Reference {
-                audio_path: &chunk.audio_path,
-                sha256: &chunk.sha256,
+                audio_path: &wire.audio_path,
+                sha256: &wire.sha256,
                 mode,
                 source_language: proven_language(chunk.words[0].part),
                 text: matches!(mode, Mode::Icl).then_some(chunk.text.as_str()),
@@ -741,35 +943,105 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
         )?;
         (path, digest)
     };
-    if let Some(config) = &opt.provider_config {
-        let staging = tempfile::tempdir_in(&bundle)?;
-        let output = staging.path().join("audio.mp3");
-        store::checked(
-            Command::new("md2audio")
-                .env_remove("ELEVENLABS_API_KEY")
-                .args(["synth", "--segment-plan"])
-                .arg(&path)
-                .arg("--provider-config")
-                .arg(config)
-                .arg("-o")
-                .arg(&output),
-        )?;
-        media::probe(&output).context("md2audio returned no verified audio")?;
-        let output_hash = store::digest(&output)?;
-        let final_path = bundle.join(format!("{target}.synthetic-dub-{digest}-{output_hash}.mp3"));
-        if final_path.try_exists()? {
-            ensure!(
-                store::digest(&final_path)? == output_hash,
-                "cached dubbed audio checksum mismatch"
-            );
-        } else {
-            fs::File::open(&output)?.sync_all()?;
-            fs::hard_link(&output, &final_path)?;
-            fs::File::open(&bundle)?.sync_all()?;
-        }
-        return Ok(final_path);
+    match &opt.provider_config {
+        Some(config) => synthesize(
+            &bundle,
+            target,
+            &path,
+            &digest,
+            &ProviderConfig::read(config)?,
+        ),
+        None => Ok(path),
     }
-    Ok(path)
+}
+
+pub(crate) struct ProviderConfig {
+    bytes: Vec<u8>,
+    pub(crate) sha256: String,
+}
+
+impl ProviderConfig {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).context("reading the selected provider configuration")?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        Ok(Self { bytes, sha256 })
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct SynthesisReceipt {
+    plan_blake3: String,
+    provider_config_sha256: String,
+    audio_blake3: String,
+}
+
+pub(crate) fn synthesize(
+    bundle: &Path,
+    target: &str,
+    path: &Path,
+    digest: &str,
+    config: &ProviderConfig,
+) -> Result<PathBuf> {
+    let variant = store::hash(&serde_json::to_vec(&(digest, &config.sha256))?);
+    let receipt = bundle.join(format!("synthesized-{variant}.json"));
+    let output_path =
+        |hash: &str| bundle.join(format!("{target}.synthetic-dub-{variant}-{hash}.mp3"));
+    if receipt.try_exists()? {
+        let saved: SynthesisReceipt = store::read(&receipt)?;
+        ensure!(
+            saved.plan_blake3 == digest
+                && saved.provider_config_sha256 == config.sha256
+                && saved.audio_blake3.len() == 64
+                && saved
+                    .audio_blake3
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "saved dubbed edition identity differs"
+        );
+        let path = output_path(&saved.audio_blake3);
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file() && store::digest(&path)? == saved.audio_blake3,
+            "cached dubbed audio checksum mismatch"
+        );
+        return Ok(path);
+    }
+    let staging = tempfile::tempdir_in(bundle)?;
+    let config_path = staging.path().join("provider.toml");
+    fs::write(&config_path, &config.bytes)?;
+    let output = staging.path().join("audio.mp3");
+    store::checked(
+        Command::new("md2audio")
+            .env_remove("ELEVENLABS_API_KEY")
+            .args(["synth", "--segment-plan"])
+            .arg(path)
+            .arg("--provider-config")
+            .arg(config_path)
+            .arg("-o")
+            .arg(&output),
+    )?;
+    media::probe(&output).context("md2audio returned no verified audio")?;
+    let audio_blake3 = store::digest(&output)?;
+    let final_path = output_path(&audio_blake3);
+    if final_path.try_exists()? {
+        ensure!(
+            fs::symlink_metadata(&final_path)?.is_file()
+                && store::digest(&final_path)? == audio_blake3,
+            "cached dubbed audio checksum mismatch"
+        );
+    } else {
+        fs::File::open(&output)?.sync_all()?;
+        fs::hard_link(&output, &final_path)?;
+        fs::File::open(bundle)?.sync_all()?;
+    }
+    store::save(
+        &receipt,
+        &SynthesisReceipt {
+            plan_blake3: digest.to_owned(),
+            provider_config_sha256: config.sha256.clone(),
+            audio_blake3,
+        },
+    )?;
+    Ok(final_path)
 }
 
 #[cfg(test)]

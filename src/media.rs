@@ -515,6 +515,7 @@ pub(crate) struct Stream {
     pub rate: u32,
     pub channels: u32,
     pub sample_format: String,
+    pub channel_layout: Option<String>,
 }
 
 pub(crate) fn stream(source: &Path) -> Result<Stream> {
@@ -526,7 +527,7 @@ pub(crate) fn stream(source: &Path) -> Result<Stream> {
                 "-select_streams",
                 "a:0",
                 "-show_entries",
-                "stream=sample_rate,channels,sample_fmt",
+                "stream=sample_rate,channels,sample_fmt,channel_layout",
                 "-of",
                 "json",
             ])
@@ -552,6 +553,7 @@ pub(crate) fn stream(source: &Path) -> Result<Stream> {
             .as_str()
             .context("missing sample format")?
             .into(),
+        channel_layout: stream["channel_layout"].as_str().map(str::to_owned),
     })
 }
 

@@ -110,6 +110,14 @@ class Workflow(unittest.TestCase):
         self.assertFalse(list(manifest.parent.glob("*.mp3")))
         result = Path(self.call(*approved, "--provider-config", provider).stdout.strip())
         self.assertEqual(result.read_bytes(), (self.root / "tts.mp3").read_bytes())
+        (self.root / "lose-dubbing").touch()
+        self.assertEqual(Path(self.call(*approved, "--provider-config", provider).stdout.strip()), result)
+        self.assertTrue((self.root / "lose-dubbing").exists())
+        provider.write_text("# changed provider configuration")
+        self.call(*approved, "--provider-config", provider, success=False)
+        variant = Path(self.call(*approved, "--provider-config", provider).stdout.strip())
+        self.assertNotEqual(variant, result)
+        self.assertEqual(variant.read_bytes(), result.read_bytes())
         self.assertEqual(len((self.root / "hymt-inputs").read_text().splitlines()), 2)
         self.assertEqual((original.read_bytes(), raw.read_bytes()), retained)
         self.assertEqual(self.count_asr(), 1)
@@ -121,6 +129,64 @@ class Workflow(unittest.TestCase):
         evidence2 = json.loads(Path(self.call(*dub).stdout.strip()).read_text())
         self.assertEqual([c["sha256"] for c in evidence["chunks"]], [c["sha256"] for c in evidence2["chunks"]])
         self.assertEqual((original.read_bytes(), raw.read_bytes()), retained)
+
+    def test_dubbing_review_attests_native_aac_and_opus_and_exact_pcm16_wire(self):
+        import hashlib
+        import shutil
+
+        ffmpeg = shutil.which("ffmpeg")
+        for name in ("ffmpeg", "ffprobe"):
+            (self.bin / name).unlink()
+            (self.bin / name).symlink_to(shutil.which(name))
+        (self.bin / "hymt").symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        word = dict(text="Authorized synthetic audio.", start=1.123, end=4.456, type="word")
+        (self.root / "dubbing-asr.json").write_text(json.dumps({"text": word["text"], "words": [word]}))
+
+        def decode(source, codec, container):
+            return subprocess.check_output([ffmpeg, "-v", "error", "-i", source,
+                "-map", "0:a:0", "-c:a", codec, "-f", container, "pipe:1"])
+
+        for ext, codec, rate in (("m4a", "aac", 24000), ("webm", "libopus", 48000)):
+            with self.subTest(codec=codec):
+                source = self.root / f"source.{ext}"
+                data = self.root / ext
+                signal = f"aevalsrc=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*550*t):s={rate}:d=6"
+                subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", signal,
+                    "-c:a", codec, source], check=True)
+                original = source.read_bytes()
+                self.call("--data-dir", data, "ingest", "--audio-file", source, "--no-notion")
+                ep = next((data / "episodes").iterdir())
+                args = ("--data-dir", data, "dub", ep.name, "--target", "en",
+                        "--authorization-ref", "synthetic-codec-fixture")
+                manifest = Path(self.call(*args).stdout.strip())
+                review = hashlib.sha256(manifest.read_bytes()).hexdigest()
+                evidence = json.loads(manifest.read_text())
+                chunk, = evidence["chunks"]
+                wire = chunk["wire"]
+                native_path = manifest.parent / chunk["audio_path"]
+                wire_path = manifest.parent / wire["audio_path"]
+                self.assertNotEqual(native_path, wire_path)
+                start, end = (round(word[k] * rate) for k in ("start", "end"))
+                self.assertEqual((chunk["start_sample"], chunk["end_sample"], wire["frames"]),
+                                 (start, end, end - start))
+                self.assertEqual((evidence["sample_rate"], evidence["channels"]), (rate, 2))
+                self.assertEqual(wire["codec"], "pcm_s16le")
+                self.assertEqual(decode(native_path, "pcm_f32le", "f32le"),
+                                 decode(source, "pcm_f32le", "f32le")[start * 8:end * 8])
+                self.assertEqual(decode(wire_path, "pcm_s16le", "s16le"),
+                                 decode(source, "pcm_s16le", "s16le")[start * 4:end * 4])
+                for path, digest in ((native_path, chunk["sha256"]), (wire_path, wire["sha256"])):
+                    self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+                approved = (*args, "--approve-review", review)
+                plan = json.loads(Path(self.call(*approved).stdout.strip()).read_text())
+                ref = plan["segments"][0]["reference"]
+                self.assertEqual((ref["audio_path"], ref["sha256"]), (wire["audio_path"], wire["sha256"]))
+                with wire_path.open("ab") as out:
+                    out.write(b"edited")
+                self.assertIn("saved reference checksum mismatch", self.call(*approved, success=False).stderr)
+                cached = ep / json.loads((ep / "audio.json").read_text())["file"]
+                self.assertEqual(cached.read_bytes(), original)
+        self.assertEqual(self.count_asr(), 2)
 
     def test_native_settings_validate_and_preserve_legacy_replay(self):
         self.call(URL, "--no-notion")
