@@ -117,6 +117,16 @@ if tool == "yt-dlp":
 if tool == "ffprobe":
     reply({"streams": [{"index": 0,"sample_rate":"8000","channels":1}], "format": {"duration": "54001" if (root/"long").exists() else "1400"}})
 if tool == "ffmpeg":
+    if any("Number_of_samples" in arg for arg in args):
+        source = Path(args[args.index("-i") + 1])
+        count = int(source.read_text()) if source.suffix == ".flac" else (54001 if (root/"long").exists() else 1400) * 8000
+        print(f"[Parsed_astats_0 @ fixture] Number of samples: {count}", file=sys.stderr)
+        sys.exit(0)
+    if "-filter:a" in args:
+        import re
+        start, end = map(int, re.search(r"start_sample=(\d+):end_sample=(\d+)", args[args.index("-filter:a") + 1]).groups())
+        Path(args[-1]).write_text(str(end - start))
+        sys.exit(0)
     Path(args[-1]).write_bytes(b"mock flac chunk")
     sys.exit(0)
 if tool == "elevenlabs":

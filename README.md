@@ -174,7 +174,7 @@ pod2notion "$url" --translate zh --audio --single-voice --voice zh-TW-HsiaoChenN
 - `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json`、`transcript.original.md` 以及 SRT/VTT 字幕均为可重建产物，且 `segments.json` 与字幕保留原始细粒度段号和词级时间轴。Markdown 与 Notion 的文首来源信息和文末结束标记同时写入两个指纹：`ASR fingerprint: blake3:...`（基于 `plan.json` 与各分片 `asr.raw.json` 顺序 BLAKE3 校验和计算的不可变来源指纹，可区分不同数据目录或重跑中同为 `r1` 的不同原始转录结果）和 `Segments fingerprint: blake3:...`（基于规范 `segments.json` 计算的派生分段指纹）；切换 `--granular` 与默认紧凑视图不会改变这两个指纹，也不会触发新的 ASR 调用。每个节目使用独占文件锁。
 - 重跑原 URL 会跳过已完成的分片。未知收费状态会停止。若在 ElevenLabs 侧找到了对应转录 ID，使用 `pod2notion URL --recover-id TRANSCRIPTION_ID` 取回第一个待确认分片。核对该 ID 确实属于此段音频。如果必须再次提交，`--retry-unknown` 明确允许该请求再次收费。明确的 4xx 拒绝会保留记录，修正原因后可以恢复。
 - `--retranscribe` 发起新的收费转录并保留旧版本。使用 `render ID --revision 1` 可重放旧版本。编辑之前导出的文件请先另存。单个请求能容纳时尽量整集提交，过长或过大时按原时间切分并独立检查点。跨分片的说话人标有分片号，边界处的同一人需要人工确认。
-- 默认保留所有停顿。`--vad` 启用保守的静音检测，仅裁剪所有声道连续至少 8 秒、低于 −120 dB 的区间，两端各保留 1.5 秒。保留区间写入请求计划，导出的字幕映射回原片时间轴。有底噪的节目可能几乎没有节省。
+- 默认保留所有停顿。`--vad` 仅裁剪解码后所有声道连续至少 8 秒为数字零的区间，两端各保留 1.5 秒。全静音或分析失败时保留音频。请求计划保存原采样率和半开采样范围，字幕映射回原片时间轴。有底噪的节目可能没有节省。可以在配置中设置 `vad = true`，命令行用 `--vad=false` 覆盖该默认值。已生成的请求计划继续使用原设置。
 
 ## Notion
 

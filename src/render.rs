@@ -2324,11 +2324,13 @@ mod tests {
             start: 0.,
             end: 4.9,
             kept: vec![],
+            samples: None,
         };
         let later = crate::media::Part {
             start: 4.9,
             end: 9.9,
             kept: vec![],
+            samples: None,
         };
         let later_words = json!({"text":"後", "words":[{"text":"後","start":0.0,"end":0.5}]});
         let response = json!({"text":source_text,"words":words});
@@ -2372,6 +2374,7 @@ mod tests {
                 start: 0.,
                 end: 40.,
                 kept: vec![],
+                samples: None,
             },
         )])?;
         let without_chapters = BTreeSet::new();
@@ -3018,6 +3021,7 @@ mod tests {
             start: 0.0,
             end: 10.0,
             kept: vec![],
+            samples: None,
         };
         let resp1: Response = serde_json::from_slice(&raw_bytes)?;
         let resp2: Response = serde_json::from_slice(&raw_bytes)?;
@@ -3108,6 +3112,7 @@ mod tests {
                 start: 0.0,
                 end: 10.0,
                 kept: vec![],
+                samples: None,
             },
         )])?;
         let alt_asr_fp = format!("blake3:{}", "2".repeat(64));

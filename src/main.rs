@@ -136,9 +136,9 @@ struct Run {
     contextual_keyterms: keyterms::Options,
     #[arg(long)]
     no_notion: bool,
-    /// Remove only sustained near-digital silence, retaining 1.5 s margins
-    #[arg(long)]
-    vad: bool,
+    /// Preview or remove sustained digital silence, retaining 1.5 s margins
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    vad: Option<bool>,
     #[arg(long, env = "POD2NOTION_PARENT")]
     parent: Option<String>,
     /// Start a new billable ASR revision, retaining the original
@@ -184,6 +184,7 @@ struct Config {
     #[serde(default)]
     asr: asr::Native,
     retain_audio: Option<bool>,
+    vad: Option<bool>,
     keyterms: Option<Vec<String>>,
     #[serde(default)]
     contextual_keyterms: keyterms::Options,
@@ -495,7 +496,7 @@ fn process_stages(
                 && r.language
                     .as_ref()
                     .is_none_or(|s| Some(s) == p.settings.language.as_ref())
-                && (!r.vad || p.settings.vad)
+                && r.vad.is_none_or(|vad| vad == p.settings.vad)
                 && (r.keyterms.is_empty() || r.keyterms == p.settings.keyterms)
                 && r.native_asr.or(&p.settings.native) == p.settings.native
                 && same_context,
@@ -528,7 +529,7 @@ fn process_stages(
             keyterms::select(&meta, &contextual)?
         };
         let settings = Settings {
-            vad: r.vad,
+            vad: r.vad.or(cfg.vad).unwrap_or(false),
             model,
             language: r.language.clone().or(cfg.language.clone()),
             keyterms: origins.iter().map(|origin| origin.term.clone()).collect(),
@@ -550,7 +551,7 @@ fn process_stages(
         let channels = settings.native.multi_channel;
         media::verify_channels(&source, channels)?;
         let p = Plan {
-            parts: media::parts(&audio, &source, r.vad, channels)?,
+            parts: media::parts(&audio, &source, settings.vad, channels)?,
             duration: audio.duration,
             audio_hash: audio.hash,
             settings,
@@ -567,9 +568,31 @@ fn process_stages(
         let rate = cfg.telegram.asr_usd_per_hour;
         #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
         let rate = 0.20;
+        let original_seconds = plan
+            .parts
+            .iter()
+            .find_map(|part| part.samples.as_ref())
+            .map_or(plan.duration, |samples| {
+                samples.source_frames as f64 / f64::from(samples.rate)
+            });
+        let planned_seconds = plan.parts.iter().map(media::Part::duration).sum::<f64>();
+        let planned_billable = plan
+            .parts
+            .iter()
+            .map(|part| plan.settings.billable_seconds(part.duration()))
+            .sum::<f64>();
+        let removed = (original_seconds - planned_seconds).max(0.);
+        let savings = if removed > 0. {
+            (plan.settings.billable_seconds(original_seconds) - planned_billable).max(0.) * rate
+                / 3600.
+        } else {
+            0.
+        };
         return Ok(serde_json::to_string_pretty(&json!({
             "episode": id, "revision": rev_name, "settings": plan.settings,
-            "duration_seconds": plan.duration, "remaining_billable_seconds": seconds,
+            "duration_seconds": plan.duration, "original_audio_seconds": original_seconds, "planned_audio_seconds": planned_seconds,
+            "removed_audio_seconds": removed, "estimated_savings_usd": savings,
+            "remaining_billable_seconds": seconds,
             "remaining_audio_seconds": estimate.audio_seconds,
             "estimated_usd": seconds / 3600. * rate, "base_usd_per_hour": rate,
         }))?);

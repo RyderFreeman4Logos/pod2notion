@@ -1,3 +1,4 @@
+# vad = false # opt in to trimming proven digital silence before ASR
 model = "scribe_v3"
 # language = "en"
 # keyterms = ["mechanistic interpretability"]

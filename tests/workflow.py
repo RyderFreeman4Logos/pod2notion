@@ -246,6 +246,11 @@ class Workflow(unittest.TestCase):
                             f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n")
             tool.chmod(0o700)
         (self.root / "short").touch()
+        preview = json.loads(self.call("ingest", URL, "--vad", "--asr-preview").stdout)
+        self.assertAlmostEqual(preview["removed_audio_seconds"], 9, delta=0.002)
+        self.assertAlmostEqual(preview["estimated_savings_usd"], 9 * 0.20 / 3600, delta=0.000001)
+        self.assertEqual(self.count_asr(), 0)
+        self.assertFalse((self.episode / "revision.json").exists())
         self.call("ingest", URL, "--vad", "--no-notion")
         seen = set()
         for name, *args in map(json.loads, (self.root/"media-calls").read_text().splitlines()):

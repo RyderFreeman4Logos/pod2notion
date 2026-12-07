@@ -72,3 +72,29 @@ For the optional studio row, extract exactly 45.20–52.32 seconds from cached L
 ## Contextual glossary preview on Lex #506
 
 Two offline previews on the exact original cache produced equal shortlists without creating an ASR revision. A seven-entry glossary included the guest name, AI Futures Project, AI 2027, superintelligence, and three distractors: Transformer, neural codec, and interstellar dust. Only the four locally matched terms entered through the glossary. Link fragments seen in the earlier preview were removed before the final shortlist. At the example Scribe rate, the whole-episode preview was USD 0.7334 without terms and USD 0.8801 with terms. Actual spend was zero. This measures candidate selection and estimated cost. The paired ASR test for recognition gains and false insertions remains open in #35.
+
+### Pre-ASR silence policy
+
+Run `python benchmarks/vad.py AUTHORIZED_FIXTURE_DIR SILERO_ONNX` with NumPy,
+ONNX Runtime, and FFmpeg. The directory must contain three authorized
+`references/ref-{1,2,3}.wav` inputs. The December 6 synthetic comparison used
+Silero v6.2 (SHA-256
+`1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`)
+and ONNX Runtime 1.23.2. The script compares cuts on a common 32 ms grid.
+A miss is the duration of nonzero samples from known inserted speech that
+would be removed, including short acknowledgements and stereo cancellation.
+
+| Policy | Clean audio removed | Quiet speech missed | Anti-phase speech missed |
+| --- | ---: | ---: | ---: |
+| Silero mono at 0.50 | 15.704 s | 4.798 s | 4.798 s |
+| Silero per channel at 0.10 | 10.640 s | 4.798 s | 0 s |
+| Silero per channel at 0.10 plus −80 dBFS peak guard | 10.160 s | 4.798 s | 0 s |
+| Exact zero in every channel | 10.160 s | 0 s | 0 s |
+
+The exact-zero policy also missed zero labeled speech in the noisy overlap and
+short-acknowledgement fixtures. It removed no audio from the noisy fixture.
+Production measures native samples and keeps all-silent or unreadable evidence.
+The comparison is limited to these placements and levels. A separate
+coordinator benchmark found that Silero v6.3 with a −52 dBFS guard could
+remove an entire 0.48 s synthetic acknowledgement or a 10.976 s quiet,
+noisy public reference. Its −75 dBFS guard retained the tested inserts.
