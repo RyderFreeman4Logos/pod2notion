@@ -79,6 +79,18 @@ struct Job {
     asr_preview: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     no_preset: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verify_edge: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_request: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_resume_after: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verification_resend: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    verification_sibling: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     edition: Option<crate::edition::Edition>,
     update: i64,
@@ -285,6 +297,14 @@ fn message_topic(msg: &Value) -> Option<i64> {
 }
 
 impl Job {
+    fn confirmed_translation(&self) -> Option<(&Sent, crate::edition::Language)> {
+        self.sent.iter().rev().find_map(|receipt| {
+            (receipt.delivered && receipt.filename.ends_with(".md"))
+                .then(|| receipt.translation_language(&self.filename))
+                .flatten()
+                .map(|lang| (receipt, lang))
+        })
+    }
     fn translation_language(&self, fallback: crate::edition::Language) -> crate::edition::Language {
         self.swap
             .as_ref()
@@ -497,9 +517,133 @@ impl Worker<'_> {
         Ok(jobs)
     }
     fn publish(&self, job: &Job) -> bool {
-        !(job.cached_asr_only && job.voice_mode.is_some())
+        !(job.verification_sibling || (job.cached_asr_only && job.voice_mode.is_some()))
             && self.cfg.telegram.notion_parent.is_some()
             && (job.chat > 0 || self.cfg.telegram.group_notion_publish)
+    }
+    fn preset_edition(&self, job: &Job) -> Result<Edition> {
+        let cfg = &self.cfg.telegram;
+        let (random_reuse, single_voice, voices) = match job.voice_mode {
+            Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
+            Some(VoiceMode::SingleVoice) => (false, true, &cfg.voices[..cfg.voices.len().min(1)]),
+            None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
+        };
+        Edition::delivery(
+            job.translation_language(cfg.language),
+            voices,
+            random_reuse,
+            single_voice,
+            cfg.local_tts,
+            cfg.volume.clone(),
+        )?
+        .with_casting_preference(cfg.casting_preference())?
+        .with_provider_selection(&cfg.external_voices)
+    }
+    fn make_cached_edge_sibling(&self, job: &mut Job, ordinary: &Job) -> Result<()> {
+        use crate::{
+            asr,
+            edition::{SourceProvenance, verification::Request},
+            render,
+        };
+        ensure!(
+            ordinary.status == Status::Done
+                && !ordinary.verify_edge
+                && !ordinary.asr_preview
+                && ordinary.dub.is_none()
+                && ordinary.swap.is_none()
+                && ordinary.document.is_none(),
+            "Edge verification needs a completed ordinary episode"
+        );
+        let (receipt, lang) = ordinary
+            .confirmed_translation()
+            .context("no confirmed translation receipt")?;
+        let (id, upload) = if let Some(upload) = &ordinary.upload {
+            (upload.episode.clone(), Some(upload.clone()))
+        } else {
+            let norm = url_norm::canonicalize_url(&ordinary.url)?;
+            (crate::locate_cached(self.root, &ordinary.url, &norm)?, None)
+        };
+        let id = id.context("episode cache is missing")?;
+        let ep = crate::episode(self.root, &id)?.canonicalize()?;
+        ensure!(
+            ep.starts_with(self.root.join("episodes")),
+            "episode outside data directory"
+        );
+        let _lock = store::lock(&ep)?;
+        let meta: crate::media::Metadata = store::read(&ep.join("metadata.json"))?;
+        ensure!(meta.key() == id, "episode identity mismatch");
+        let label = receipt.translation.as_deref();
+        let (revision, generation) = if let Some(label) = label {
+            let mut parts = label.rsplit('-');
+            // The right side of a translation label is <revision>-<generation>-<digest>.
+            parts.next();
+            let mut ordinal = |prefix| -> Result<u32> {
+                parts
+                    .next()
+                    .and_then(|piece| piece.strip_prefix(prefix))
+                    .and_then(|number| number.parse().ok())
+                    .filter(|n| *n != 0)
+                    .context("invalid translation receipt version")
+            };
+            let generation = ordinal('t')?;
+            let revision = ordinal('r')?;
+            (revision, generation)
+        } else {
+            let revision = crate::revision(&ep)?;
+            let path = ep.join(format!(
+                "r{revision}/translations/{}/revision.json",
+                lang.code()
+            ));
+            (revision, store::read(&path)?)
+        };
+        let rev_name = format!("r{revision}");
+        let rev = ep.join(&rev_name);
+        let dir = rev
+            .join("translations")
+            .join(lang.code())
+            .join(format!("t{generation}"));
+        let delivered = format!("{id} {rev_name}/t{generation} Translation (1/1)");
+        ensure!(
+            part_variant(&delivered, &dir.join("transcript.md"))? == receipt.variant,
+            "cached translated Markdown does not match its confirmed Telegram receipt"
+        );
+        let plan: asr::Plan = store::read(&rev.join("plan.json"))?;
+        ensure!(
+            !plan.parts.is_empty() && asr::checkpoints(&rev, &plan)?.0 == plan.parts.len(),
+            "Edge verification needs a complete ASR cache"
+        );
+        let mut options = match &ordinary.edition {
+            Some(options) => options.clone(),
+            None => self.preset_edition(ordinary)?,
+        };
+        options.translate = Some(lang);
+        options = self.edge_edition(options)?;
+        let source = SourceProvenance {
+            filename: &ordinary.filename,
+            episode: &id,
+            revision: &rev_name,
+            asr_fingerprint: &asr::source_fingerprint(&rev, &plan)?,
+            segments_fingerprint: &render::fingerprint(&render::segments(asr::replay(
+                &rev, &plan,
+            )?)?)?,
+        };
+        let request = Request::prepare_cached(&dir, &rev, &source, generation, label, &options)?;
+        job.edition = Some(options);
+        job.upload = upload;
+        job.verification_request = Some(request.path);
+        job.verification_sibling = true;
+        job.filename.clone_from(&ordinary.filename);
+        job.title.clone_from(&ordinary.title);
+        Ok(())
+    }
+    fn edge_edition(&self, edition: Edition) -> Result<Edition> {
+        edition.with_edge_verification(
+            self.cfg
+                .telegram
+                .edge_verification_config
+                .clone()
+                .context("Edge verification is disabled")?,
+        )
     }
     fn deliver(
         &self,
@@ -597,8 +741,7 @@ impl Worker<'_> {
                 } else {
                     attachment_caption(title, &format!(" ·{shown_suffix}"))
                 };
-                let variant =
-                    store::hash(format!("{receipt_label}\0{}", store::digest(part)?).as_bytes());
+                let variant = part_variant(&receipt_label, part)?;
                 let full = job.sent.len() >= 4096;
                 let stored = job
                     .sent
@@ -620,7 +763,7 @@ impl Worker<'_> {
                 let casting = job
                     .casting
                     .as_ref()
-                    .filter(|_| kind == Artifact::Speech && !swapped);
+                    .filter(|_| kind == Artifact::Speech && !swapped && !job.verify_edge);
                 ensure!(
                     casting.is_none() || job.cast_messages.len() < 4096,
                     "casting receipt limit reached"
@@ -727,6 +870,9 @@ impl Worker<'_> {
         if let Some(pin) = job.dub.clone() {
             return self.process_dubbing(path, job, &pin);
         }
+        if let Some(request) = job.verification_request.clone() {
+            return self.resume_edge_verification(path, job, &request);
+        }
         let cfg = &self.cfg.telegram;
         if cfg.local_tts && matches!(job.voice_mode, Some(VoiceMode::RandomReuse)) {
             job.stage = "TTS".into();
@@ -742,12 +888,19 @@ impl Worker<'_> {
         }
         let downloader = cfg.restricted_downloader.as_deref();
         check_space(self.root, cfg)?;
+        // A restart before the verification checkpoint can reuse the confirmed translation.
+        let translated = job.verify_edge && job.confirmed_translation().is_some();
         let uploaded = job.upload.is_some();
-        let id = if uploaded {
+        let id = if let Some(upload) = job.upload.as_ref().filter(|_| translated) {
+            upload
+                .episode
+                .clone()
+                .context("cached audio episode is missing")?
+        } else if uploaded {
             self.uploaded_episode(path, job)?
         } else {
             let url = source(&job.url, downloader.is_some())?;
-            if job.cached_asr_only {
+            if job.cached_asr_only || translated {
                 crate::locate_cached(self.root, &url.fetch, &url)?
                     .context("cached episode is missing")?
             } else {
@@ -769,7 +922,7 @@ impl Worker<'_> {
         job.filename = meta.filename();
         job.title = meta.title.chars().take(1024).collect();
         let publish = self.publish(job);
-        let edition = match &job.edition {
+        let mut edition = match &job.edition {
             Some(edition) => edition.clone(),
             None if job.no_preset => {
                 let mut edition = Edition::default();
@@ -778,27 +931,15 @@ impl Worker<'_> {
                 edition
             }
             None => {
-                let (random_reuse, single_voice, voices) = match job.voice_mode {
-                    Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
-                    Some(VoiceMode::SingleVoice) => {
-                        (false, true, &cfg.voices[..cfg.voices.len().min(1)])
-                    }
-                    None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
-                };
-                let edition = Edition::delivery(
-                    job.translation_language(cfg.language),
-                    voices,
-                    random_reuse,
-                    single_voice,
-                    cfg.local_tts,
-                    cfg.volume.clone(),
-                )?
-                .with_casting_preference(cfg.casting_preference())?
-                .with_provider_selection(&cfg.external_voices)?;
+                let mut edition = self.preset_edition(job)?;
+                if job.verify_edge {
+                    edition = self.edge_edition(edition)?;
+                }
                 job.edition = Some(edition.clone());
                 edition
             }
         };
+        edition.cached_translation_only = translated;
         let mut settings = self.cfg.clone();
         let vad_default = *job.vad_default.get_or_insert(settings.vad.unwrap_or(false));
         settings.vad = Some(vad_default);
@@ -808,8 +949,8 @@ impl Worker<'_> {
             download_url,
             vad: job.vad,
             asr_preview: job.asr_preview,
-            cached_asr_only: job.cached_asr_only,
-            cached_recast: job.cached_asr_only && job.voice_mode.is_some(),
+            cached_asr_only: job.cached_asr_only || translated,
+            cached_recast: translated || (job.cached_asr_only && job.voice_mode.is_some()),
             downloader: cfg.restricted_downloader.clone(),
             download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
             edition,
@@ -855,14 +996,84 @@ impl Worker<'_> {
             ));
             return Ok(());
         }
-        job.notice = Some(if publish {
-            format!("Completed.\n{out}")
-        } else {
-            "Completed.".into()
-        });
+        let mut notice = "Completed.".to_owned();
+        if let Some(summary) = &job.verification_summary {
+            notice.push_str(&format!("\nEdge verification complete. {summary}"));
+        }
+        if publish {
+            notice.push_str(&format!("\n{out}"));
+        }
+        job.notice = Some(notice);
         if self.cfg.retain_audio == Some(false) {
             job.cleanup_episode = Some(id);
         }
+        Ok(())
+    }
+    fn resume_edge_verification(&self, path: &Path, job: &mut Job, saved: &Path) -> Result<()> {
+        use crate::{StageEvents, edition::verification::Request};
+        let request = Request::load(self.root, saved)?;
+        let ep = &request.episode_dir;
+        let _lock = store::lock(ep)?;
+        let (id, rev) = request.scope();
+        let meta: crate::media::Metadata = store::read(&ep.join("metadata.json"))?;
+        ensure!(
+            id == meta.key() && job.verify_edge,
+            "invalid Telegram Edge verification scope"
+        );
+        let mut delivery = Delivery {
+            worker: self,
+            job,
+            path,
+            duration: 0.0,
+            remaining: 0.0,
+            meta: &meta,
+            episode_dir: ep,
+        };
+        let dest = ep.join("delivery");
+        let verified = request.run(&dest, false, &mut Stages(Some(&mut delivery)))?;
+        if delivery.job.verification_resend {
+            for part in &mut delivery.job.sent {
+                if part.translation.as_deref() == Some(verified.label.as_str()) {
+                    part.delivered = false;
+                }
+            }
+            delivery.job.verification_resend = false;
+            store::save(path, delivery.job)?;
+        }
+        delivery.ready(
+            id,
+            rev,
+            Artifact::Speech,
+            &verified.path,
+            Some(&verified.label),
+        )?;
+        let summary = job
+            .verification_summary
+            .as_deref()
+            .context("missing verification summary")?;
+        let mut notice = format!("Completed.\nEdge verification complete. {summary}");
+        if self.publish(job) {
+            let (revision, _) = rev
+                .split_once('/')
+                .context("invalid verification revision")?;
+            let options = Export {
+                output_dir: dest,
+                ..Export::default()
+            };
+            let dir = ep.join(revision);
+            let transcript = crate::export(ep, &dir, id, &options)?;
+            let run = Run {
+                parent: self.cfg.telegram.notion_parent.clone(),
+                ..Run::default()
+            };
+            let parent = crate::destination(ep, &run, self.cfg)?;
+            let url =
+                crate::publish_transcript(ep, &dir, id, &transcript, parent.as_deref(), false)?;
+            if let Some(url) = url {
+                notice.push_str(&format!("\n{url}"));
+            }
+        }
+        job.notice = Some(notice);
         Ok(())
     }
     fn announce(&self, path: &Path, job: &mut Job) -> Result<()> {
@@ -879,6 +1090,7 @@ impl Worker<'_> {
             let text = if job.status == Status::Done
                 && job.swap.is_none()
                 && !job.asr_preview
+                && job.verification_summary.is_none()
                 && !self.publish(job)
             {
                 "Completed."
@@ -987,7 +1199,19 @@ impl Worker<'_> {
                         } else {
                             "URL"
                         };
-                        let guidance: std::borrow::Cow<'static, str> = if let Some(shortage) =
+                        let guidance: std::borrow::Cow<'static, str> = if let Some(failure) =
+                            e.downcast_ref::<crate::edition::verification::Failure>()
+                        {
+                            job.verification_resume_after = failure.resume_after_unix;
+                            let resume = if failure.code == 3 {
+                                "Ask the operator to review the private report."
+                            } else if job.upload.is_some() {
+                                "Repost the same audio in this topic with /resume --verify-edge in its caption."
+                            } else {
+                                "Use /resume --verify-edge URL to retry."
+                            };
+                            format!("{failure} {resume}").into()
+                        } else if let Some(shortage) =
                             e.downcast_ref::<crate::edition::VoiceShortage>()
                         {
                             let prefix = format!(
@@ -1057,6 +1281,12 @@ impl Worker<'_> {
         }
         Ok(())
     }
+}
+
+fn part_variant(label: &str, part: &Path) -> Result<String> {
+    Ok(store::hash(
+        format!("{label}\0{}", store::digest(part)?).as_bytes(),
+    ))
 }
 
 pub(super) fn run(root: &Path, settings: &crate::Config, once: bool, file: &Path) -> Result<()> {

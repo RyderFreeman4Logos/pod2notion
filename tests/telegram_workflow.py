@@ -358,6 +358,186 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
 
 class Delivery(TelegramFixture):
+    def test_strict_edge_deferral_cached_resume_and_tamper(self):
+        config = self.root/"verification.toml"
+        config.touch()
+        self.extra = f"edge_verification_config='{config}'\n"
+        marker = self.root/"edge-mock-status"
+        future = int(time.time()) + 900
+        marker.write_text(json.dumps(dict(status="deferred", resume_after_unix=future)))
+        # Opt-in still goes through the same authorized queue, including the original receipts.
+        self.poll(update(1, "/pod --verify-edge " + URL, user=23, chat=23))
+        self.assertEqual(self.calls(), [])
+        self.poll(update(2, "/pod --verify-edge " + URL))
+        initial = self.job()
+        self.assertEqual(initial["stage"], "Edge verification")
+        self.assertEqual(initial["status"], "Failed")
+        self.assertEqual(initial["verification_resume_after"], future)
+        sent = initial["sent"]
+        self.assertTrue(any(part.get("translation") for part in sent))
+        self.assertTrue(all(part["delivered"] for part in sent))
+        self.assertFalse(any(".audio-edge-verified-" in part["filename"] for part in sent))
+        self.assertTrue(any(f"Unix time {future}" in m["text"] for m in self.status_messages()))
+        self.assertFalse(any("PRIVATE_ASR_DIFF" in m["text"] for m in self.status_messages()))
+        saved = Path(initial["verification_request"])
+        count = len(self.calls())
+        self.poll()
+        self.poll(update(3, "/resume " + URL))
+        self.assertEqual(self.calls()[count:], [])
+        self.assertEqual(self.job()["sent"], sent)
+
+        # Prove resuming can deliver after evidence has been completed offline.
+        ep, = (self.data/"episodes").iterdir()
+        shutil.rmtree(ep/"metadata-translations")
+        marker.unlink()
+        self.call("resume-edge-verification", saved, "--verify-offline")
+        count = len(self.calls())
+        self.poll(update(4, "/resume " + URL))
+        calls = self.calls()[count:]
+        self.assertEqual([row[:2] for row in calls], [
+            ["md2audio", "capabilities"], ["md2audio", "verify-report"],
+        ])
+        self.assertIn("--multi-speaker", calls[1])
+        self.assertEqual(self.job()["status"], "Done")
+        completed = self.job()["sent"]
+        self.assertEqual(completed[:len(sent)], sent)
+        self.assertTrue(any(".audio-edge-verified-" in part["filename"] for part in completed[len(sent):]))
+        self.assertTrue(any("Completed.\nEdge verification complete. 1/1" in m["text"]
+                            for m in self.status_messages()))
+
+        mp3 = saved.with_name("verified.mp3")
+        mp3.write_bytes(mp3.read_bytes() + b"tampered")
+        uploads = len(self.upload_names)
+        count = len(self.calls())
+        self.poll(update(5, "/resend " + URL))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.job()["sent"], completed)
+        self.assertEqual(len(self.upload_names), uploads)
+        self.assertFalse(any(row[:2] == ["md2audio", "synth"] or row[0] in ("hymt", "elevenlabs")
+                             for row in self.calls()[count:]))
+
+    def test_strict_edge_due_resume_keeps_original_and_translation_receipts(self):
+        config = self.root/"verification.toml"
+        config.touch()
+        self.extra = f"edge_verification_config='{config}'\nsingle_voice=true\n"
+        marker = self.root/"edge-mock-status"
+        marker.write_text(json.dumps(dict(status="deferred", resume_after_unix=int(time.time()) - 1)))
+        self.poll(update(1, "/pod --verify-edge " + URL))
+        initial = self.job()
+        saved = Path(initial["verification_request"])
+        count = len(self.calls())
+        marker.unlink()
+        # Removing the operator opt-in revokes access at the upload boundary.
+        self.extra = "single_voice=true\n"
+        self.poll(update(2, "/resume " + URL))
+        self.assertEqual(self.calls()[count:], [])
+        self.assertEqual(self.job()["sent"], initial["sent"])
+        self.extra += f"edge_verification_config='{config}'\n"
+        self.poll(update(3, "/resume " + URL))
+        delta = self.calls()[count:]
+        self.assertEqual([row[:2] for row in delta], [
+            ["md2audio", "capabilities"], ["md2audio", "synth"], ["md2audio", "verify-report"],
+        ])
+        self.assertIn(str(saved.with_name("verification-report.json")), delta[1])
+        self.assertIn(str(saved.with_name("verified.mp3")), delta[1])
+        self.assertIn("--voice", delta[2])
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.job()["sent"][:len(initial["sent"])], initial["sent"])
+
+    def test_completed_ordinary_job_can_request_strict_sibling_in_same_topic(self):
+        config = self.root/"verification.toml"
+        config.touch()
+        self.groups(f"edge_verification_config='{config}'\n")
+        topic = 71
+        self.poll(group(1, "/pod " + URL, topic=topic))
+        ordinary, = (self.state/"jobs").glob("*.json")
+        original_record = ordinary.read_bytes()
+        self.assertEqual(json.loads(original_record)["status"], "Done")
+        ep, = (self.data/"episodes").iterdir()
+        script = ep/"r1/translations/zh/t1/transcript.md"
+        translated = script.read_bytes()
+        audio, = (ep/"delivery").glob("*.audio-*.mp3")
+        ordinary_bytes = audio.read_bytes()
+        count = len(self.calls())
+        uploads = len(self.upload_names)
+
+        strict = "/pod --verify-edge " + URL
+        self.poll(group(2, strict, topic=topic + 1), group(3, strict, user=24, topic=topic))
+        script.write_bytes(translated + b"tampered")
+        self.poll(group(4, strict, topic=topic))
+        self.assertEqual(list((self.state/"jobs").glob("*.json")), [ordinary])
+        self.assertEqual(self.calls()[count:], [])
+        script.write_bytes(translated)
+        raw, = (ep/"r1").glob("part-*/asr.raw.json")
+        hidden = raw.with_suffix(".saved")
+        raw.rename(hidden)
+        self.poll(group(5, strict, topic=topic))
+        self.assertEqual(list((self.state/"jobs").glob("*.json")), [ordinary])
+        self.assertEqual(self.calls()[count:], [])
+        hidden.rename(raw)
+
+        # The confirmed receipt pins r1/t1 even after another entry point changes its active pointers.
+        (ep/"revision.json").write_text("2")
+        (ep/"r1/translations/zh/revision.json").write_text("2")
+        marker = self.root/"edge-mock-status"
+        marker.write_text(json.dumps(dict(status="deferred", resume_after_unix=int(time.time()) - 1)))
+        self.poll(group(6, strict, topic=topic))
+        sibling, = [p for p in (self.state/"jobs").glob("*.json") if p != ordinary]
+        pending = json.loads(sibling.read_text())
+        self.assertEqual(pending["status"], "Failed")
+        self.assertIn("/r1/translations/zh/t1/", pending["verification_request"])
+        self.assertEqual(pending["sent"], [])
+        self.assertEqual(len(self.upload_names), uploads)
+        self.assertEqual(ordinary.read_bytes(), original_record)
+        self.assertEqual([r[:2] for r in self.calls()[count:]], [
+            ["md2audio", "capabilities"], ["md2audio", "synth"],
+        ])
+
+        marker.unlink()
+        count = len(self.calls())
+        self.poll(group(7, "/resume " + URL, topic=topic))
+        self.assertEqual(self.calls()[count:], [])
+        self.assertEqual(json.loads(sibling.read_text())["status"], "Failed")
+        shutil.rmtree(ep/"metadata-translations")
+        self.poll(group(8, "/resume --verify-edge " + URL, topic=topic))
+        self.assertEqual([r[:2] for r in self.calls()[count:]], [
+            ["md2audio", "capabilities"], ["md2audio", "synth"], ["md2audio", "verify-report"],
+        ])
+        verified = json.loads(sibling.read_text())
+        self.assertEqual(verified["status"], "Done")
+        self.assertTrue(verified["sent"])
+        self.assertTrue(all(".audio-edge-verified-" in part["filename"] for part in verified["sent"]))
+        self.assertEqual(ordinary.read_bytes(), original_record)
+        self.assertEqual(audio.read_bytes(), ordinary_bytes)
+        self.assertEqual(script.read_bytes(), translated)
+        self.assertEqual((ep/"revision.json").read_text(), "2")
+
+        count = len(self.calls())
+        self.poll(group(9, "/resend --verify-edge " + URL, topic=topic))
+        self.assertEqual([r[:2] for r in self.calls()[count:]], [
+            ["md2audio", "capabilities"], ["md2audio", "verify-report"],
+        ])
+        self.assertEqual(ordinary.read_bytes(), original_record)
+
+    def test_strict_edge_retry_before_checkpoint_is_cache_only(self):
+        config = self.root/"verification.toml"
+        self.extra = f"edge_verification_config='{config}'\n"
+        self.poll(update(1, "/pod --verify-edge " + URL))
+        initial = self.job()
+        self.assertEqual(initial["stage"], "TTS")
+        self.assertNotIn("verification_request", initial)
+        ep, = (self.data/"episodes").iterdir()
+        shutil.rmtree(ep/"metadata-translations")
+        (ep/json.loads((ep/"audio.json").read_text())["file"]).unlink()
+        config.touch()
+        count = len(self.calls())
+        self.poll(update(2, "/resume --verify-edge " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([r[:2] for r in self.calls()[count:]], [
+            ["md2audio", "capabilities"], ["md2audio", "synth"], ["md2audio", "verify-report"],
+        ])
+        self.assertEqual(self.job()["sent"][:len(initial["sent"])], initial["sent"])
+
     def prepare_dubbing_fixture(self):
         self.cap = 2_000_000
         source = self.root / "rehearsal.m4a"

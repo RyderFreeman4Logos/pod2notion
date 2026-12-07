@@ -44,9 +44,85 @@ if tool == "hymt":
     Path(args[args.index("-o") + 1]).write_text(f"{lang} {source}")
     sys.exit(0)
 if tool == "md2audio":
+    edge_policy = "md2audio.lexical.edge.v1"
+    report_schema = "md2audio.verification-report.v1"
     if args[0] == "capabilities":
         reply({"schema": "unsupported" if (root / "incompatible-md2audio").exists()
-               else "md2audio.capabilities.v1", "provider_config_schema_version": 2})
+               else "md2audio.capabilities.v1", "provider_config_schema_version": 2,
+               "verification": {"modes": ["segment-plan", "edge-preset"], "strict": True,
+                                "report_schema": report_schema, "mode_policies": {
+                                    "edge-preset": "unsupported" if (root/"edge-wrong-policy").exists()
+                                    else edge_policy}}})
+    if args[0] == "verify-report" or "--verify" in args:
+        import hashlib
+        import tomllib
+
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+
+        validating = args[0] == "verify-report"
+        if "--multi-speaker" in args:
+            assert args[1:4] == ["--no-strip", "--multi-speaker", "--speaker-config"]
+            speakers = tomllib.loads(Path(args[4]).read_text())["speakers"]
+            voices = {name: item["voice"] for name, item in speakers.items()}
+        else:
+            assert args[1:3] == ["--no-strip", "--voice"]
+            voices = {"voice": args[3]}
+        i = args.index("-o")
+        mp3, script, config, report = map(Path, (args[i+1], args[i+2], args[i+4], args[i+6]))
+        assert args[i+3] == "--verification-config" and args[i+5] == "--verification-report"
+        flags = args[i+7:]
+        if validating:
+            assert flags == []
+        else:
+            assert flags in (["--verify", "--free-tier-only"],
+                             ["--verify", "--free-tier-only", "--verify-offline"])
+        assert config.is_file() and "--provider-config" not in args
+        assert "ELEVENLABS_API_KEY" not in os.environ
+        text = script.read_bytes()
+        assert text and b"Schema:" not in text and b"END OF TRANSCRIPT" not in text
+        assert mp3.parent == report.parent == script.parent
+        accepted = "verified_asr_consistent"
+        identity = dict(schema=report_schema, mode="strict", synthesis_mode="edge-preset",
+                        policy=edge_policy, input_file_sha256=sha(text), voice_map=voices,
+                        plan_sha256=sha(b"ordered plan"), text_sha256=sha(b"ordered text"),
+                        candidate_sha256=sha(b"ordered candidates"),
+                        job_sha256=sha(text + json.dumps(voices, sort_keys=True).encode()))
+        evidence = [{"id": "turn-000001-split-000001", "private_diff": "PRIVATE_ASR_DIFF"}]
+        if validating:
+            saved = json.loads(report.read_text())
+            if ((root/"reject-edge-validator").exists() or saved["status"] != accepted
+                    or saved["segments"] != evidence or any(saved[k] != v for k, v in identity.items())
+                    or saved["output"]["sha256"] != sha(mp3.read_bytes())):
+                sys.exit(1)
+            result = {k: saved[k] for k in ("schema", "status", "plan_sha256", "text_sha256",
+                      "candidate_sha256", "output", "input_file_sha256", "synthesis_mode", "voice_map")}
+            if (root/"edge-wrong-result").exists():
+                result["input_file_sha256"] = sha(b"different input")
+            reply(result)
+        control = root/"edge-mock-status"
+        state = json.loads(control.read_text()) if control.exists() else {"status": accepted}
+        status = state["status"]
+        code = {accepted: 0, "failed": 1, "bad_args": 2, "unresolved": 3, "deferred": 4}[status]
+        if code == 2:
+            sys.exit(code)
+        output = None
+        if status == accepted:
+            audio = (root/"tts.mp3").read_bytes() if (root/"tts.mp3").exists() else b"verified mock mp3"
+            if mp3.exists():
+                assert "--verify-offline" in args and mp3.read_bytes() == audio
+            else:
+                mp3.write_bytes(audio)
+            output = {"frames": 141696, "sample_rate": 24000, "sha256": sha(audio)}
+        coverage = {name: int(status == name) for name in
+                    (accepted, "failed", "unresolved", "deferred", "pending")}
+        public = dict(status=status, output=output, reason="PRIVATE_ASR_DIFF",
+                      resume_after_unix=state.get("resume_after_unix"))
+        requests = int("--verify-offline" not in args)
+        report.write_text(json.dumps({**identity, **public, "segments": evidence, "coverage": coverage,
+                                     "budget": {"requests": requests, "audio_seconds": 5.9 * requests}}))
+        print(json.dumps({**public, "schema": report_schema, "job_sha256": identity["job_sha256"]}))
+        sys.exit(code)
     if args[0] in ("voices", "plan"):
         import tomllib
         provider_path = Path(args[args.index("--provider-config") + 1])

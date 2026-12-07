@@ -1,4 +1,5 @@
 mod provider;
+pub(crate) mod verification;
 pub(crate) use provider::Selection as ProviderSelection;
 
 use crate::{media, render, store::*};
@@ -122,6 +123,23 @@ pub struct Edition {
     /// Synthesize again, bypassing the md2audio turn cache
     #[arg(long, requires = "audio")]
     resynthesize: bool,
+    /// Use strict Edge verification. Authorizes sending generated candidate speech to Groq.
+    #[arg(long, requires_all = ["audio", "verification_config"], conflicts_with_all = [
+        "local_tts", "tts_provider_config", "swap_voices", "resynthesize", "asr_preview"
+    ])]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    verify_edge: bool,
+    /// md2audio free-tier verification config. Supply credentials in md2audio's environment.
+    #[arg(long, requires = "verify_edge")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verification_config: Option<PathBuf>,
+    /// Replay verification evidence with zero TTS or ASR requests from md2audio.
+    #[arg(long, requires = "verify_edge")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    verify_offline: bool,
+    #[arg(skip)]
+    #[serde(skip)]
+    pub(crate) cached_translation_only: bool,
     /// Synthesize only the alternate audio using the saved two-speaker casting in reverse
     #[arg(long, requires = "audio", conflicts_with_all = [
         "single_voice", "resynthesize", "retranslate", "retranscribe", "retry_unknown",
@@ -537,6 +555,9 @@ impl std::fmt::Display for VoiceShortage {
 impl std::error::Error for VoiceShortage {}
 
 impl Edition {
+    pub(crate) fn verify_edge(&self) -> bool {
+        self.verify_edge
+    }
     #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
     pub(crate) fn delivery(
         lang: Language,
@@ -580,9 +601,25 @@ impl Edition {
         Ok(self)
     }
 
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    pub(crate) fn with_edge_verification(mut self, config: PathBuf) -> Result<Self> {
+        self.verify_edge = true;
+        self.verification_config = Some(config);
+        self.validate_backend()?;
+        Ok(self)
+    }
+
     pub(crate) fn validate_backend(&self) -> Result<()> {
         self.selection
             .validate(self.single_voice, !self.voice.is_empty())?;
+        ensure!(
+            !self.verify_edge
+                || (!self.local_tts
+                    && self.selection.tts_provider_config.is_none()
+                    && self.provider_pin.is_none()
+                    && self.verification_config.is_some()),
+            "strict verification requires unqualified Edge preset voices and a verification config"
+        );
         ensure!(
             !(self.random_reuse && self.single_voice),
             "random_reuse and single_voice are mutually exclusive"
@@ -1466,6 +1503,10 @@ pub fn generate(
     } else {
         None
     };
+    ensure!(
+        !opt.cached_translation_only || cached.is_some(),
+        "Edge verification retry requires the saved translation"
+    );
     ensure_translation_source(&dir, &expected_source)?;
     let (markdown, version) = match cached {
         Some(saved) => saved,
@@ -1513,6 +1554,26 @@ pub fn generate(
                 transcript_path.display()
             )
         })?;
+        if opt.verify_edge {
+            let request = verification::Request::prepare_edition(
+                &dir,
+                rev,
+                source,
+                (generation, &translation),
+                (&canonical_doc, &translated_doc),
+                opt,
+            )?;
+            let verified = request.run(dest, opt.verify_offline, stages)?;
+            stages.ready(
+                source.episode,
+                &format!("{}/t{generation}", source.revision),
+                crate::Artifact::Speech,
+                &verified.path,
+                Some(&verified.label),
+            )?;
+            eprintln!("Translated audio: {}", verified.path.display());
+            return Ok((verified.path, saved_translated_md));
+        }
         let plan = build_audio_plan(opt, rev, &dir, &canonical_doc, &translated_doc, lang)?;
         let (mp3, label) = audio(&dir, &plan, opt, (dest, source.filename, &translation, ""))?;
         let baseline = match &plan {

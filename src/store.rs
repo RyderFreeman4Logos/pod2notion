@@ -43,6 +43,12 @@ pub fn digest(path: &Path) -> Result<String> {
 pub fn hash(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
+pub fn sha256(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut sum = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut sum)?;
+    Ok(format!("{:x}", sum.finalize()))
+}
 pub fn lock(dir: &Path) -> Result<File> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new()

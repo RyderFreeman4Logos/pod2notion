@@ -278,6 +278,18 @@ pod2notion "$url" --translate zh --audio --single-voice --voice zh-TW-HsiaoChenN
 
 译文按 ASR 版本、目标语言及规范原语言 Markdown 的分段保存。首次写入翻译版本目录时会在 `source.json` 记录 `asr_fingerprint` 与 `segments_fingerprint`（不匹配时拒绝静默复用），每段译文以规范化正文哈希作为检查点文件名逐段落盘，失败后原样重跑即可接续。已完成的 MP3 与规范化朗读文本及音色设置绑定；仅修改标题或排版格式而不改变规范化正文与音色设置时，重跑或重放均会复用既有 hymt 与 md2audio 缓存，不触发额外翻译、合成或收费 ASR；导出文件被删除或换了输出目录，也能离线从缓存恢复。翻译模式下 `--stdout` 输出译文 Markdown；`--format srt|vtt` 仍可额外导出原片字幕。
 
+### 可选的 Edge 严格语音复核
+
+获得将生成的候选语音上传到 Groq 的授权后，可为 Edge 预设音色启用严格复核。先在 md2audio 中配置并确认免费方案和额度上限，通过 md2audio 进程的环境提供凭据。可使用单音色或原有的多说话人分配。Groq 接收生成的候选语音。
+
+```bash
+pod2notion ingest URL --no-notion --translate zh --audio --verify-edge \
+  --verification-config /private/md2audio-verification.toml
+pod2notion resume-edge-verification /private/path/request.json --verify-offline
+```
+
+首次运行会打印私有 `request.json` 的路径。使用该文件继续相同的输入、音色和报告。恢复命令只运行复核和本地导出，可加 `--verify-offline` 仅重放已保存的合成及 ASR 证据。延期返回退出码 4，并在已知时显示最早在线重试时间。到时明确发起重试。退出码 3 表示有片段待审，请检查私有报告。只有 md2audio 的离线报告校验通过后才会导出独立命名的已复核 MP3。复核结论表示候选语音与独立 ASR 在规定规则下相符。
+
 | 想重做的部分 | 参数 |
 | --- | --- |
 | ASR | `--retranscribe` 新建收费转录版本 |
@@ -408,6 +420,20 @@ language = "zh"
 Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
 
 Use `/help` for the audio defaults and recovery commands. The bot uses free Microsoft Edge preset voices by default. Use `/dub` for a separate, approved voice-cloned edition.
+
+To offer strict Edge verification, set `telegram.edge_verification_config` to
+the operator's private md2audio free-tier config path. Start a job with
+`/pod --verify-edge URL` or use `/pod --verify-edge` as the caption on an
+audio upload. This opts in to sending generated candidate speech to Groq
+under the bot's existing authorization. In the same authorized chat and
+topic, an already completed episode gets a separate strict job using its
+confirmed translated Markdown and cached ASR revision. The ordinary job's
+receipts and audio stay available.
+
+Use `/resume --verify-edge URL` after the printed retry time, or repost the
+same audio in the same topic with `/resume --verify-edge` in its caption.
+After completion, `/resend --verify-edge URL` sends another copy of the
+verified audio. Keep the report and checkpoint private.
 
 The bot posts silent progress as fresh messages through download, transcription, translation, speech synthesis and delivery. Progress includes elapsed time and part or passage counts when available. Completion and failure also arrive as fresh messages. After a new status arrives, the bot removes the preceding status when Telegram allows it. Original attachments use the source title. Translated Markdown and audio use the cached translated title and a label in the target language. The translated audio player title starts with the edition label. The bot sends the full title and description in messages before the translated attachments. During file uploads the bot refreshes Telegram's native upload indicator in the destination chat or topic. The bot allows copying and forwarding messages and files subject to the chat's own settings.
 

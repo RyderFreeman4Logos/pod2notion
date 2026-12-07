@@ -270,6 +270,7 @@ impl Worker<'_> {
         let mut vad = None;
         let mut asr_preview = false;
         let mut no_preset = false;
+        let mut verify_edge = false;
         let mut raw = raw;
         while raw.starts_with("--") {
             let (flag, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
@@ -283,12 +284,30 @@ impl Worker<'_> {
                 "--vad" | "--no-vad" if vad.is_none() => vad = Some(flag == "--vad"),
                 "--asr-preview" if cmd != "/resume" && cmd != "/resend" => asr_preview = true,
                 "--no-preset" if cmd == "/pod" && !no_preset => no_preset = true,
+                "--verify-edge"
+                    if matches!(cmd, "/pod" | "/resume" | "/resend") && !verify_edge =>
+                {
+                    verify_edge = true
+                }
                 _ => {
                     self.bot.send_text(chat, "Use --vad, --no-vad or --asr-preview before the URL or in the audio caption. Use /pod --no-preset to skip preset audio. /resume accepts --single-voice or --random-reuse for cached TTS.", reply, topic)?;
                     return Ok(());
                 }
             }
             raw = rest.trim();
+        }
+        if verify_edge
+            && (no_preset
+                || asr_preview
+                || attachment.is_some()
+                || voice_mode.is_some()
+                || (cmd == "/pod"
+                    && (cfg.edge_verification_config.is_none()
+                        || cfg.local_tts
+                        || cfg.external_voices.tts_provider_config.is_some())))
+        {
+            self.bot.send_text(chat, "Strict Edge verification needs an operator-configured verification profile and Edge preset audio.", reply, topic)?;
+            return Ok(());
         }
         if no_preset && asr_preview {
             self.bot.send_text(
@@ -345,7 +364,17 @@ impl Worker<'_> {
             };
             (key, url.fetch, None, None)
         };
-        let path = self.job_path(chat, &key);
+        let ordinary_path = self.job_path(chat, &key);
+        let strict_path = self.job_path(chat, &format!("edge-verified:{key}"));
+        let path = if verify_edge
+            || (matches!(cmd, "/resume" | "/resend")
+                && !ordinary_path.try_exists()?
+                && strict_path.try_exists()?)
+        {
+            strict_path
+        } else {
+            ordinary_path.clone()
+        };
         let jobs = self.jobs()?;
         // A redelivered update keeps its identity even if the default package has changed.
         if (document.is_some() || upload.is_some())
@@ -354,6 +383,21 @@ impl Worker<'_> {
             return Ok(());
         }
         let existing = path.try_exists()?;
+        let ordinary = (verify_edge && cmd == "/pod" && !existing)
+            .then(|| jobs.iter().find(|(path, _)| path == &ordinary_path))
+            .flatten()
+            .map(|(_, job)| job);
+        if let Some(job) = ordinary
+            && ((job.chat, job.topic) != (chat, topic) || (!owner && job.user != user))
+        {
+            self.bot.send_text(
+                chat,
+                "Request Edge verification in the original authorized chat and topic.",
+                reply,
+                topic,
+            )?;
+            return Ok(());
+        }
         let mut job = if existing {
             let mut j: Job = store::read(&path)?;
             if (epoch == j.epoch && id <= j.update)
@@ -365,6 +409,26 @@ impl Worker<'_> {
                 return Ok(());
             }
             if j.user != user && !owner {
+                return Ok(());
+            }
+            if (verify_edge && !j.verify_edge)
+                || (j.verify_edge && (j.topic != topic || voice_mode.is_some()))
+            {
+                self.bot.send_text(
+                    chat,
+                    "Edge verification and its casting are pinned to the original job and topic.",
+                    reply,
+                    topic,
+                )?;
+                return Ok(());
+            }
+            if j.verify_edge && j.status == Status::Failed && cmd != "/resume" {
+                self.bot.send_text(
+                    chat,
+                    "Use /resume --verify-edge to continue the strict Edge job.",
+                    reply,
+                    topic,
+                )?;
                 return Ok(());
             }
             if no_preset && !j.no_preset {
@@ -387,10 +451,11 @@ impl Worker<'_> {
                 )?;
                 return Ok(());
             }
-            let can_replay = matches!(
-                (cmd, j.status),
-                ("" | "/pod", Status::Done | Status::Failed)
-            );
+            let can_replay = !j.verify_edge
+                && matches!(
+                    (cmd, j.status),
+                    ("" | "/pod", Status::Done | Status::Failed)
+                );
             let can_recast =
                 !j.no_preset && j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
             let cached = (upload.is_none() && can_replay || voice_mode.is_some() && can_recast)
@@ -410,7 +475,11 @@ impl Worker<'_> {
                 j.edition = None;
                 j.cached_asr_only = true;
             }
-            if let Some(upload) = upload {
+            if j.verification_request.is_some() && cmd == "/resend" && j.status == Status::Done {
+                j.verification_resend = true;
+            } else if j.verification_request.is_some() && j.status == Status::Done {
+                return self.bot.message(chat, "Edge verification is complete. Use /resend --verify-edge for another copy of the verified audio.", reply);
+            } else if let Some(upload) = upload {
                 if !matches!(j.status, Status::Done | Status::Failed)
                     || j.chat != chat
                     || j.user != user
@@ -514,6 +583,7 @@ impl Worker<'_> {
                 vad_default: Some(self.cfg.vad.unwrap_or(false)),
                 asr_preview,
                 no_preset,
+                verify_edge,
                 update: id,
                 epoch,
                 status: Status::Pending,
@@ -557,6 +627,13 @@ impl Worker<'_> {
                 "Storage limit reached. Ask the operator to free space.",
                 reply,
             );
+        }
+        if let Some(ordinary) = ordinary
+            && let Err(error) = self.make_cached_edge_sibling(&mut job, ordinary)
+        {
+            eprintln!("Cannot use the confirmed translation for Edge verification: {error:#}");
+            self.bot.send_text(chat, "A strict sibling requires a completed ordinary job and its confirmed cached translation. Check the operator log.", reply, topic)?;
+            return Ok(());
         }
         store::save(&path, &job)?;
         self.announce(&path, &mut job)
@@ -662,6 +739,35 @@ impl StageEvents for Delivery<'_, '_> {
         self.job.casting = baseline;
         store::save(self.path, self.job)
     }
+    fn edge_verification(&mut self, request: &Path) -> Result<()> {
+        ensure!(self.job.verify_edge, "Edge verification was not requested");
+        self.job.verification_request = Some(request.to_owned());
+        self.job.stage = "Edge verification".into();
+        self.worker.progress.set("Verifying Edge preset speech");
+        store::save(self.path, self.job)
+    }
+    fn authorize_edge_upload(&mut self, config: &Path) -> Result<()> {
+        let mut runtime = self.worker.runtime.borrow_mut();
+        runtime.try_reload()?;
+        let cfg = &runtime.settings.telegram;
+        ensure!(
+            cfg.edge_verification_config
+                .as_ref()
+                .and_then(|path| path.canonicalize().ok())
+                .as_deref()
+                == Some(config)
+                && self
+                    .worker
+                    .access_with(cfg, self.job.user, self.job.chat, true)?,
+            "Telegram Edge verification upload authorization revoked"
+        );
+        Ok(())
+    }
+    fn edge_verified(&mut self, summary: &str) -> Result<()> {
+        self.job.verification_resume_after = None;
+        self.job.verification_summary = Some(summary.into());
+        store::save(self.path, self.job)
+    }
     fn progress(&mut self, stage: &str, index: usize, total: usize) {
         self.worker
             .progress
@@ -675,6 +781,22 @@ impl StageEvents for Delivery<'_, '_> {
         file: &Path,
         translation: Option<&str>,
     ) -> Result<()> {
+        if self.job.verify_edge
+            && let Some((receipt, _)) = self.job.confirmed_translation()
+        {
+            match kind {
+                Artifact::OriginalAudio | Artifact::Transcript => return Ok(()),
+                Artifact::Translation => {
+                    let label = format!("{ep} {rev} Translation (1/1)");
+                    ensure!(
+                        super::part_variant(&label, file)? == receipt.variant,
+                        "saved translation differs from its confirmed Telegram receipt"
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let lang = self
             .job
             .translation_language(self.worker.cfg.telegram.language);
@@ -683,6 +805,7 @@ impl StageEvents for Delivery<'_, '_> {
                 .worker
                 .deliver_metadata(self.job, self.path, self.meta, None)?,
             Artifact::Transcript => self.meta.title.clone(),
+            Artifact::Speech if self.job.verify_edge => self.job.title.clone(),
             Artifact::Translation | Artifact::Speech | Artifact::DubbedSpeech => {
                 self.worker.deliver_metadata(
                     self.job,
