@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -54,21 +54,44 @@ impl Worker<'_> {
         }
         Ok(ok)
     }
-    fn cached_response(&self, job: &Job) -> Result<bool> {
+    fn asr_plan(&self, job: &Job) -> Result<Option<(PathBuf, asr::Plan)>> {
         let id = if let Some(upload) = &job.upload {
             upload.episode.clone()
         } else {
             let norm = url_norm::canonicalize_url(&job.url)?;
             crate::locate_cached(self.root, &job.url, &norm)?
         };
-        let Some(id) = id else { return Ok(false) };
+        let Some(id) = id else { return Ok(None) };
         let ep = crate::episode(self.root, &id)?;
         if !ep.join("revision.json").try_exists()? {
-            return Ok(false);
+            return Ok(None);
         }
         let dir = ep.join(format!("r{}", crate::revision(&ep)?));
         let plan: asr::Plan = store::read(&dir.join("plan.json"))?;
+        Ok(Some((dir, plan)))
+    }
+
+    fn cached_response(&self, job: &Job) -> Result<bool> {
+        let Some((dir, plan)) = self.asr_plan(job)? else {
+            return Ok(false);
+        };
         Ok(!plan.parts.is_empty() && asr::checkpoints(&dir, &plan)?.0 == plan.parts.len())
+    }
+
+    fn before_uploaded_asr(&self, job: &Job) -> Result<bool> {
+        if job.status != Status::Failed
+            || job.cached_asr_only
+            || job.stage != "episode metadata"
+            || job.metadata.is_none()
+            || job.translated_metadata.is_some()
+        {
+            return Ok(false);
+        }
+        let Some((dir, plan)) = self.asr_plan(job)? else {
+            return Ok(false);
+        };
+        let (complete, pending) = asr::checkpoints(&dir, &plan)?;
+        Ok(!plan.parts.is_empty() && complete == 0 && pending.is_empty())
     }
 
     pub(super) fn accept(&self, update: &Value, id: i64, epoch: u64) -> Result<()> {
@@ -362,8 +385,12 @@ impl Worker<'_> {
                     return Ok(());
                 }
                 if j.status == Status::Done || cmd == "/resend" {
-                    j.start_delivery();
-                    j.cached_asr_only = !asr_preview;
+                    if cmd == "/resend" && self.before_uploaded_asr(&j)? {
+                        metadata::retry_original(&mut j);
+                    } else {
+                        j.start_delivery();
+                        j.cached_asr_only = !asr_preview;
+                    }
                     j.progress_id = None;
                 } else if metadata::pending(&j) {
                     if !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id) {

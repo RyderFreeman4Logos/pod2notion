@@ -107,6 +107,17 @@ pub(super) fn pending(job: &Job) -> bool {
         .any(|receipt| receipt.message_id.is_none())
 }
 
+pub(super) fn retry_original(job: &mut Job) {
+    if let Some(delivery) = &mut job.metadata
+        && delivery
+            .receipts
+            .last()
+            .is_some_and(|r| r.message_id.is_none())
+    {
+        delivery.receipts.pop();
+    }
+}
+
 pub(super) fn recover(job: &mut Job, msg: &Value, bot_id: i64) -> bool {
     let Some(receipt) = [&mut job.metadata, &mut job.translated_metadata]
         .into_iter()

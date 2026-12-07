@@ -519,6 +519,81 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.file_gets, requests)
         self.assertEqual(len(self.paid()), 1)
 
+    def original_audio_fixture(self):
+        self.groups("max_audio_input_bytes=100000\n")
+        self.cap = 100_000
+        topic = 92
+        source = (self.root / "input.m4a").read_bytes()
+        (self.root / "file-limit").write_text("100000")
+
+        def attach(n, caption=""):
+            item = group(n, caption, user=23, topic=topic)
+            fid = f"initial_audio_{n}"
+            path = f"audio/{fid}.m4a"
+            attrs = {"file_id": fid, "file_unique_id": "initial-audio", "file_size": len(source)}
+            self.files[fid] = {**attrs, "file_path": path}
+            self.file_bodies[path] = source
+            del item["message"]["text"]
+            item["message"]["audio"] = {**attrs, "file_name": "Archive.m4a"}
+            item["message"]["caption"] = caption
+            return item
+
+        return topic, attach
+
+    def test_uploaded_audio_resend_before_asr_uses_normal_cost_gates(self):
+        topic, attach = self.original_audio_fixture()
+        self.drop_response = "Episode description ("
+        self.poll(attach(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        receipts = self.job()["metadata"]["receipts"]
+        self.assertIsNotNone(receipts[0]["message_id"])
+        self.assertIsNone(receipts[1]["message_id"])
+        (lost,) = [key for key, msg in self.text_messages.items()
+                   if msg["text"].startswith("Episode description (")]
+        del self.text_messages[lost]  # The mock send had no durable effect at Telegram.
+        self.assertFalse(self.paid())
+        self.assertFalse(self.ledger())
+        self.assertFalse(self.media)
+        gets = list(self.file_gets)
+
+        self.extra += "confirm_over_secs=1\n"
+        self.poll(attach(2, "/resend"))
+        self.assertEqual(self.job()["status"], "AwaitingConfirm")
+        self.assertFalse(self.job().get("cached_asr_only", False))
+        self.assertFalse(self.paid())
+        self.extra += "daily_budget_usd=0\n"
+        self.poll(group(3, "/confirm " + self.job()["ticket"], user=23, topic=topic))
+        self.assertEqual(self.job()["status"], "AwaitingOwnerApproval")
+        self.assertFalse(self.paid())
+        self.poll(dm(4, "/approve " + self.job()["ticket"]))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.job()["metadata"]["receipts"][0], receipts[0])
+        for heading in ("Episode title (", "Episode description ("):
+            self.assertEqual(sum(msg["text"].startswith(heading)
+                                 for msg in self.text_messages.values()), 1)
+        self.assertEqual(self.file_gets, gets)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(sum(map(len, self.ledger().values())), 1)
+        self.assertEqual([kind for kind, *_ in self.media],
+                         ["audio", "document", "document", "audio"])
+
+    def test_uploaded_audio_resend_preserves_unknown_asr_request(self):
+        _, attach = self.original_audio_fixture()
+        (self.root / "lose-asr").touch()
+        self.poll(attach(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        pending, = self.data.glob("episodes/*/r1/part-*/request.json")
+        request = pending.read_bytes()
+        ledger = self.ledger()
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(sum(map(len, ledger.values())), 1)
+        self.poll(attach(2, "/resend"))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(pending.read_bytes(), request)
+        self.assertEqual(self.ledger(), ledger)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual([kind for kind, *_ in self.media], ["audio"])
+
     def test_multichannel_approval_and_ledger_use_both_tracks(self):
         self.groups('confirm_over_secs=1\nasr_usd_per_hour=3600\ndaily_budget_usd=20\n')
         self.top = "[asr]\nmulti_channel=2\n"
