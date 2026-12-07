@@ -59,6 +59,7 @@ fn parse_schema(s: &str) -> Option<(View, SchemaVersion)> {
 #[derive(Deserialize)]
 pub struct Response {
     pub text: String,
+    pub(crate) language_code: Option<String>,
     words: Vec<Word>,
 }
 impl Response {
@@ -86,10 +87,10 @@ impl Response {
 #[derive(Deserialize)]
 pub(crate) struct Word {
     pub(crate) text: String,
-    start: Option<f64>,
-    end: Option<f64>,
+    pub(crate) start: Option<f64>,
+    pub(crate) end: Option<f64>,
     speaker_id: Option<String>,
-    channel_index: Option<serde_json::Value>,
+    pub(crate) channel_index: Option<serde_json::Value>,
     #[serde(rename = "type")]
     pub(crate) kind: Option<serde_json::Value>,
     pub(crate) logprob: Option<serde_json::Value>,

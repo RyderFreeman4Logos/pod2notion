@@ -37,6 +37,33 @@ if tool == "hymt":
     sys.exit(0)
 if tool == "md2audio":
     assert args and args[0] == "synth", args
+    if "--segment-plan" in args:
+        import hashlib
+        import wave
+
+        assert len(args) == 7 and args[1] == "--segment-plan" and args[3] == "--provider-config" and args[5] == "-o"
+        plan_path = Path(args[2])
+        assert Path(args[4]).is_file()
+        plan = json.loads(plan_path.read_text())
+        assert set(plan) == {"schema", "target_language", "provider", "authorization_ref", "segments"}
+        assert plan["schema"] == "md2audio.segment-plan.v1" and plan["provider"] == "local_hq"
+        assert plan["authorization_ref"] == "synthetic-flite-fixture" and plan["target_language"] in ("zh", "en")
+        for i, entry in enumerate(plan["segments"], 1):
+            assert entry["id"] == f"c{i:06d}"
+            assert entry["text"].strip()
+            ref = entry["reference"]
+            clip = (plan_path.parent / ref["audio_path"]).resolve()
+            assert clip.is_relative_to(plan_path.parent.resolve())
+            assert hashlib.sha256(clip.read_bytes()).hexdigest() == ref["sha256"]
+            assert ("text" in ref) == (ref["mode"] == "icl")
+            with wave.open(str(clip)) as f:
+                assert 3 <= f.getnframes()/f.getframerate() <= 15
+                assert f.getsampwidth() == 2
+            interval = entry["source"]
+            assert interval["start_ms"] <= interval["reference_start_ms"] < interval["reference_end_ms"] <= interval["end_ms"]
+        Path(args[6]).write_bytes((root / "tts.mp3").read_bytes())
+        fail_once("lose-dubbing")
+        sys.exit(0)
     assert "--no-strip" in args, args
     input_path = Path(args[args.index("-o") + 2])
     assert input_path.is_file(), f"missing md2audio input: {input_path}"
@@ -115,7 +142,7 @@ if tool == "yt-dlp":
         data["filepath"] = str(Path("source.m4a").absolute())
     reply(data)
 if tool == "ffprobe":
-    reply({"streams": [{"index": 0,"sample_rate":"8000","channels":1}], "format": {"duration": "54001" if (root/"long").exists() else "1400"}})
+    reply({"streams": [{"index": 0,"sample_rate":"8000","sample_fmt":"s16","channels":1}], "format": {"duration": "54001" if (root/"long").exists() else "1400"}})
 if tool == "ffmpeg":
     if any("Number_of_samples" in arg for arg in args):
         source = Path(args[args.index("-i") + 1])
@@ -138,6 +165,8 @@ if tool == "elevenlabs":
     if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
         fail_once("lose-second")
     fail_once("lose-asr")
+    if (root / "dubbing-asr.json").is_file():
+        reply(json.loads((root / "dubbing-asr.json").read_text()))
     if "--use-multi-channel" in args:
         words = [
             dict(text="first track", start=0.1, end=1.7, channel_index=0, type="word"),

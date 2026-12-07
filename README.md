@@ -103,6 +103,36 @@ pod2notion render "$episode" --format vtt --stdout -o ./output
 
 本地录音使用 `ingest --audio-file FILE`，无需公开链接。文件先按原字节导入缓存，同一份音频即使改名也复用已有节目和 ASR。默认保留原音频，`retain_audio = false` 可在处理后清理缓存副本。预览会准备缓存并显示待提交时长与费用估算。
 
+### 保留原声特征的译配
+
+`dub` 从已保存的 ASR 版次和原始音频准备私有参考。它结合原始词时间、
+停顿、标点和逐声道音量判断切分位置。每段使用自身的连续音频，ASR 说话人
+标签只用于核对旧译文范围。即使存在停顿也需要实际试听。无间隔换人、未标注的
+背景声或重叠发言可能需要人工判断。短于 3 秒、长于 15 秒或带有明确重叠警告的
+参考会留在检查清单，生成配音计划时会提示。不会填充静音来凑时长。
+
+```bash
+pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID
+pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID --approve-review REVIEW_SHA256
+pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID --approve-review REVIEW_SHA256 --provider-config provider.toml
+```
+
+第一步只做本地准备，输出检查清单路径和 SHA-256。试听参考并确认有权使用和
+分享该声音后，使用实际审批记录和对应摘要。可加 `--revision N` 选择 ASR 版次。
+默认用 xvector，可重复 `--icl-chunk c000004` 为指定段附上原文，或
+`--mode icl` 为每段附上原文。审核摘要绑定目标语言和 ICL 设置。
+
+第二步优先复用范围完全符合的译文，只通过 hymt 翻译其他片段。独立片段的译文
+措辞可以与 Markdown 的段落译文不同。它生成 `md2audio.segment-plan.v1`，
+私有清单保存采样率、半开原始采样区间、词索引和修订指纹。已有原文、译文和
+预设语音继续保存在各自缓存中。带 `--provider-config` 时交给 md2audio
+合成，输出名称有 `synthetic-dub` 标记。当前服务配置需要 8–48 kHz 单声道
+或双声道 PCM16。其他格式可导出原解码精度的 WAV 供本地评审。
+
+参考目录位于相应版次的 `dubbing/` 下，不会自动发布。手动清理该目录前先
+确认其中保存的审批记录、方案和合成结果是否仍需保留。缺少原片时请恢复匹配
+的缓存文件。旧版裁剪版次若缺少精确采样区间，无法生成可验证的来源映射。
+
 Markdown 与 Notion 默认输出 `compact-v3`，译文使用 `translated-v2`。段落定位为 `S00001–S00012` 或 `S00001`。简洁读稿仍保留发布日期、来源、ASR 版次与指纹，以及全文结束标记。原始响应、`segments.json` 和字幕保留时间。`--timestamped` 可显式导出保留时间的紧凑视图（`compact-v2`），`--granular` 输出含逐段时间的 `granular-v2`。这两个选项可用于 `ingest`、`resume` 和 `render`。节目目录中的 `rN/transcript.original.md` 始终保存默认读稿。旧版导出可以从缓存离线重放到新版，维持原有段号与指纹；同一节目重新发布会更新原 Notion 页面。
 
 默认视图在说话人、源音频分片、原生章节、非连续段号、时间回退或 ≥ 2.5 秒停顿处切分。较长段落优先在 700 字符前后 250 字符内选句末，其次选至少 0.75 秒的停顿。1500 字符为硬上限，单个超长原始段仍完整保留。`rN/segment-text.json` 保留每个 ASR 分片的原生词序和空白，以及从既有段号到 UTF-8 字节范围的映射。默认读稿原样保留段内空格，段首尾去空白，CRLF、CR、LF 各显示为一个空格。显式 `--timestamped` 使用旧版段落拼接，方便比较。yt-dlp 提供结构化章节时，原文和译文保留原始章名及映射的段号范围；章节间的空隙也保留。章节和段落的时间可在显式时间视图及本地数据中查阅。

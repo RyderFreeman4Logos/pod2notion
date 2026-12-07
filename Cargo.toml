@@ -18,6 +18,7 @@ clap = { version = "4", features = ["derive", "env"] }
 icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 toml = "1"
 url = "2.5"

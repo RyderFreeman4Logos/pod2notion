@@ -58,6 +58,70 @@ class Workflow(unittest.TestCase):
         self.assertIn("checksum mismatch", self.call("ingest", "--audio-file", same, success=False).stderr)
         self.assertEqual(cached.read_bytes(), b"corrupt")
 
+    def test_dubbing_self_references_and_verified_mock_cli(self):
+        import hashlib
+        import re
+        import shutil
+
+        source = self.root / "Source.wav"
+        ffmpeg = shutil.which("ffmpeg")
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+            r"aevalsrc=if(between(t\,4\,8)\,0\,0.1*sin(2*PI*(440+100*gte(t\,8))*t)):s=24000:d=12",
+            "-c:a", "pcm_s16le", source], check=True)
+        subprocess.run([ffmpeg, "-v", "error", "-i", source, self.root / "tts.mp3"], check=True)
+        for name in ("ffmpeg", "ffprobe"):
+            (self.bin / name).unlink()
+            (self.bin / name).symlink_to(shutil.which(name))
+        for name in ("hymt", "md2audio"):
+            (self.bin / name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        opts = ("ingest", "--audio-file", source, "--no-notion")
+        asr = self.root / "dubbing-asr.json"
+        words = [dict(text="你好，世界。", start=0.2, end=3.8, type="word", speaker_id="speaker_0"),
+                 dict(text=" ", type="spacing"),
+                 dict(text="This is the answer.", start=8.2, end=11.8, type="word", speaker_id="speaker_0")]
+        asr.write_text(json.dumps({"text": "你好，世界。 This is the answer.", "words": words}))
+        self.call(*opts)
+        ep = self.episode
+        original = ep / "r1" / "transcript.original.md"
+        raw = ep / "r1" / "part-0000" / "asr.raw.json"
+        retained = (original.read_bytes(), raw.read_bytes())
+        dub = ("dub", ep.name, "--target", "zh", "--authorization-ref", "synthetic-flite-fixture",
+               "--icl-chunk", "c000002")
+        prepared = self.call(*dub)
+        manifest = Path(prepared.stdout.strip())
+        evidence = json.loads(manifest.read_text())
+        review = re.search(r"Review SHA-256 ([0-9a-f]{64})", prepared.stderr)[1]
+        self.assertEqual(review, hashlib.sha256(manifest.read_bytes()).hexdigest())
+        self.assertEqual([(c["start_sample"], c["end_sample"]) for c in evidence["chunks"]],
+                         [(4800, 91200), (196800, 283200)])
+        self.assertEqual([w["index"] for c in evidence["chunks"] for w in c["words"]], [0, 2])
+        self.assertFalse((self.root / "hymt-inputs").exists())
+        self.assertIn("approval does not match", self.call(*dub, "--approve-review", "bad", success=False).stderr)
+        approved = (*dub, "--approve-review", review)
+        plan = json.loads(Path(self.call(*approved).stdout.strip()).read_text())
+        self.assertEqual(["xvector", "icl"], [c["reference"]["mode"] for c in plan["segments"]])
+        self.assertEqual("This is the answer.", plan["segments"][1]["reference"]["text"])
+        self.assertNotIn("text", plan["segments"][0]["reference"])
+        self.assertEqual([c["text"] for c in plan["segments"]], ["zh 你好，世界。", "zh This is the answer."])
+        provider = self.root / "provider.toml"
+        provider.touch()
+        (self.root / "lose-dubbing").touch()
+        self.call(*approved, "--provider-config", provider, success=False)
+        self.assertFalse(list(manifest.parent.glob("*.mp3")))
+        result = Path(self.call(*approved, "--provider-config", provider).stdout.strip())
+        self.assertEqual(result.read_bytes(), (self.root / "tts.mp3").read_bytes())
+        self.assertEqual(len((self.root / "hymt-inputs").read_text().splitlines()), 2)
+        self.assertEqual((original.read_bytes(), raw.read_bytes()), retained)
+        self.assertEqual(self.count_asr(), 1)
+
+        words[0].pop("speaker_id")
+        words[2]["speaker_id"] = "speaker_9"
+        asr.write_text(json.dumps({"text": "你好，世界。 This is the answer.", "words": words}))
+        self.call(*opts, "--retranscribe")
+        evidence2 = json.loads(Path(self.call(*dub).stdout.strip()).read_text())
+        self.assertEqual([c["sha256"] for c in evidence["chunks"]], [c["sha256"] for c in evidence2["chunks"]])
+        self.assertEqual((original.read_bytes(), raw.read_bytes()), retained)
+
     def test_native_settings_validate_and_preserve_legacy_replay(self):
         self.call(URL, "--no-notion")
         ep = self.episode

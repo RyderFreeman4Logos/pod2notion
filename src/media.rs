@@ -514,6 +514,7 @@ pub fn verify_channels(source: &Path, channel_count: Option<u8>) -> Result<()> {
 pub(crate) struct Stream {
     pub rate: u32,
     pub channels: u32,
+    pub sample_format: String,
 }
 
 pub(crate) fn stream(source: &Path) -> Result<Stream> {
@@ -525,7 +526,7 @@ pub(crate) fn stream(source: &Path) -> Result<Stream> {
                 "-select_streams",
                 "a:0",
                 "-show_entries",
-                "stream=sample_rate,channels",
+                "stream=sample_rate,channels,sample_fmt",
                 "-of",
                 "json",
             ])
@@ -547,6 +548,10 @@ pub(crate) fn stream(source: &Path) -> Result<Stream> {
     Ok(Stream {
         rate,
         channels: channels as u32,
+        sample_format: stream["sample_fmt"]
+            .as_str()
+            .context("missing sample format")?
+            .into(),
     })
 }
 

@@ -1,5 +1,6 @@
 mod asr;
 mod doc;
+mod dubbing;
 mod edition;
 mod filename;
 mod keyterms;
@@ -94,6 +95,14 @@ enum Action {
         revision: Option<u32>,
         #[command(flatten)]
         options: second_pass::Options,
+    },
+    /// Prepare reviewed private source references and a translated audio plan
+    Dub {
+        episode: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[command(flatten)]
+        options: dubbing::Options,
     },
     Status {
         episode: String,
@@ -931,6 +940,15 @@ fn run() -> Result<()> {
             #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
             let rate = 0.20;
             second_pass::run(&ep, &id, num, options, rate)
+        }
+        Action::Dub {
+            episode,
+            revision,
+            options,
+        } => {
+            let path = dubbing::run(&root, &episode, revision, &options)?;
+            println!("{}", path.display());
+            Ok(())
         }
         Action::Status { episode: id } => {
             let ep = episode(&root, &id)?;
