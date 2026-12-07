@@ -322,6 +322,21 @@ Start `pod2notion --config /path/to/config.toml telegram run` with the existing 
 
 The bot posts silent progress as fresh messages through download, transcription, translation, speech synthesis and delivery. Progress includes elapsed time and part or passage counts when available. Completion and failure also arrive as fresh messages. After a new status arrives, the bot removes the preceding status when Telegram allows it. Episode attachments use the full source title in their captions, within Telegram’s caption limit. During file uploads the bot refreshes Telegram's native upload indicator in the destination chat or topic. The bot allows copying and forwarding messages and files subject to the chat's own settings.
 
+The bot also accepts audio attachments, audio sent as a file, and voice notes.
+Send `/pod --vad`, `/pod --no-vad`, or `/pod --asr-preview` in the caption.
+For a URL, put the flags before the link. A preview shows duration and estimated
+ASR cost without submitting audio to ASR. The bot pins the selected VAD default
+when it queues a job. Repost an audio attachment in the original topic to retry.
+
+Hosted Telegram supports audio downloads up to 20 MB. Use the local Bot API
+transport for larger files. Set `telegram.local_audio_file_root` to the absolute
+directory containing locally returned Bot API file paths. The bot enforces its
+own `telegram.max_audio_input_bytes` and storage limits. Group ownership,
+topic, approval and queue checks apply to both transports.
+[Telegram Bot API](https://core.telegram.org/bots/api#getfile)
+
+The preview includes removed audio seconds and estimated savings. An accepted job retains its VAD setting across configuration changes and retries.
+
 By default the bot accepts public HTTPS YouTube video and X status links and passes reconstructed platform URLs to yt-dlp. To support other public yt-dlp sites, set `telegram.restricted_downloader` to an absolute executable path. This operator-managed wrapper must accept the yt-dlp argument vector, enforce public-only egress for its process **and all descendants** (DNS changes, redirects, manifests and media requests included), deny access to local/internal resources, and return the usual discovery/download JSON. Use a restricted network namespace or an enforcing egress proxy with direct network access disabled. Merely forwarding to yt-dlp provides no network isolation. Both discovery and download, including source recovery, invoke this same executable. A missing or failing wrapper stops the job. Only HTTP(S) URLs with public DNS names, default ports and no embedded credentials are admitted in this mode. The bot revalidates the discovered source before downloading. Ordinary CLI ingestion retains its own yt-dlp configuration.
 
 Use `telegram.voices`, `single_voice` and `language` for casting. By default, TTS stops if the voice pool is smaller than the speaker count. Set `telegram.random_reuse = true` to let additional speakers share voices with a fixed assignment per speaker and episode. This setting is mutually exclusive with `single_voice`, including local TTS. For md2audio's local backend set `single_voice = true`, `local_tts = true` and optionally `volume = "1.50"` and one numeric voice ID (default 0). The ordinary CLI also accepts `--single-voice --local-tts --volume 1.50` with `--translate LANG --audio`. Local and Edge syntheses have separate caches. To publish the original transcript after delivery, set `telegram.notion_parent` to an authorized private page or data source. Set it to `"workspace"` for private top-level pages if the Notion connection supports them. The initial publication records the destination, and later runs synchronize the same page and send its verified URL.

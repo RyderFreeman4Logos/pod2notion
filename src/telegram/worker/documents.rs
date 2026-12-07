@@ -47,7 +47,7 @@ pub(crate) struct Config {
     ocr_hosted: bool,
     orig_voice_zh: Option<String>,
     orig_voice_en: Option<String>,
-    local_file_root: Option<PathBuf>,
+    pub(super) local_file_root: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -296,7 +296,7 @@ impl Worker<'_> {
         );
         fs::create_dir(&incoming)?;
         let stage = tempfile::tempdir_in(&incoming)?;
-        let candidate = self.bot.download_document(
+        let candidate = self.bot.download_file(
             &doc.file_id,
             stage.path(),
             &doc.name,

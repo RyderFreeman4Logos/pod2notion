@@ -65,6 +65,8 @@ pub struct Config {
     mode: Option<Mode>,
     endpoint: Option<String>,
     max_upload_bytes: Option<u64>,
+    max_audio_input_bytes: Option<u64>,
+    local_audio_file_root: Option<std::path::PathBuf>,
 }
 
 impl Default for Config {
@@ -97,6 +99,8 @@ impl Default for Config {
             mode: None,
             endpoint: None,
             max_upload_bytes: None,
+            max_audio_input_bytes: None,
+            local_audio_file_root: None,
         }
     }
 }
@@ -108,6 +112,19 @@ impl Config {
             Mode::Local
         })
     }
+    fn audio_input_limit(&self) -> u64 {
+        self.max_audio_input_bytes
+            .unwrap_or_else(|| self.audio_transport_limit().min(2_000_000_000))
+    }
+
+    fn audio_transport_limit(&self) -> u64 {
+        if self.mode() == Mode::Local {
+            self.max_data_bytes
+        } else {
+            20_000_000
+        }
+    }
+
     fn transport(&self) -> Result<(Url, u64)> {
         let (url, limit) = match self.mode() {
             Mode::Cloud => {
@@ -367,6 +384,9 @@ impl Bot {
         written?;
         read?;
         ensure!(body.len() <= 4_194_304, "Telegram response too large");
+        if verb == "GET" && status.code() == Some(63) {
+            return Err(TooLarge.into());
+        }
         ensure!(status.success(), "Telegram {verb} transport failed");
         Ok(body)
     }

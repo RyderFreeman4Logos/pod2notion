@@ -268,8 +268,7 @@ pub fn download(
 }
 
 /// Copy the upload before hashing or probing so later changes to the input cannot alter the cache.
-pub(crate) fn import(root: &Path, input: &Path, limit: Option<u64>) -> Result<String> {
-    use std::io::Read;
+pub(crate) fn import(root: &Path, input: &Path) -> Result<String> {
     ensure!(input.metadata()?.is_file(), "expected a regular audio file");
     fs::create_dir_all(root)?;
     let mut staged = tempfile::NamedTempFile::new_in(root.canonicalize()?)?;
@@ -278,16 +277,18 @@ pub(crate) fn import(root: &Path, input: &Path, limit: Option<u64>) -> Result<St
         input_file.metadata()?.is_file(),
         "expected a regular audio file"
     );
-    let bytes = if let Some(limit) = limit {
-        std::io::copy(&mut input_file.take(limit.saturating_add(1)), &mut staged)?
-    } else {
-        std::io::copy(&mut input_file, &mut staged)?
-    };
+    std::io::copy(&mut input_file, &mut staged)?;
+    import_snapshot(root, staged.path(), input)
+}
+
+pub(crate) fn import_snapshot(root: &Path, staged: &Path, input: &Path) -> Result<String> {
+    let meta = staged.symlink_metadata()?;
     ensure!(
-        bytes > 0 && limit.is_none_or(|limit| bytes <= limit),
-        "empty or oversized audio input"
+        meta.is_file() && meta.len() > 0,
+        "empty or invalid audio input"
     );
-    let hash = digest(staged.path())?;
+    let bytes = meta.len();
+    let hash = digest(staged)?;
     let title = input
         .file_stem()
         .and_then(|s| s.to_str())
@@ -334,7 +335,7 @@ pub(crate) fn import(root: &Path, input: &Path, limit: Option<u64>) -> Result<St
             "cached upload identity mismatch"
         );
     }
-    let duration = probe(staged.path())?;
+    let duration = probe(staged)?;
     meta.duration = Some(duration);
     if !metadata.try_exists()? {
         save(&metadata, &meta)?;
@@ -351,7 +352,7 @@ pub(crate) fn import(root: &Path, input: &Path, limit: Option<u64>) -> Result<St
         hash,
     };
     audio.path(&ep, true)?;
-    install_audio(&ep, staged.path(), audio)?;
+    install_audio(&ep, staged, audio)?;
     Ok(id)
 }
 

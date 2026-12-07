@@ -147,6 +147,7 @@ class TelegramFixture(unittest.TestCase):
                     case.assertNotIn("protect_content", fields)
                     case.wire.append((method, fields))
                     status = 200
+                    description = case.description
                     if method == "getMe":
                         result = {"id": 42, "username": BOT}
                     elif method == "getFile":
@@ -172,9 +173,12 @@ class TelegramFixture(unittest.TestCase):
                             case.assertEqual(fields["action"], "upload_document")
                             result = True
                         elif method == "deleteMessage":
+                            if status == 200:
+                                # A resumed job may retry after Telegram already deleted its progress card.
+                                if case.text_messages.pop((chat, fields["message_id"]), None) is None:
+                                    status = 400
+                                    description = "Bad Request: message to delete not found"
                             result = status == 200
-                            if result:
-                                del case.text_messages[chat, fields["message_id"]]
                         elif method == "sendMessage":
                             result = None
                             if status == 200:
@@ -229,7 +233,7 @@ class TelegramFixture(unittest.TestCase):
                                     case.audio_messages[chat, result["message_id"]] = result
                     reply = {"ok":True, "result":result}
                     if status != 200:
-                        reply = {"ok":False, "error_code":status, "description":case.description,
+                        reply = {"ok":False, "error_code":status, "description":description,
                                  "parameters":{"retry_after":case.retry_after(method)}}
                     payload = b"proxy limit" if status == 413 else json.dumps(reply).encode()
                     self.send_response(status)
@@ -353,6 +357,102 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
 
 class Delivery(TelegramFixture):
+    def test_unauthorized_and_oversized_audio_attachments_never_download(self):
+        self.extra = "max_audio_input_bytes=500000\n"
+        entries = []
+        for n, user, size in [(1, 98, 40), (2, ME, 500_001)]:
+            item = update(n, user=user, chat=user, message_id=1000+n)
+            del item["message"]["text"]
+            item["message"]["voice"] = {"file_id":"upload_id", "file_unique_id":"unique", "file_size":size}
+            entries.append(item)
+        self.poll(*entries)
+        self.assertNotIn("getFile", self.requests)
+        message, = [s for s in self.messages if "download limit" in s]
+        self.assertIn("500000-byte", message)
+        self.assertIn("Send a smaller file", message)
+        self.assertNotIn("upload_id", message)
+        self.assertEqual(self.calls(), [])
+
+    def test_uploaded_audio_voice_file_preview_and_job_vad_pin(self):
+        self.cap = 2_000_000
+        self.top = "vad = true\n"
+        self.extra = "confirm_over_secs=1\nmax_audio_input_bytes=2000000\n"
+        (self.root / "file-limit").write_text("2000000")
+        source = self.root / "archive.wav"
+        if MODE == "local":
+            self.extra += f'local_audio_file_root="{self.root}"\n'
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            r"aevalsrc=if(between(t\,2\,12)\,0\,0.1*sin(2*PI*440*t)):s=16000:d=14",
+            "-c:a", "pcm_s16le", source], check=True)
+        raw = source.read_bytes()
+        (self.root / "dubbing-asr.json").write_text(json.dumps({
+            "text": "Hello.", "words": [{"text":"Hello.", "start":0.2, "end":1.7, "speaker_id":"speaker_0"}]
+        }))
+
+        def attach(n, kind, caption, unique="owner-same-audio"):
+            fid = f"upload_{n}"
+            remote = f"audio/source_{n}.wav"
+            attrs = {"file_id": fid, "file_unique_id": unique, "file_size": len(raw)}
+            local_path = str(source) if MODE == "local" and kind == "audio" else remote
+            self.files[fid] = {**attrs, "file_path": local_path}
+            self.file_bodies[remote] = raw
+            item = update(n, message_id=1000+n)
+            msg = item["message"]
+            del msg["text"]
+            msg[kind] = attrs if kind == "voice" else {**attrs, "file_name": "My upload.WAV"}
+            msg["caption"] = caption
+            return item
+
+        self.poll(attach(1, "audio", "/pod --no-vad --asr-preview"))
+        quote, = [text for text in self.messages if text.startswith("ASR preview.")]
+        self.assertIn("14.00 billable seconds", quote)
+        self.assertIn("Removed 0.000 audio seconds, estimated savings $0.000000.", quote)
+        self.assertIn("No ASR submitted.", quote)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(len(self.file_gets), 0 if MODE == "local" else 1)
+        self.poll(attach(2, "audio", "/pod --vad --asr-preview", unique="trim-preview"))
+        quote = [text for text in self.messages if text.startswith("ASR preview.")][-1]
+        self.assertIn("7.00 billable seconds", quote)
+        self.assertIn("Removed 7.000 audio seconds, estimated savings $0.000389.", quote)
+        self.assertIn("No ASR submitted.", quote)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(list((self.data / "episodes").glob("*/revision.json")))
+
+        self.poll(attach(3, "voice", "/pod"))
+        def records():
+            return [json.loads(p.read_text()) for p in (self.state/"jobs").glob("*.json")]
+        active, = [j for j in records() if not j["asr_preview"]]
+        self.assertEqual(active["status"], "AwaitingConfirm")
+        self.assertTrue(active["vad_default"])
+        self.assertTrue(any("/confirm " + active["ticket"] in text for text in self.messages))
+        self.assertEqual(len(self.paid()), 0)
+
+        self.top = "vad = false\n"
+        self.poll(update(4, "/confirm " + active["ticket"], message_id=1004))
+        active, = [j for j in records() if not j["asr_preview"]]
+        self.assertEqual(active["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+        ep, = (self.data / "episodes").iterdir()
+        plan = json.loads((ep / "r1" / "plan.json").read_text())
+        self.assertTrue(plan["settings"]["vad"])
+        self.assertEqual(plan["parts"][0]["samples"]["ranges"], [[0, 56000], [168001, 224000]])
+        audio = json.loads((ep / "audio.json").read_text())
+        self.assertEqual((ep / audio["file"]).read_bytes(), raw)
+        self.assertFalse(any(row[0] == "yt-dlp" for row in self.calls()))
+
+        seen = list(self.file_gets)
+        self.poll(attach(5, "document", "/pod"))
+        self.assertEqual(self.file_gets, seen)
+        self.assertEqual(len(self.paid()), 1)
+
+        self.poll(attach(6, "document", "/pod --no-vad"))
+        self.assertTrue(any("VAD is pinned" in text for text in self.messages))
+        active, = [j for j in records() if not j["asr_preview"]]
+        self.assertEqual(active["status"], "Done")
+        self.assertTrue(active["vad_default"])
+        self.assertEqual(self.file_gets, seen)
+        self.assertEqual(len(self.paid()), 1)
+
     def test_multichannel_approval_and_ledger_use_both_tracks(self):
         self.groups('confirm_over_secs=1\nasr_usd_per_hour=3600\ndaily_budget_usd=20\n')
         self.top = "[asr]\nmulti_channel=2\n"

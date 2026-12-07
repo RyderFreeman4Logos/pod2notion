@@ -57,6 +57,7 @@ impl Worker<'_> {
             if j.chat != chat
                 || j.swap.is_some()
                 || j.document.is_some()
+                || j.asr_preview
                 || (j.user != user && !owner)
             {
                 return None;

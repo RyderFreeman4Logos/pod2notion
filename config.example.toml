@@ -23,6 +23,8 @@ model = "scribe_v3"
 
 # Only used by the explicit telegram command. Inject POD2NOTION_TELEGRAM_TOKEN separately.
 # [telegram]
+# max_audio_input_bytes = 20_000_000
+# local_audio_file_root = "/var/lib/telegram-bot-api" # local mode only
 # mode = "cloud"
 # max_upload_bytes = 50000000
 # For the official --local server:

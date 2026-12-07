@@ -121,6 +121,17 @@ fn validate(settings: &crate::Config) -> Result<()> {
     let (_, budget) = cfg.transport()?;
     cfg.doc.validate(cfg.mode() == super::Mode::Local)?;
     ensure!(
+        (1..=cfg.audio_transport_limit()).contains(&cfg.audio_input_limit()),
+        "max_audio_input_bytes outside Telegram transport limit"
+    );
+    if let Some(root) = &cfg.local_audio_file_root {
+        ensure!(
+            cfg.mode() == super::Mode::Local && root.is_absolute() && root.is_dir(),
+            "local_audio_file_root requires an absolute directory in local mode"
+        );
+    }
+
+    ensure!(
         cfg.retry_upload_bytes.is_none_or(|n| n > 0 && n < budget),
         "retry_upload_bytes must be positive and below max_upload_bytes"
     );

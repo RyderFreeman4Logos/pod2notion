@@ -4,6 +4,7 @@ pub(super) mod documents;
 mod metadata;
 mod progress;
 mod swap;
+mod uploads;
 use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
 use anyhow::{Context, Result, ensure};
@@ -51,6 +52,14 @@ struct Job {
     url: String,
     #[serde(default)]
     document: Option<documents::Document>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload: Option<uploads::Upload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vad: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vad_default: Option<bool>,
+    #[serde(default)]
+    asr_preview: bool,
     update: i64,
     #[serde(default)]
     epoch: u64,
@@ -643,13 +652,18 @@ impl Worker<'_> {
             return self.process_swap(path, job, &pin);
         }
         let downloader = cfg.restricted_downloader.as_deref();
-        let url = source(&job.url, downloader.is_some())?;
         check_space(self.root, cfg)?;
-        let id = if job.cached_asr_only {
-            crate::locate_cached(self.root, &url.fetch, &url)?
-                .context("cached episode is missing")?
+        let uploaded = job.upload.is_some();
+        let id = if uploaded {
+            self.uploaded_episode(path, job)?
         } else {
-            crate::locate_with(self.root, &url.fetch, downloader)?
+            let url = source(&job.url, downloader.is_some())?;
+            if job.cached_asr_only {
+                crate::locate_cached(self.root, &url.fetch, &url)?
+                    .context("cached episode is missing")?
+            } else {
+                crate::locate_with(self.root, &url.fetch, downloader)?
+            }
         };
         let ep = crate::episode(self.root, &id)?.canonicalize()?;
         ensure!(
@@ -659,7 +673,10 @@ impl Worker<'_> {
         let meta: crate::media::Metadata = store::read(&ep.join("metadata.json"))?;
         ensure!(id == meta.key(), "episode identity mismatch");
         // Older aliases may resolve to a different status ID. Revalidate the recorded download URL.
-        let download_url = Some(source(&meta.webpage_url, downloader.is_some())?.fetch);
+        let download_url = (!uploaded)
+            .then(|| source(&meta.webpage_url, downloader.is_some()))
+            .transpose()?
+            .map(|url| url.fetch);
         job.filename = meta.filename();
         job.title = meta.title.chars().take(1024).collect();
         let publish = self.publish(job);
@@ -668,8 +685,14 @@ impl Worker<'_> {
             Some(VoiceMode::SingleVoice) => (false, true, &cfg.voices[..cfg.voices.len().min(1)]),
             None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
         };
+        let mut settings = self.cfg.clone();
+        let vad_default = *job.vad_default.get_or_insert(settings.vad.unwrap_or(false));
+        settings.vad = Some(vad_default);
+        store::save(path, job)?;
         let run = Run {
             download_url,
+            vad: job.vad,
+            asr_preview: job.asr_preview,
             cached_asr_only: job.cached_asr_only,
             downloader: cfg.restricted_downloader.clone(),
             download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
@@ -693,7 +716,7 @@ impl Worker<'_> {
             self.root,
             &id,
             &run,
-            self.cfg,
+            &settings,
             &mut Stages(Some(&mut Delivery {
                 worker: self,
                 duration: 0.0,
@@ -704,6 +727,25 @@ impl Worker<'_> {
                 episode_dir: &ep,
             })),
         )?;
+        if job.asr_preview {
+            let quote: Value = serde_json::from_str(&out)?;
+            let seconds = quote["remaining_billable_seconds"]
+                .as_f64()
+                .context("invalid ASR preview")?;
+            let cost = quote["estimated_usd"]
+                .as_f64()
+                .context("invalid ASR cost estimate")?;
+            let removed = quote["removed_audio_seconds"]
+                .as_f64()
+                .context("invalid removed audio duration")?;
+            let savings = quote["estimated_savings_usd"]
+                .as_f64()
+                .context("invalid ASR savings estimate")?;
+            job.notice = Some(format!(
+                "ASR preview. {seconds:.2} billable seconds, estimated ${cost:.6}. Removed {removed:.3} audio seconds, estimated savings ${savings:.6}. No ASR submitted."
+            ));
+            return Ok(());
+        }
         job.notice = Some(if publish {
             format!("Completed.\n{out}")
         } else {
@@ -725,7 +767,11 @@ impl Worker<'_> {
     }
     fn notices(&self, path: &Path, job: &mut Job) -> Result<()> {
         if let Some(msg) = job.notice.clone() {
-            let text = if job.status == Status::Done && job.swap.is_none() && !self.publish(job) {
+            let text = if job.status == Status::Done
+                && job.swap.is_none()
+                && !job.asr_preview
+                && !self.publish(job)
+            {
                 "Completed."
             } else {
                 &msg
@@ -848,6 +894,10 @@ impl Worker<'_> {
                             "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it.".into()
                         } else if job.document.is_some() {
                             "Check the operator log, then repost the document with the same caption to retry.".into()
+                        } else if let Some(limit) = e.downcast_ref::<uploads::DownloadLimit>() {
+                            limit.to_string().into()
+                        } else if job.upload.is_some() {
+                            "Check the operator log, then repost the original audio in this topic to retry.".into()
                         } else if job.swap.is_some() {
                             "Check the operator log and reply to the original translated audio with /swapvoices to resume.".into()
                         } else if metadata::pending(&job) {

@@ -551,6 +551,8 @@ fn process_stages(
         keyterms::validate(&settings.model, &settings.keyterms)?;
         if let Some(events) = &mut stages.0
             && r.recover_id.is_none()
+            && !r.asr_preview
+            && !settings.vad
             && let Some(duration) = meta.duration.filter(|d| d.is_finite() && *d > 0.)
         {
             events.preflight(id, &rev_name, duration, settings.billable_seconds(duration))?;
@@ -850,7 +852,7 @@ fn run() -> Result<()> {
             run,
         } => {
             if let Some(input) = audio_file {
-                let id = media::import(&root, &input, None)?;
+                let id = media::import(&root, &input)?;
                 process(&root, &id, &run, &cfg)
             } else if let Some(url) = url {
                 process_url(&root, &url, &run, &cfg)
