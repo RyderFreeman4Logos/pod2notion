@@ -211,9 +211,9 @@ class TelegramFixture(unittest.TestCase):
                             if case.files:
                                 stage = key
                             else:
-                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech|中文译文|中文配音) \(\d+/\d+\)(?: · (?:Swapped voices|已交换音色))?$", label)[1]
-                                stage = {"中文译文": "Translation", "中文配音": "Speech"}.get(stage, stage)
-                                case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech") else "document")
+                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech|中文译文|中文配音|中文 AI 合成配音|AI-translated synthetic dubbing) \(\d+/\d+\)(?: · (?:Swapped voices|已交换音色))?$", label)[1]
+                                stage = {"中文译文": "Translation", "中文配音": "Speech", "中文 AI 合成配音": "DubbedSpeech", "AI-translated synthetic dubbing": "DubbedSpeech"}.get(stage, stage)
+                                case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech", "DubbedSpeech") else "document")
                             case.times.append((stage, time.monotonic()))
                             if case.reject and case.reject[0][0] == stage:
                                 _, status = case.reject.pop(0)
@@ -358,6 +358,71 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
 
 class Delivery(TelegramFixture):
+    def test_approved_dubbing_delivery_keeps_preset_and_reference_assets_separate(self):
+        import hashlib
+
+        self.cap = 2_000_000
+        source = self.root / "rehearsal.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            r"aevalsrc=if(between(t\,4\,8)\,0\,0.1*sin(2*PI*440*t)):s=24000:d=12",
+            "-c:a", "aac", source], check=True)
+        source.replace(self.root / "input.m4a")
+        words = [{"text": "This is synthetic speech.", "start": 0.2, "end": 3.8,
+                  "type": "word", "speaker_id": "speaker_0"},
+                 {"text": " ", "type": "spacing"},
+                 {"text": "So is this speech.", "start": 8.2, "end": 11.8,
+                  "type": "word", "speaker_id": "speaker_1"}]
+        (self.root / "dubbing-asr.json").write_text(json.dumps({
+            "text": "".join(word["text"] for word in words), "language_code": "eng", "words": words}))
+        self.poll(update(1, message_id=1001))
+        original = self.job()
+        self.assertEqual(original["status"], "Done")
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        completion = self.text_messages[ME, original["progress_id"]]
+        ep, = (self.data / "episodes").iterdir()
+        opts = ("dub", ep.name, "--target", "zh", "--authorization-ref", "synthetic-flite-fixture")
+        manifest = Path(self.call(*opts).stdout.strip())
+        review = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        config = self.root / "providers.toml"
+        config.touch()
+        (self.root / "lose-dubbing").touch()
+        scoped = (*opts, "--approve-review", review, "--provider-config", config, "--telegram-chat", str(ME))
+        self.call(*scoped, expected=1)
+        self.assertFalse((ep / "dubbing-delivery").exists())
+        result = self.call(*scoped)
+        approval = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", result.stderr)[1]
+        self.assertTrue(Path(result.stdout.strip()).is_file())
+
+        def request(n, command, reply, key=approval):
+            item = update(n, f"/{command} {key}", message_id=1000 + n)
+            item["message"]["reply_to_message"] = reply
+            return item
+
+        other = self.call(*scoped[:-1], str(OWNER))
+        wrong_chat = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", other.stderr)[1]
+        before = self.calls()
+        self.poll(request(2, "dub", {**completion, "forward_origin": {"type": "user"}}))
+        self.assertEqual(len(self.media), 4)
+        self.poll(request(3, "dub", completion, wrong_chat))
+        self.assertEqual(len(self.media), 4)
+        self.assertIn("No matching dubbing approval", self.messages[-1])
+        self.poll(request(4, "dub", completion))
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech", "DubbedSpeech"])
+        self.assertIn("zh ", self.media[-1][1])
+        self.assertIn("中文 AI 合成配音", self.media[-1][1])
+        self.assertTrue(any("synthetic-dub" in name for name in self.upload_names))
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(list((self.state / "jobs").glob("*.json"))), 2)
+        self.poll(request(5, "dub", completion))
+        self.assertEqual(len(self.media), 5)
+        self.poll(request(6, "resend_dub", completion))
+        self.assertEqual(self.media[-1][0], "DubbedSpeech")
+        self.assertEqual(len(self.media), 6)
+        self.assertIsInstance(self.media[-1][2], str)
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertFalse(any("references/" in str(payload) for _, payload in self.wire))
+
     def test_translated_captions_use_cached_target_metadata_on_legacy_resend(self):
         title = "Original bilingual title 🎧 " + "🎵" * 650
         description = "Source description " + "文字" * 2100

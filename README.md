@@ -158,6 +158,13 @@ pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID --approve-rev
 命令按照候选目录的修改时间清理该版次已到期的本地候选。未设置期限时保留候选。
 设为 `0` 可用同一命令清理该版次的候选。清理需要显式执行。
 
+需要把已合成的配音交付给 Telegram 时，运行同一条已审核的 `dub` 命令，
+并加上 `--telegram-chat CHAT_ID`。群组可用 `--telegram-topic TOPIC_ID`
+限定交付话题。命令输出批准编号。授权请求人在原节目完成消息下回复
+`/dub APPROVAL` 即可交付，重新发送用 `/resend_dub APPROVAL`。只有审核
+通过且已完成的 MP3 可交付。Telegram 配音有独立收据、语种和合成标记。
+参考音频和原文审核清单仅保存在本地私有目录。
+
 参考目录位于相应版次的 `dubbing/` 下，不会自动发布。手动清理该目录前先
 确认其中保存的审批记录、方案和合成结果是否仍需保留。缺少原片时请恢复匹配
 的缓存文件。旧版裁剪版次若缺少精确采样区间，无法生成可验证的来源映射。

@@ -1,6 +1,7 @@
 //! Single poller per bot. Commit each job mutation before acknowledging its update.
 mod control;
 pub(super) mod documents;
+mod dubbing;
 mod metadata;
 mod progress;
 mod swap;
@@ -82,6 +83,8 @@ struct Job {
     cast_messages: Vec<swap::CastMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     swap: Option<crate::edition::Baseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dub: Option<dubbing::Delivery>,
     smaller: Vec<Artifact>,
     #[serde(default)]
     message_id: Option<i64>,
@@ -502,9 +505,15 @@ impl Worker<'_> {
             file.starts_with(artifact_root),
             "artifact outside delivery source"
         );
-        let is_audio = matches!(kind, Artifact::OriginalAudio | Artifact::Speech);
+        let is_audio = matches!(
+            kind,
+            Artifact::OriginalAudio | Artifact::Speech | Artifact::DubbedSpeech
+        );
         let swapped = job.swap.is_some();
-        let lang = job.translation_language(cfg.language);
+        let lang = match &job.dub {
+            Some(pin) => self.dubbing_language(job, pin)?,
+            None => job.translation_language(cfg.language),
+        };
         let variant_suffix = if swapped { ".swapped" } else { "" };
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
@@ -528,6 +537,7 @@ impl Worker<'_> {
                     .map_or(label, |(_, revision)| revision);
                 let variant = match kind {
                     Artifact::OriginalAudio => format!("{revision}-original"),
+                    Artifact::DubbedSpeech => format!("{revision}-synthetic-dub"),
                     _ => format!("{revision}-speech-{}{variant_suffix}", lang.code()),
                 };
                 let title = if kind == Artifact::OriginalAudio {
@@ -556,6 +566,12 @@ impl Worker<'_> {
                 let local = match (job.document.is_none(), lang, kind) {
                     (true, crate::edition::Language::Zh, Artifact::Translation) => "中文译文",
                     (true, crate::edition::Language::Zh, Artifact::Speech) => "中文配音",
+                    (true, crate::edition::Language::Zh, Artifact::DubbedSpeech) => {
+                        "中文 AI 合成配音"
+                    }
+                    (true, crate::edition::Language::En, Artifact::DubbedSpeech) => {
+                        "AI-translated synthetic dubbing"
+                    }
                     _ => "",
                 };
                 let localized;
@@ -595,7 +611,9 @@ impl Worker<'_> {
                     .extension()
                     .and_then(|s| s.to_str())
                     .context("missing attachment extension")?;
-                let language = if job.document.is_none()
+                let language = if kind == Artifact::DubbedSpeech {
+                    format!(".{}.synthetic-dub", lang.code())
+                } else if job.document.is_none()
                     && matches!(kind, Artifact::Translation | Artifact::Speech)
                 {
                     format!(".{}{variant_suffix}", lang.code())
@@ -670,13 +688,16 @@ impl Worker<'_> {
             Artifact::Transcript => "translation",
             Artifact::Translation => "TTS",
             Artifact::Speech if self.publish(job) => "publication",
-            Artifact::Speech => "completion",
+            Artifact::Speech | Artifact::DubbedSpeech => "completion",
         }
         .into();
         self.progress.set(&job.stage);
         store::save(path, job)
     }
     fn process(&self, path: &Path, job: &mut Job) -> Result<()> {
+        if let Some(pin) = job.dub.clone() {
+            return self.process_dubbing(path, job, &pin);
+        }
         let cfg = &self.cfg.telegram;
         if cfg.local_tts && matches!(job.voice_mode, Some(VoiceMode::RandomReuse)) {
             job.stage = "TTS".into();
@@ -959,6 +980,8 @@ impl Worker<'_> {
                             uploads::METADATA_RECOVERY.into()
                         } else if job.upload.is_some() {
                             "Check the operator log, then repost the original audio in this topic to retry.".into()
+                        } else if job.dub.is_some() {
+                            "Check the dubbing approval and local cache. Reply to the original completion with /dub and the approval to retry.".into()
                         } else if job.swap.is_some() {
                             "Check the operator log and reply to the original translated audio with /swapvoices to resume.".into()
                         } else if metadata::pending(&job) {

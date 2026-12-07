@@ -144,6 +144,9 @@ impl Worker<'_> {
         }
         let cfg = &self.cfg.telegram;
         let owner = cfg.owner_user_id == Some(user);
+        if matches!(cmd, "/dub" | "/resend_dub") {
+            return self.accept_dubbing(msg, id, epoch, raw, cmd == "/resend_dub");
+        }
         if cmd == "/swapvoices" {
             return self.accept_swap(msg, id, epoch, raw);
         }
@@ -636,12 +639,14 @@ impl StageEvents for Delivery<'_, '_> {
                 .worker
                 .deliver_metadata(self.job, self.path, self.meta, None)?,
             Artifact::Transcript => self.meta.title.clone(),
-            Artifact::Translation | Artifact::Speech => self.worker.deliver_metadata(
-                self.job,
-                self.path,
-                self.meta,
-                Some((self.episode_dir, lang)),
-            )?,
+            Artifact::Translation | Artifact::Speech | Artifact::DubbedSpeech => {
+                self.worker.deliver_metadata(
+                    self.job,
+                    self.path,
+                    self.meta,
+                    Some((self.episode_dir, lang)),
+                )?
+            }
         };
         self.worker.deliver(
             self.job,

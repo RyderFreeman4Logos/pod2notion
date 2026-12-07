@@ -386,6 +386,8 @@ enum Artifact {
     Transcript,
     Translation,
     Speech,
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    DubbedSpeech,
 }
 
 /// All callbacks run under the episode lock. Returning an error stops the pipeline.

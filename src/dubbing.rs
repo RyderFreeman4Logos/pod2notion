@@ -1,3 +1,6 @@
+#[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+pub(crate) mod share;
+
 use crate::{asr, edition, media, render, store};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, ValueEnum};
@@ -39,6 +42,14 @@ pub(crate) struct Options {
     /// Optionally run md2audio using an operator-managed provider configuration.
     #[arg(long, requires = "approve_review")]
     provider_config: Option<PathBuf>,
+    /// Authorize delivery of the resulting dubbed MP3 to this Telegram chat.
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    #[arg(long, requires = "provider_config", allow_hyphen_values = true)]
+    telegram_chat: Option<i64>,
+    /// Restrict authorized delivery to this forum topic.
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    #[arg(long, requires = "telegram_chat")]
+    telegram_topic: Option<i64>,
 }
 
 impl Options {
@@ -50,6 +61,10 @@ impl Options {
             icl_chunk: Vec::new(),
             approve_review: None,
             provider_config: None,
+            #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+            telegram_chat: None,
+            #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+            telegram_topic: None,
         }
     }
 }
@@ -1137,16 +1152,31 @@ pub(crate) fn run_locked(ep: &Path, id: &str, number: u32, opt: &Options) -> Res
         )?;
         (path, digest)
     };
-    match &opt.provider_config {
-        Some(config) => synthesize(
-            &bundle,
-            target,
-            &path,
-            &digest,
-            &ProviderConfig::read(config)?,
-        ),
-        None => Ok(path),
+    let Some(config) = &opt.provider_config else {
+        return Ok(path);
+    };
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    if let Some(chat) = opt.telegram_chat {
+        ensure!(
+            chat != 0 && opt.telegram_topic.is_none_or(|id| chat < 0 && id > 0),
+            "invalid Telegram chat or forum topic"
+        );
     }
+    let config = ProviderConfig::read(config)?;
+    let output = synthesize(&bundle, target, &path, &digest, &config)?;
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    if let Some(chat) = opt.telegram_chat {
+        let approval = share::TelegramShare::write(
+            ep,
+            &manifest,
+            &output,
+            (chat, opt.telegram_topic),
+            (id, number, language),
+            (&review, &digest, &config.sha256),
+        )?;
+        eprintln!("Telegram dubbing approval {approval}");
+    }
+    Ok(output)
 }
 
 pub(crate) struct ProviderConfig {
