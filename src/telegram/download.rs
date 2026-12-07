@@ -1,5 +1,5 @@
-//! Stage Telegram documents atomically inside the worker's job directory.
-use super::{Bot, worker::json_args};
+//! Stage Telegram files atomically inside the worker's job directory.
+use super::{Bot, TooLarge, worker::json_args};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use std::{
@@ -9,7 +9,7 @@ use std::{
 };
 
 impl Bot {
-    pub(super) fn download_document(
+    pub(super) fn download_file(
         &self,
         file_id: &str,
         dir: &Path,
@@ -23,14 +23,13 @@ impl Bot {
                 .and_then(|name| name.to_str())
                 == Some(filename)
                 && !filename.chars().any(char::is_control),
-            "invalid document filename"
+            "invalid Telegram filename"
         );
         let info = self.request("getFile", &json_args(json!({"file_id":file_id})))?;
         let expected = info["file_size"].as_u64();
-        ensure!(
-            expected.is_none_or(|n| n <= limit),
-            "document exceeds download limit"
-        );
+        if expected.is_some_and(|n| n > limit) {
+            return Err(TooLarge.into());
+        }
         let path = info["file_path"]
             .as_str()
             .context("Telegram did not return a file path")?;
@@ -39,7 +38,7 @@ impl Bot {
         if Path::new(path).is_absolute() {
             ensure!(self.local, "unexpected absolute hosted file path");
             let root = local_root
-                .context("configure telegram.doc.local_file_root for local Bot API files")?
+                .context("configure the Telegram local file root for local Bot API files")?
                 .canonicalize()?;
             let file = Path::new(path).canonicalize()?;
             ensure!(
@@ -47,10 +46,9 @@ impl Bot {
                 "file outside local Bot API directory"
             );
             let input = fs::File::open(file)?;
-            ensure!(
-                input.metadata()?.len() <= limit,
-                "document exceeds download limit"
-            );
+            if input.metadata()?.len() > limit {
+                return Err(TooLarge.into());
+            }
             io::copy(&mut input.take(limit.saturating_add(1)), tmp.as_file_mut())?;
         } else {
             ensure!(
@@ -73,15 +71,22 @@ impl Bot {
                 self.endpoint, self.token, path
             );
             let status = self.curl("GET", "900", limit, &config)?;
+            if std::str::from_utf8(&status)?.trim() == "413" {
+                return Err(TooLarge.into());
+            }
+
             ensure!(
                 std::str::from_utf8(&status)?.trim() == "200",
                 "Telegram file download failed"
             );
         }
         let size = tmp.as_file().metadata()?.len();
+        if size > limit {
+            return Err(TooLarge.into());
+        }
         ensure!(
-            size <= limit && expected.is_none_or(|n| size == n),
-            "invalid downloaded document size"
+            expected.is_none_or(|n| size == n),
+            "invalid downloaded file size"
         );
         tmp.as_file().sync_all()?;
         let dest = dir.join(filename);

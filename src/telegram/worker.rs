@@ -1,9 +1,11 @@
 //! Single poller per bot. Commit each job mutation before acknowledging its update.
 mod control;
 pub(super) mod documents;
+mod dubbing;
 mod metadata;
 mod progress;
 mod swap;
+mod uploads;
 use super::{Bot, Config, Rejected, TooLarge, audio, runtime::Runtime};
 use crate::{Artifact, Export, Run, Stages, edition::Edition, store, url_norm};
 use anyhow::{Context, Result, ensure};
@@ -51,6 +53,18 @@ struct Job {
     url: String,
     #[serde(default)]
     document: Option<documents::Document>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upload: Option<uploads::Upload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vad: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vad_default: Option<bool>,
+    #[serde(default)]
+    asr_preview: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_preset: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edition: Option<crate::edition::Edition>,
     update: i64,
     #[serde(default)]
     epoch: u64,
@@ -71,6 +85,8 @@ struct Job {
     cast_messages: Vec<swap::CastMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     swap: Option<crate::edition::Baseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dub: Option<dubbing::Delivery>,
     smaller: Vec<Artifact>,
     #[serde(default)]
     message_id: Option<i64>,
@@ -253,6 +269,27 @@ fn message_topic(msg: &Value) -> Option<i64> {
 }
 
 impl Job {
+    fn translation_language(&self, fallback: crate::edition::Language) -> crate::edition::Language {
+        self.swap
+            .as_ref()
+            .map(|pin| pin.language)
+            .or_else(|| self.edition.as_ref().and_then(|edition| edition.translate))
+            .or_else(|| self.casting.as_ref().map(|casting| casting.language))
+            .or_else(|| {
+                self.sent.iter().find_map(|receipt| {
+                    let suffix = receipt.filename.strip_prefix(&self.filename)?;
+                    if suffix.starts_with(".zh.") {
+                        Some(crate::edition::Language::Zh)
+                    } else if suffix.starts_with(".en.") {
+                        Some(crate::edition::Language::En)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(fallback)
+    }
+
     fn start_delivery(&mut self) {
         self.smaller.clear();
         self.metadata = None;
@@ -446,7 +483,8 @@ impl Worker<'_> {
         Ok(jobs)
     }
     fn publish(&self, job: &Job) -> bool {
-        self.cfg.telegram.notion_parent.is_some()
+        !(job.cached_asr_only && job.voice_mode.is_some())
+            && self.cfg.telegram.notion_parent.is_some()
             && (job.chat > 0 || self.cfg.telegram.group_notion_publish)
     }
     fn deliver(
@@ -454,7 +492,7 @@ impl Worker<'_> {
         job: &mut Job,
         path: &Path,
         artifact_root: &Path,
-        label: &str,
+        (label, caption_title): (&str, Option<&str>),
         kind: Artifact,
         file: &Path,
     ) -> Result<()> {
@@ -469,9 +507,15 @@ impl Worker<'_> {
             file.starts_with(artifact_root),
             "artifact outside delivery source"
         );
-        let is_audio = matches!(kind, Artifact::OriginalAudio | Artifact::Speech);
+        let is_audio = matches!(
+            kind,
+            Artifact::OriginalAudio | Artifact::Speech | Artifact::DubbedSpeech
+        );
         let swapped = job.swap.is_some();
-        let lang = job.swap.as_ref().map_or(cfg.language, |pin| pin.language);
+        let lang = match &job.dub {
+            Some(pin) => self.dubbing_language(job, pin)?,
+            None => job.translation_language(cfg.language),
+        };
         let variant_suffix = if swapped { ".swapped" } else { "" };
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
@@ -495,6 +539,7 @@ impl Worker<'_> {
                     .map_or(label, |(_, revision)| revision);
                 let variant = match kind {
                     Artifact::OriginalAudio => format!("{revision}-original"),
+                    Artifact::DubbedSpeech => format!("{revision}-synthetic-dub"),
                     _ => format!("{revision}-speech-{}{variant_suffix}", lang.code()),
                 };
                 let title = if kind == Artifact::OriginalAudio {
@@ -517,12 +562,33 @@ impl Worker<'_> {
             let mut resize = false;
             for (index, part) in parts.iter().enumerate() {
                 let edition = if swapped { " · Swapped voices" } else { "" };
-                let suffix = format!(" {kind:?} ({}/{}){edition}", index + 1, parts.len());
+                let part_number = format!("({}/{})", index + 1, parts.len());
+                let suffix = format!(" {kind:?} {part_number}{edition}");
                 let receipt_label = format!("{label}{suffix}");
-                let caption = if job.title.is_empty() {
+                let local = match (job.document.is_none(), lang, kind) {
+                    (true, crate::edition::Language::Zh, Artifact::Translation) => "中文译文",
+                    (true, crate::edition::Language::Zh, Artifact::Speech) => "中文配音",
+                    (true, crate::edition::Language::Zh, Artifact::DubbedSpeech) => {
+                        "中文 AI 合成配音"
+                    }
+                    (true, crate::edition::Language::En, Artifact::DubbedSpeech) => {
+                        "AI-translated synthetic dubbing"
+                    }
+                    _ => "",
+                };
+                let localized;
+                let shown_suffix = if local.is_empty() {
+                    suffix.as_str()
+                } else {
+                    let variant = if swapped { " · 已交换音色" } else { "" };
+                    localized = format!(" {local} {part_number}{variant}");
+                    localized.as_str()
+                };
+                let title = caption_title.unwrap_or(&job.title);
+                let caption = if title.is_empty() {
                     receipt_label.clone()
                 } else {
-                    attachment_caption(&job.title, &format!(" ·{suffix}"))
+                    attachment_caption(title, &format!(" ·{shown_suffix}"))
                 };
                 // The delivery receipt identifies the artifact, regardless of caption wording.
                 let variant =
@@ -547,7 +613,9 @@ impl Worker<'_> {
                     .extension()
                     .and_then(|s| s.to_str())
                     .context("missing attachment extension")?;
-                let language = if job.document.is_none()
+                let language = if kind == Artifact::DubbedSpeech {
+                    format!(".{}.synthetic-dub", lang.code())
+                } else if job.document.is_none()
                     && matches!(kind, Artifact::Translation | Artifact::Speech)
                 {
                     format!(".{}{variant_suffix}", lang.code())
@@ -622,13 +690,16 @@ impl Worker<'_> {
             Artifact::Transcript => "translation",
             Artifact::Translation => "TTS",
             Artifact::Speech if self.publish(job) => "publication",
-            Artifact::Speech => "completion",
+            Artifact::Speech | Artifact::DubbedSpeech => "completion",
         }
         .into();
         self.progress.set(&job.stage);
         store::save(path, job)
     }
     fn process(&self, path: &Path, job: &mut Job) -> Result<()> {
+        if let Some(pin) = job.dub.clone() {
+            return self.process_dubbing(path, job, &pin);
+        }
         let cfg = &self.cfg.telegram;
         if cfg.local_tts && matches!(job.voice_mode, Some(VoiceMode::RandomReuse)) {
             job.stage = "TTS".into();
@@ -643,13 +714,18 @@ impl Worker<'_> {
             return self.process_swap(path, job, &pin);
         }
         let downloader = cfg.restricted_downloader.as_deref();
-        let url = source(&job.url, downloader.is_some())?;
         check_space(self.root, cfg)?;
-        let id = if job.cached_asr_only {
-            crate::locate_cached(self.root, &url.fetch, &url)?
-                .context("cached episode is missing")?
+        let uploaded = job.upload.is_some();
+        let id = if uploaded {
+            self.uploaded_episode(path, job)?
         } else {
-            crate::locate_with(self.root, &url.fetch, downloader)?
+            let url = source(&job.url, downloader.is_some())?;
+            if job.cached_asr_only {
+                crate::locate_cached(self.root, &url.fetch, &url)?
+                    .context("cached episode is missing")?
+            } else {
+                crate::locate_with(self.root, &url.fetch, downloader)?
+            }
         };
         let ep = crate::episode(self.root, &id)?.canonicalize()?;
         ensure!(
@@ -659,28 +735,57 @@ impl Worker<'_> {
         let meta: crate::media::Metadata = store::read(&ep.join("metadata.json"))?;
         ensure!(id == meta.key(), "episode identity mismatch");
         // Older aliases may resolve to a different status ID. Revalidate the recorded download URL.
-        let download_url = Some(source(&meta.webpage_url, downloader.is_some())?.fetch);
+        let download_url = (!uploaded)
+            .then(|| source(&meta.webpage_url, downloader.is_some()))
+            .transpose()?
+            .map(|url| url.fetch);
         job.filename = meta.filename();
         job.title = meta.title.chars().take(1024).collect();
         let publish = self.publish(job);
-        let (random_reuse, single_voice, voices) = match job.voice_mode {
-            Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
-            Some(VoiceMode::SingleVoice) => (false, true, &cfg.voices[..cfg.voices.len().min(1)]),
-            None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
+        let edition = match &job.edition {
+            Some(edition) => edition.clone(),
+            None if job.no_preset => {
+                let mut edition = Edition::default();
+                edition.translate = Some(job.translation_language(cfg.language));
+                job.edition = Some(edition.clone());
+                edition
+            }
+            None => {
+                let (random_reuse, single_voice, voices) = match job.voice_mode {
+                    Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
+                    Some(VoiceMode::SingleVoice) => {
+                        (false, true, &cfg.voices[..cfg.voices.len().min(1)])
+                    }
+                    None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
+                };
+                let edition = Edition::delivery(
+                    job.translation_language(cfg.language),
+                    voices,
+                    random_reuse,
+                    single_voice,
+                    cfg.local_tts,
+                    cfg.volume.clone(),
+                )?
+                .with_casting_preference(cfg.casting_preference())?
+                .with_provider_selection(&cfg.external_voices)?;
+                job.edition = Some(edition.clone());
+                edition
+            }
         };
+        let mut settings = self.cfg.clone();
+        let vad_default = *job.vad_default.get_or_insert(settings.vad.unwrap_or(false));
+        settings.vad = Some(vad_default);
+        settings.casting = Default::default();
+        store::save(path, job)?;
         let run = Run {
             download_url,
+            vad: job.vad,
+            asr_preview: job.asr_preview,
             cached_asr_only: job.cached_asr_only,
+            cached_recast: job.cached_asr_only && job.voice_mode.is_some(),
             downloader: cfg.restricted_downloader.clone(),
             download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
-            edition: Edition::delivery(
-                cfg.language,
-                voices,
-                random_reuse,
-                single_voice,
-                cfg.local_tts,
-                cfg.volume.clone(),
-            )?,
+            edition,
             export: Export {
                 output_dir: ep.join("delivery"),
                 ..Export::default()
@@ -693,7 +798,7 @@ impl Worker<'_> {
             self.root,
             &id,
             &run,
-            self.cfg,
+            &settings,
             &mut Stages(Some(&mut Delivery {
                 worker: self,
                 duration: 0.0,
@@ -704,6 +809,25 @@ impl Worker<'_> {
                 episode_dir: &ep,
             })),
         )?;
+        if job.asr_preview {
+            let quote: Value = serde_json::from_str(&out)?;
+            let seconds = quote["remaining_billable_seconds"]
+                .as_f64()
+                .context("invalid ASR preview")?;
+            let cost = quote["estimated_usd"]
+                .as_f64()
+                .context("invalid ASR cost estimate")?;
+            let removed = quote["removed_audio_seconds"]
+                .as_f64()
+                .context("invalid removed audio duration")?;
+            let savings = quote["estimated_savings_usd"]
+                .as_f64()
+                .context("invalid ASR savings estimate")?;
+            job.notice = Some(format!(
+                "ASR preview. {seconds:.2} billable seconds, estimated ${cost:.6}. Removed {removed:.3} audio seconds, estimated savings ${savings:.6}. No ASR submitted."
+            ));
+            return Ok(());
+        }
         job.notice = Some(if publish {
             format!("Completed.\n{out}")
         } else {
@@ -725,7 +849,11 @@ impl Worker<'_> {
     }
     fn notices(&self, path: &Path, job: &mut Job) -> Result<()> {
         if let Some(msg) = job.notice.clone() {
-            let text = if job.status == Status::Done && job.swap.is_none() && !self.publish(job) {
+            let text = if job.status == Status::Done
+                && job.swap.is_none()
+                && !job.asr_preview
+                && !self.publish(job)
+            {
                 "Completed."
             } else {
                 &msg
@@ -835,10 +963,17 @@ impl Worker<'_> {
                         let guidance: std::borrow::Cow<'static, str> = if let Some(shortage) =
                             e.downcast_ref::<crate::edition::VoiceShortage>()
                         {
-                            format!(
-                                "{} speaker labels, {} distinct {} voices. Choose how to continue:\n/resume --random-reuse {url}\n/resume --single-voice {url}",
-                                shortage.speakers, shortage.voices, shortage.language.code()
-                            ).into()
+                            let prefix = format!(
+                                "{} speaker labels, {} distinct {} voices.",
+                                shortage.speakers,
+                                shortage.voices,
+                                shortage.language.code()
+                            );
+                            if job.upload.is_some() {
+                                format!("{prefix} Repost the same audio with /resume --random-reuse or /resume --single-voice in its caption.").into()
+                            } else {
+                                format!("{prefix} Choose how to continue:\n/resume --random-reuse {url}\n/resume --single-voice {url}").into()
+                            }
                         } else if job.stage == "TTS"
                             && self.cfg.telegram.local_tts
                             && matches!(job.voice_mode, Some(VoiceMode::RandomReuse))
@@ -848,6 +983,14 @@ impl Worker<'_> {
                             "This document requires OCR. Ask the operator to enable telegram.doc.ocr_hosted, then repost it.".into()
                         } else if job.document.is_some() {
                             "Check the operator log, then repost the document with the same caption to retry.".into()
+                        } else if let Some(limit) = e.downcast_ref::<uploads::DownloadLimit>() {
+                            limit.to_string().into()
+                        } else if job.upload.is_some() && metadata::pending(&job) {
+                            uploads::METADATA_RECOVERY.into()
+                        } else if job.upload.is_some() {
+                            "Check the operator log, then repost the original audio in this topic to retry.".into()
+                        } else if job.dub.is_some() {
+                            "Check the dubbing approval and local cache. Reply to the original job status with /dub and the approval to retry.".into()
                         } else if job.swap.is_some() {
                             "Check the operator log and reply to the original translated audio with /swapvoices to resume.".into()
                         } else if metadata::pending(&job) {
@@ -869,7 +1012,13 @@ impl Worker<'_> {
                         } else {
                             "Check the operator log, then send /resume URL.".into()
                         };
-                        job.notice = Some(format!("Failed at {}. {guidance}", job.stage));
+                        let dub_hint =
+                            if job.preset_failed_after_translation(self.cfg.telegram.language) {
+                                "To deliver approved dubbing, reply here with /dub APPROVAL. "
+                            } else {
+                                ""
+                            };
+                        job.notice = Some(format!("Failed at {}. {dub_hint}{guidance}", job.stage));
                         store::save(&path, &job)?;
                     }
                 }

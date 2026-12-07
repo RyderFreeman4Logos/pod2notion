@@ -358,11 +358,7 @@ pub fn source_fingerprint(dir: &Path, plan: &Plan) -> Result<String> {
     Ok(format!("blake3:{}", hash(&serde_json::to_vec(&identity)?)))
 }
 fn submission_secs(part: &Part) -> Result<f64> {
-    let seconds = if part.kept.is_empty() {
-        part.end - part.start
-    } else {
-        part.kept.iter().map(|[a, b]| b - a).sum()
-    };
+    let seconds = part.duration();
     ensure!(
         seconds.is_finite() && seconds > 0.,
         "invalid ASR part duration"
@@ -568,6 +564,7 @@ pub fn transcribe(
         let input = if media::provider_format(source)
             && plan.parts.len() == 1
             && p.kept.is_empty()
+            && p.samples.is_none()
             && p.start == 0.
             && p.end == audio.duration
         {
@@ -692,6 +689,7 @@ mod tests {
                 start: 0.0,
                 end: 12.5,
                 kept: vec![],
+                samples: None,
             }],
         }
     }

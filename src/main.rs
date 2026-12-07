@@ -1,5 +1,6 @@
 mod asr;
 mod doc;
+mod dubbing;
 mod edition;
 mod filename;
 mod keyterms;
@@ -45,8 +46,11 @@ enum Action {
     /// Download, transcribe, export and optionally publish an episode
     Ingest {
         url: Option<String>,
-        #[arg(long, conflicts_with = "url", required_unless_present = "url")]
+        #[arg(long, conflicts_with_all = ["url", "audio_file"], required_unless_present_any = ["url", "audio_file"])]
         batch: Option<PathBuf>,
+        /// Ingest a local audio file without a URL
+        #[arg(long, conflicts_with = "url")]
+        audio_file: Option<PathBuf>,
         #[command(flatten)]
         run: Run,
     },
@@ -92,6 +96,26 @@ enum Action {
         #[command(flatten)]
         options: second_pass::Options,
     },
+    /// Prepare reviewed private source references and a translated audio plan
+    Dub {
+        episode: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[command(flatten)]
+        options: dubbing::Options,
+    },
+    /// Prepare local lossless reference candidates grouped by anonymous source label
+    SpeakerReferences {
+        episode: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        /// Non-secret authorization record for local reference use
+        #[arg(long, required_unless_present = "prune")]
+        authorization_ref: Option<String>,
+        /// Remove private bundles past the configured age in this revision only
+        #[arg(long, conflicts_with = "authorization_ref")]
+        prune: bool,
+    },
     Status {
         episode: String,
     },
@@ -114,6 +138,8 @@ struct Run {
     download_limit: Option<u64>,
     #[arg(skip)]
     cached_asr_only: bool,
+    #[arg(skip)]
+    cached_recast: bool,
     #[command(flatten)]
     edition: edition::Edition,
     #[command(flatten)]
@@ -133,9 +159,9 @@ struct Run {
     contextual_keyterms: keyterms::Options,
     #[arg(long)]
     no_notion: bool,
-    /// Remove only sustained near-digital silence, retaining 1.5 s margins
-    #[arg(long)]
-    vad: bool,
+    /// Preview or remove sustained digital silence, retaining 1.5 s margins
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    vad: Option<bool>,
     #[arg(long, env = "POD2NOTION_PARENT")]
     parent: Option<String>,
     /// Start a new billable ASR revision, retaining the original
@@ -147,6 +173,9 @@ struct Run {
     /// Recover the first uncertain part from its known ElevenLabs transcription ID
     #[arg(long)]
     recover_id: Option<String>,
+    /// Export private speaker references after ASR and before source cleanup
+    #[arg(long, conflicts_with_all = ["asr_preview", "recover_id", "swap_voices"])]
+    speaker_reference_authorization_ref: Option<String>,
     /// Require publication and synchronize the existing episode page
     #[arg(long, conflicts_with = "no_notion")]
     republish: bool,
@@ -181,6 +210,10 @@ struct Config {
     #[serde(default)]
     asr: asr::Native,
     retain_audio: Option<bool>,
+    speaker_reference_retention_days: Option<u32>,
+    vad: Option<bool>,
+    #[serde(default)]
+    casting: edition::CastingPreference,
     keyterms: Option<Vec<String>>,
     #[serde(default)]
     contextual_keyterms: keyterms::Options,
@@ -353,6 +386,8 @@ enum Artifact {
     Transcript,
     Translation,
     Speech,
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    DubbedSpeech,
 }
 
 /// All callbacks run under the episode lock. Returning an error stops the pipeline.
@@ -440,7 +475,11 @@ fn process_stages(
     cfg: &Config,
     stages: &mut Stages<'_>,
 ) -> Result<String> {
-    r.edition.validate_backend()?;
+    let edition = r.edition.with_casting_preference(cfg.casting)?;
+    edition.validate_backend()?;
+    if let Some(authorization) = &r.speaker_reference_authorization_ref {
+        dubbing::validate_authorization_ref(authorization)?;
+    }
     let ep = episode(root, id)?;
     let _lock = lock(&ep)?;
     eprintln!("Episode {id}");
@@ -492,7 +531,7 @@ fn process_stages(
                 && r.language
                     .as_ref()
                     .is_none_or(|s| Some(s) == p.settings.language.as_ref())
-                && (!r.vad || p.settings.vad)
+                && r.vad.is_none_or(|vad| vad == p.settings.vad)
                 && (r.keyterms.is_empty() || r.keyterms == p.settings.keyterms)
                 && r.native_asr.or(&p.settings.native) == p.settings.native
                 && same_context,
@@ -525,7 +564,7 @@ fn process_stages(
             keyterms::select(&meta, &contextual)?
         };
         let settings = Settings {
-            vad: r.vad,
+            vad: r.vad.or(cfg.vad).unwrap_or(false),
             model,
             language: r.language.clone().or(cfg.language.clone()),
             keyterms: origins.iter().map(|origin| origin.term.clone()).collect(),
@@ -538,6 +577,8 @@ fn process_stages(
         keyterms::validate(&settings.model, &settings.keyterms)?;
         if let Some(events) = &mut stages.0
             && r.recover_id.is_none()
+            && !r.asr_preview
+            && !settings.vad
             && let Some(duration) = meta.duration.filter(|d| d.is_finite() && *d > 0.)
         {
             events.preflight(id, &rev_name, duration, settings.billable_seconds(duration))?;
@@ -547,7 +588,7 @@ fn process_stages(
         let channels = settings.native.multi_channel;
         media::verify_channels(&source, channels)?;
         let p = Plan {
-            parts: media::parts(&audio, &source, r.vad, channels)?,
+            parts: media::parts(&audio, &source, settings.vad, channels)?,
             duration: audio.duration,
             audio_hash: audio.hash,
             settings,
@@ -564,9 +605,31 @@ fn process_stages(
         let rate = cfg.telegram.asr_usd_per_hour;
         #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
         let rate = 0.20;
+        let original_seconds = plan
+            .parts
+            .iter()
+            .find_map(|part| part.samples.as_ref())
+            .map_or(plan.duration, |samples| {
+                samples.source_frames as f64 / f64::from(samples.rate)
+            });
+        let planned_seconds = plan.parts.iter().map(media::Part::duration).sum::<f64>();
+        let planned_billable = plan
+            .parts
+            .iter()
+            .map(|part| plan.settings.billable_seconds(part.duration()))
+            .sum::<f64>();
+        let removed = (original_seconds - planned_seconds).max(0.);
+        let savings = if removed > 0. {
+            (plan.settings.billable_seconds(original_seconds) - planned_billable).max(0.) * rate
+                / 3600.
+        } else {
+            0.
+        };
         return Ok(serde_json::to_string_pretty(&json!({
             "episode": id, "revision": rev_name, "settings": plan.settings,
-            "duration_seconds": plan.duration, "remaining_billable_seconds": seconds,
+            "duration_seconds": plan.duration, "original_audio_seconds": original_seconds, "planned_audio_seconds": planned_seconds,
+            "removed_audio_seconds": removed, "estimated_savings_usd": savings,
+            "remaining_billable_seconds": seconds,
             "remaining_audio_seconds": estimate.audio_seconds,
             "estimated_usd": seconds / 3600. * rate, "base_usd_per_hour": rate,
         }))?);
@@ -583,7 +646,16 @@ fn process_stages(
             "rendered revision has lost raw ASR data; restore its backup"
         );
     }
-    if stages.0.is_some() || !complete {
+    let cached_source_missing = if r.cached_recast {
+        let receipt = ep.join("audio.json");
+        !(receipt.try_exists()?
+            && read::<media::Audio>(&receipt)?
+                .path(&ep, true)?
+                .try_exists()?)
+    } else {
+        false
+    };
+    if (stages.0.is_some() || !complete) && !cached_source_missing {
         let estimate = if complete {
             asr::Submissions::default()
         } else {
@@ -639,10 +711,15 @@ fn process_stages(
     if complete {
         ensure!(r.recover_id.is_none(), "no outstanding ASR request");
     }
+    if let Some(authorization) = &r.speaker_reference_authorization_ref {
+        let options = dubbing::Options::speaker_export(authorization.clone());
+        let bundle = dubbing::run_locked(&ep, id, number, &options)?;
+        eprintln!("Speaker references: {}", bundle.display());
+    }
     let mut result;
     let document;
     let mut for_publication = None;
-    if let Some(lang) = r.edition.translate
+    if let Some(lang) = edition.translate
         && r.no_notion
         && !defer_publication
         && !r.export.granular
@@ -667,14 +744,8 @@ fn process_stages(
             asr_fingerprint: &asr_fp,
             segments_fingerprint: &seg_fp,
         };
-        let (local_output, translated_doc) = edition::generate(
-            &source,
-            &dir,
-            &r.export.output_dir,
-            lang,
-            &r.edition,
-            stages,
-        )?;
+        let (local_output, translated_doc) =
+            edition::generate(&source, &dir, &r.export.output_dir, lang, &edition, stages)?;
         let canonical_bytes = fs::read(dir.join("transcript.original.md"))?;
         atomic(
             &r.export.output_dir.join(format!("{}.md", meta.filename())),
@@ -685,7 +756,7 @@ fn process_stages(
     } else {
         let t = export(&ep, &dir, id, &r.export)?;
         let translated;
-        let (local_output, doc_ref) = if let Some(lang) = r.edition.translate {
+        let (local_output, doc_ref) = if let Some(lang) = edition.translate {
             let source = edition::SourceProvenance {
                 filename: &meta.filename(),
                 episode: id,
@@ -693,14 +764,8 @@ fn process_stages(
                 asr_fingerprint: &t.doc.asr_fingerprint,
                 segments_fingerprint: &t.doc.segments_fingerprint,
             };
-            translated = edition::generate(
-                &source,
-                &dir,
-                &r.export.output_dir,
-                lang,
-                &r.edition,
-                stages,
-            )?;
+            translated =
+                edition::generate(&source, &dir, &r.export.output_dir, lang, &edition, stages)?;
             (&translated.0, &translated.1)
         } else {
             (&t.path, &t.output)
@@ -808,8 +873,16 @@ fn run() -> Result<()> {
                 Ok(())
             },
         ),
-        Action::Ingest { url, batch, run } => {
-            if let Some(url) = url {
+        Action::Ingest {
+            url,
+            batch,
+            audio_file,
+            run,
+        } => {
+            if let Some(input) = audio_file {
+                let id = media::import(&root, &input)?;
+                process(&root, &id, &run, &cfg)
+            } else if let Some(url) = url {
                 process_url(&root, &url, &run, &cfg)
             } else {
                 let text = fs::read_to_string(batch.context("expected --batch or URL")?)?;
@@ -897,6 +970,36 @@ fn run() -> Result<()> {
             #[cfg(not(any(feature = "telegram-bot", feature = "telegram-tdlib")))]
             let rate = 0.20;
             second_pass::run(&ep, &id, num, options, rate)
+        }
+        Action::Dub {
+            episode,
+            revision,
+            options,
+        } => {
+            let path = dubbing::run(&root, &episode, revision, &options)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        Action::SpeakerReferences {
+            episode,
+            revision,
+            authorization_ref,
+            prune,
+        } => {
+            if prune {
+                let days = cfg
+                    .speaker_reference_retention_days
+                    .context("set speaker_reference_retention_days before pruning")?;
+                let removed = dubbing::prune_speaker_references(&root, &episode, revision, days)?;
+                println!("Removed {removed} expired speaker reference bundles.");
+                return Ok(());
+            }
+            let options = dubbing::Options::speaker_export(
+                authorization_ref.context("speaker reference authorization is required")?,
+            );
+            let path = dubbing::run(&root, &episode, revision, &options)?;
+            println!("{}", path.display());
+            Ok(())
         }
         Action::Status { episode: id } => {
             let ep = episode(&root, &id)?;

@@ -36,7 +36,55 @@ if tool == "hymt":
     Path(args[args.index("-o") + 1]).write_text(f"{lang} {source}")
     sys.exit(0)
 if tool == "md2audio":
+    if args[0] == "capabilities":
+        reply({"schema": "unsupported" if (root / "incompatible-md2audio").exists()
+               else "md2audio.capabilities.v1", "provider_config_schema_version": 2})
+    if args[0] in ("voices", "plan"):
+        import tomllib
+        provider_path = Path(args[args.index("--provider-config") + 1])
+        speaker_path = Path(args[args.index("--speaker-config") + 1])
+        provider = tomllib.loads(provider_path.read_text())["providers"]
+        speakers = tomllib.loads(speaker_path.read_text())
+        assert speakers["schema_version"] == 2
+        catalog = {}
+        for label, binding in speakers["speakers"].items():
+            namespace = binding.get("provider", "edge")
+            catalog[label] = {"provider": namespace,
+                "profile": "edge" if namespace == "edge" else provider[namespace]["profile"],
+                "voice": binding["voice"]}
+        if args[0] == "voices":
+            reply({"schema": "md2audio.voice-catalog.v1", "speakers": catalog})
+        assert "--multi-speaker" in args and "--local-tts" not in args
+        reply({"schema": "md2audio.turn-preview.v1", "turns": list(catalog.values())})
+
     assert args and args[0] == "synth", args
+    if "--segment-plan" in args:
+        import hashlib
+        import wave
+
+        assert len(args) == 7 and args[1] == "--segment-plan" and args[3] == "--provider-config" and args[5] == "-o"
+        plan_path = Path(args[2])
+        assert Path(args[4]).is_file()
+        plan = json.loads(plan_path.read_text())
+        assert set(plan) == {"schema", "target_language", "provider", "authorization_ref", "segments"}
+        assert plan["schema"] == "md2audio.segment-plan.v1" and plan["provider"] == "local_hq"
+        assert plan["authorization_ref"] == "synthetic-flite-fixture" and plan["target_language"] in ("zh", "en")
+        for i, entry in enumerate(plan["segments"], 1):
+            assert entry["id"] == f"c{i:06d}"
+            assert entry["text"].strip()
+            ref = entry["reference"]
+            clip = (plan_path.parent / ref["audio_path"]).resolve()
+            assert clip.is_relative_to(plan_path.parent.resolve())
+            assert hashlib.sha256(clip.read_bytes()).hexdigest() == ref["sha256"]
+            assert ("text" in ref) == (ref["mode"] == "icl")
+            with wave.open(str(clip)) as f:
+                assert 3 <= f.getnframes()/f.getframerate() <= 15
+                assert f.getsampwidth() == 2
+            interval = entry["source"]
+            assert interval["start_ms"] <= interval["reference_start_ms"] < interval["reference_end_ms"] <= interval["end_ms"]
+        Path(args[6]).write_bytes((root / "tts.mp3").read_bytes())
+        fail_once("lose-dubbing")
+        sys.exit(0)
     assert "--no-strip" in args, args
     input_path = Path(args[args.index("-o") + 2])
     assert input_path.is_file(), f"missing md2audio input: {input_path}"
@@ -44,6 +92,12 @@ if tool == "md2audio":
         assert "--speaker-config" in args and "--voice" not in args, args
         cfg_path = Path(args[args.index("--speaker-config") + 1])
         assert cfg_path.is_file(), f"missing speaker config: {cfg_path}"
+        if "--provider-config" in args:
+            import tomllib
+            provider_path = args[args.index("--provider-config") + 1]
+            assert provider_path == "/dev/stdin"
+            config = tomllib.loads(Path(provider_path).read_text())
+            assert config["schema_version"] == 2 and config["providers"]
     else:
         assert "--voice" in args and "--speaker-config" not in args, args
         assert args[args.index("--voice") + 1], args
@@ -115,8 +169,18 @@ if tool == "yt-dlp":
         data["filepath"] = str(Path("source.m4a").absolute())
     reply(data)
 if tool == "ffprobe":
-    reply({"streams": [{"index": 0,"sample_rate":"8000","channels":1}], "format": {"duration": "54001" if (root/"long").exists() else "1400"}})
+    reply({"streams": [{"index": 0,"sample_rate":"8000","sample_fmt":"s16","channels":1}], "format": {"duration": "54001" if (root/"long").exists() else "1400"}})
 if tool == "ffmpeg":
+    if any("Number_of_samples" in arg for arg in args):
+        source = Path(args[args.index("-i") + 1])
+        count = int(source.read_text()) if source.suffix == ".flac" else (54001 if (root/"long").exists() else 1400) * 8000
+        print(f"[Parsed_astats_0 @ fixture] Number of samples: {count}", file=sys.stderr)
+        sys.exit(0)
+    if "-filter:a" in args:
+        import re
+        start, end = map(int, re.search(r"start_sample=(\d+):end_sample=(\d+)", args[args.index("-filter:a") + 1]).groups())
+        Path(args[-1]).write_text(str(end - start))
+        sys.exit(0)
     Path(args[-1]).write_bytes(b"mock flac chunk")
     sys.exit(0)
 if tool == "elevenlabs":
@@ -128,6 +192,8 @@ if tool == "elevenlabs":
     if (root/"long").exists() and "part-0001" in args[args.index("--file")+1]:
         fail_once("lose-second")
     fail_once("lose-asr")
+    if (root / "dubbing-asr.json").is_file():
+        reply(json.loads((root / "dubbing-asr.json").read_text()))
     if "--use-multi-channel" in args:
         words = [
             dict(text="first track", start=0.1, end=1.7, channel_index=0, type="word"),

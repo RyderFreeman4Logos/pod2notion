@@ -5,13 +5,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{fs, path::Path};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct DeliveryState {
     reference: String,
     receipts: Vec<Receipt>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     digest: String,
     message_id: Option<i64>,
@@ -107,6 +107,17 @@ pub(super) fn pending(job: &Job) -> bool {
         .any(|receipt| receipt.message_id.is_none())
 }
 
+pub(super) fn retry_original(job: &mut Job) {
+    if let Some(delivery) = &mut job.metadata
+        && delivery
+            .receipts
+            .last()
+            .is_some_and(|r| r.message_id.is_none())
+    {
+        delivery.receipts.pop();
+    }
+}
+
 pub(super) fn recover(job: &mut Job, msg: &Value, bot_id: i64) -> bool {
     let Some(receipt) = [&mut job.metadata, &mut job.translated_metadata]
         .into_iter()
@@ -134,8 +145,8 @@ impl Worker<'_> {
         job: &mut Job,
         path: &Path,
         meta: &Metadata,
-        translated_episode: Option<&Path>,
-    ) -> Result<()> {
+        translated_episode: Option<(&Path, edition::Language)>,
+    ) -> Result<String> {
         let translated = translated_episode.is_some();
         let mut heading = "Episode";
         let mut title = meta.title.as_str();
@@ -148,10 +159,9 @@ impl Worker<'_> {
             "episode metadata"
         }
         .into();
-        if let Some(ep) = translated_episode {
+        if let Some((ep, lang)) = translated_episode {
             self.progress
                 .set("Translating episode title and description");
-            let lang = self.cfg.telegram.language;
             let dir = ep.join("metadata-translations").join(lang.code());
             fs::create_dir_all(&dir)?;
             translated_title = edition::translate_turn(&dir, lang, title, false)?;
@@ -234,6 +244,6 @@ impl Worker<'_> {
                 .message_id = Some(id);
             store::save(path, job)?;
         }
-        Ok(())
+        Ok(title.to_owned())
     }
 }

@@ -106,6 +106,7 @@ impl Window {
             start: self.start_ms as f64 / 1000.,
             end: self.end_ms as f64 / 1000.,
             kept: Vec::new(),
+            samples: None,
         }
     }
 }

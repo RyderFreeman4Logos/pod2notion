@@ -57,6 +57,7 @@ impl Worker<'_> {
             if j.chat != chat
                 || j.swap.is_some()
                 || j.document.is_some()
+                || j.asr_preview
                 || (j.user != user && !owner)
             {
                 return None;
@@ -115,6 +116,7 @@ impl Worker<'_> {
                 filename: original.filename.clone(),
                 title: original.title.clone(),
                 swap: Some(pin.clone()),
+                translated_metadata: original.translated_metadata.clone(),
                 topic: thread,
                 ..Job::default()
             }
@@ -162,11 +164,16 @@ impl Worker<'_> {
             .join(store::hash(&serde_json::to_vec(pin)?));
         let result =
             edition::swap_saved(self.root, &pin.episode, pin.language, &[], Some(pin), &dest)?;
+        let meta = store::read(&ep.join("metadata.json"))?;
+        let title = self.deliver_metadata(job, path, &meta, Some((&ep, pin.language)))?;
         self.deliver(
             job,
             path,
             &ep,
-            &format!("{} r{}/t{}", pin.episode, pin.revision, pin.generation),
+            (
+                &format!("{} r{}/t{}", pin.episode, pin.revision, pin.generation),
+                Some(&title),
+            ),
             Artifact::Speech,
             &result,
         )?;

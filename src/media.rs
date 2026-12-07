@@ -207,6 +207,10 @@ pub fn download(
             return Ok(audio);
         }
     }
+    ensure!(
+        meta.extractor_key != "LocalAudio",
+        "cached uploaded source is missing; supply the original audio file again"
+    );
     let destination = dir.join("download");
     fs::create_dir_all(&destination)?;
     ensure!(
@@ -260,15 +264,110 @@ pub fn download(
         duration: probe(&path)?,
         hash: digest(&path)?,
     };
+    install_audio(dir, &path, audio)
+}
+
+/// Copy the upload before hashing or probing so later changes to the input cannot alter the cache.
+pub(crate) fn import(root: &Path, input: &Path) -> Result<String> {
+    ensure!(input.metadata()?.is_file(), "expected a regular audio file");
+    fs::create_dir_all(root)?;
+    let mut staged = tempfile::NamedTempFile::new_in(root.canonicalize()?)?;
+    let mut input_file = fs::File::open(input)?;
+    ensure!(
+        input_file.metadata()?.is_file(),
+        "expected a regular audio file"
+    );
+    std::io::copy(&mut input_file, &mut staged)?;
+    import_snapshot(root, staged.path(), input)
+}
+
+pub(crate) fn import_snapshot(root: &Path, staged: &Path, input: &Path) -> Result<String> {
+    let meta = staged.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() > 0,
+        "empty or invalid audio input"
+    );
+    let bytes = meta.len();
+    let hash = digest(staged)?;
+    let title = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Uploaded audio")
+        .to_owned();
+    let ext = input
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+    let mut meta = Metadata {
+        extractor_key: "LocalAudio".into(),
+        id: hash.clone(),
+        title,
+        output_stem: None,
+        webpage_url: String::new(),
+        uploader: None,
+        upload_date: None,
+        description: None,
+        tags: None,
+        duration: None,
+        chapters: None,
+    };
+    let id = meta.key();
+    let ep = root.join("episodes").join(&id);
+    let _lock = lock(&ep)?;
+    let metadata = ep.join("metadata.json");
+    let receipt = ep.join("audio.json");
+    let existing: Option<Audio> = receipt.try_exists()?.then(|| read(&receipt)).transpose()?;
+    if let Some(audio) = &existing
+        && audio.path(&ep, true)?.try_exists()?
+    {
+        ensure!(
+            audio.hash == hash && digest(&audio.path(&ep, true)?)? == hash,
+            "cached audio checksum mismatch"
+        );
+        return Ok(id);
+    }
+    if metadata.try_exists()? {
+        meta = read(&metadata)?;
+        ensure!(
+            meta.id == hash && meta.extractor_key == "LocalAudio",
+            "cached upload identity mismatch"
+        );
+    }
+    let duration = probe(staged)?;
+    meta.duration = Some(duration);
+    if !metadata.try_exists()? {
+        save(&metadata, &meta)?;
+    }
+    let file = existing.map_or_else(
+        || format!("download/{}.{ext}", meta.filename()),
+        |audio| audio.file,
+    );
+    fs::create_dir_all(ep.join("download"))?;
+    let audio = Audio {
+        file,
+        bytes,
+        duration,
+        hash,
+    };
+    audio.path(&ep, true)?;
+    install_audio(&ep, staged, audio)?;
+    Ok(id)
+}
+
+fn install_audio(dir: &Path, path: &Path, audio: Audio) -> Result<Audio> {
+    let destination = dir.join("download");
+    let receipt = dir.join("audio.json");
     if receipt.exists() {
         ensure!(
             read::<Audio>(&receipt)?.hash == audio.hash,
             "downloaded source differs from cached audio"
         );
     }
-    let original = destination.join(filename);
+    let original = dir.join(&audio.file);
     // Recover a verified original left between publication and receipt creation.
-    let installed = match fs::hard_link(&path, &original) {
+    let installed = match fs::hard_link(path, &original) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             ensure!(
@@ -301,9 +400,57 @@ pub struct Part {
     pub end: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples: Option<PartSamples>,
 }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PartSamples {
+    pub rate: u32,
+    pub source_frames: u64,
+    pub ranges: Vec<[u64; 2]>,
+}
+
+impl PartSamples {
+    pub(crate) fn length(&self) -> u64 {
+        self.ranges.iter().map(|[a, b]| b - a).sum()
+    }
+}
+
 impl Part {
+    pub(crate) fn duration(&self) -> f64 {
+        if let Some(samples) = &self.samples {
+            samples.length() as f64 / f64::from(samples.rate)
+        } else if self.kept.is_empty() {
+            self.end - self.start
+        } else {
+            self.kept.iter().map(|[a, b]| b - a).sum()
+        }
+    }
+
     pub fn source_time(&self, mut t: f64, end: bool) -> f64 {
+        if let Some(samples) = &self.samples {
+            let rate = f64::from(samples.rate);
+            let position = t * rate;
+            let rounded = position.round();
+            let position =
+                if (position - rounded).abs() <= 4. * f64::EPSILON * position.abs().max(1.) {
+                    rounded
+                } else {
+                    position
+                };
+            let mut offset = 0;
+            for &[a, b] in &samples.ranges {
+                let next = offset + b - a;
+                if position < next as f64 || (end && position <= next as f64) {
+                    return (a as f64 + (position - offset as f64)) / rate;
+                }
+                offset = next;
+            }
+            if let Some([_, b]) = samples.ranges.last() {
+                return (*b as f64 + (position - offset as f64)) / rate;
+            }
+        }
         for &[a, b] in &self.kept {
             let length = b - a;
             if t < length || (end && t <= length) {
@@ -365,115 +512,308 @@ pub fn verify_channels(source: &Path, channel_count: Option<u8>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct Stream {
+    pub rate: u32,
+    pub channels: u32,
+    pub sample_format: String,
+    pub channel_layout: Option<String>,
+    flac_preserves_precision: bool,
+}
+
+pub(crate) fn stream(source: &Path) -> Result<Stream> {
+    let out = checked(
+        audio_input("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=sample_rate,channels,sample_fmt,channel_layout,codec_name,bits_per_raw_sample",
+                "-of",
+                "json",
+            ])
+            .arg(source),
+    )?;
+    let info: Value = serde_json::from_slice(&out.stdout)?;
+    let stream = &info["streams"][0];
+    let rate: u32 = stream["sample_rate"]
+        .as_str()
+        .context("missing sample rate")?
+        .parse()?;
+    let channels = stream["channels"]
+        .as_u64()
+        .context("missing channel count")?;
+    ensure!(
+        rate > 0 && (1..=64).contains(&channels),
+        "invalid source audio format"
+    );
+    let sample_format = stream["sample_fmt"]
+        .as_str()
+        .context("missing sample format")?;
+    // FFmpeg's FLAC encoder stores at most 24 bits. A 24-bit PCM
+    // decoder uses an s32 container, so the sample format alone is insufficient.
+    let flac_preserves_precision = match sample_format {
+        "u8" | "u8p" | "s16" | "s16p" => true,
+        "s32" | "s32p" => {
+            matches!(
+                stream["codec_name"].as_str(),
+                Some("pcm_s24le" | "pcm_s24be" | "flac" | "alac")
+            ) && stream["bits_per_raw_sample"]
+                .as_str()
+                .and_then(|bits| bits.parse::<u32>().ok())
+                .is_some_and(|bits| (1..=24).contains(&bits))
+        }
+        _ => false,
+    };
+    Ok(Stream {
+        rate,
+        channels: channels as u32,
+        sample_format: sample_format.into(),
+        channel_layout: stream["channel_layout"].as_str().map(str::to_owned),
+        flac_preserves_precision,
+    })
+}
+
+pub(crate) fn sample_count(source: &Path) -> Result<u64> {
+    let out = checked(
+        audio_input("ffmpeg")
+            .args(["-nostdin", "-nostats", "-hide_banner", "-xerror", "-i"])
+            .arg(source)
+            .args([
+                "-map",
+                "0:a:0",
+                "-af",
+                "astats=measure_perchannel=none:measure_overall=Number_of_samples",
+                "-f",
+                "null",
+                "-",
+            ]),
+    )?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let n: u64 = stderr
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("[Parsed_astats_")?
+                .split_once("] Number of samples: ")
+                .map(|(_, n)| n)
+        })
+        .context("missing decoded sample count")?
+        .parse()?;
+    ensure!(n > 0, "empty decoded source audio");
+    Ok(n)
+}
+
 pub fn parts(audio: &Audio, source: &Path, vad: bool, channels: Option<u8>) -> Result<Vec<Part>> {
     let duration_limit = channels.map_or(54_000., |n| 53_999. / f64::from(n));
-    let needs_split = audio.duration > duration_limit || audio.bytes >= 5_000_000_000;
-    let removed = if vad {
-        silences(source, audio.duration)?
-    } else {
-        Vec::new()
+    let derivative =
+        audio.duration > duration_limit || audio.bytes >= 5_000_000_000 || !provider_format(source);
+    let unprocessed = || {
+        vec![Part {
+            start: 0.,
+            end: audio.duration,
+            kept: vec![],
+            samples: None,
+        }]
     };
-    let count = if needs_split || !removed.is_empty() || !provider_format(source) {
-        let out = checked(
-            audio_input("ffprobe")
-                .args([
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "a:0",
-                    "-show_entries",
-                    "stream=sample_rate,channels",
-                    "-of",
-                    "json",
-                ])
-                .arg(source),
-        )?;
-        let info: Value = serde_json::from_slice(&out.stdout)?;
-        let stream = &info["streams"][0];
-        let rate: f64 = stream["sample_rate"]
-            .as_str()
-            .context("sample rate")?
-            .parse()?;
-        let channels = stream["channels"].as_u64().context("audio channels")?;
-        (audio.duration / duration_limit)
-            .max(audio.bytes as f64 / 4_999_999_999.)
-            .max(audio.duration * rate * channels as f64 * 4. / 2_500_000_000.)
-            .ceil()
-            .max(1.) as usize
+    if !vad && !derivative {
+        return Ok(unprocessed());
+    }
+    let format = stream(source);
+    if !derivative
+        && format
+            .as_ref()
+            .is_ok_and(|format| !format.flac_preserves_precision)
+    {
+        eprintln!(
+            "VAD kept the original audio because FLAC would not preserve its decoded precision"
+        );
+        return Ok(unprocessed());
+    }
+    let analysis = if vad {
+        format.as_ref().ok().and_then(|format| {
+            let rate = u64::from(format.rate);
+            match quiet_ranges(source, format, 0., 8 * rate, 3 * rate / 2) {
+                Ok(result) => Some(result),
+                Err(err) => {
+                    eprintln!("VAD kept all audio because silence could not be verified: {err:#}");
+                    None
+                }
+            }
+        })
     } else {
-        1
+        None
     };
-    let mut result = vec![];
+    if !derivative
+        && analysis
+            .as_ref()
+            .is_none_or(|(_, removed)| removed.is_empty())
+    {
+        return Ok(unprocessed());
+    }
+    let format = format?;
+    let (total, removed) = match analysis {
+        Some(analysis) => analysis,
+        None => (sample_count(source)?, vec![]),
+    };
+    let rate = f64::from(format.rate);
+    let seconds = total as f64 / rate;
+    let count = (seconds / duration_limit)
+        .max(audio.bytes as f64 / 4_999_999_999.)
+        .max(total as f64 * f64::from(format.channels) * 4. / 2_500_000_000.)
+        .ceil()
+        .max(1.) as u64;
+    let time = |n| n as f64 / rate;
+    let mut parts = vec![];
     for i in 0..count {
-        let start = audio.duration * i as f64 / count as f64;
-        let end = audio.duration * (i + 1) as f64 / count as f64;
-        let mut kept = vec![];
+        let boundary = |i| (u128::from(total) * u128::from(i) / u128::from(count)) as u64;
+        let [start, end] = [boundary(i), boundary(i + 1)];
+        let mut ranges = vec![];
         let mut at = start;
         for &[a, b] in &removed {
             if b <= start || a >= end {
                 continue;
             }
             if a > at {
-                kept.push([at, a]);
+                ranges.push([at, a]);
             }
             at = b.min(end);
         }
         if at < end {
-            kept.push([at, end]);
+            ranges.push([at, end]);
         }
-        if kept.is_empty() {
+        if ranges.is_empty() {
             continue;
         }
-        if kept == [[start, end]] {
-            kept.clear();
-        }
-        result.push(Part { start, end, kept });
+        let kept = if ranges == [[start, end]] {
+            vec![]
+        } else {
+            ranges.iter().map(|&[a, b]| [time(a), time(b)]).collect()
+        };
+        parts.push(Part {
+            start: time(start),
+            end: time(end),
+            kept,
+            samples: Some(PartSamples {
+                rate: format.rate,
+                source_frames: total,
+                ranges,
+            }),
+        });
     }
-    ensure!(!result.is_empty(), "no audio intervals");
-    Ok(result)
+    ensure!(!parts.is_empty(), "no audio intervals");
+    Ok(parts)
 }
-// Silence must last eight seconds across all channels. Leave generous margins at both ends.
-fn silences(source: &Path, duration: f64) -> Result<Vec<[f64; 2]>> {
-    let out = checked(
-        audio_input("ffmpeg")
-            .args(["-nostdin", "-nostats", "-hide_banner", "-i"])
-            .arg(source)
-            .args([
-                "-map",
-                "0:a:0",
-                "-af",
-                "asetpts=PTS-STARTPTS,aformat=sample_fmts=flt,silencedetect=noise=-120dB:d=8",
-                "-f",
-                "null",
-                "-",
-            ]),
-    )?;
-    let mut start = None;
-    let mut removed = vec![];
-    for line in String::from_utf8_lossy(&out.stderr)
-        .lines()
-        .filter(|s| s.starts_with("[silencedetect @"))
-    {
-        if let Some((_, time)) = line.split_once("silence_start: ") {
-            start = Some(time.trim().parse::<f64>()?);
-        }
-        if let Some((_, time)) = line.split_once("silence_end: ")
-            && let Some(a) = start.take()
-        {
-            let end = time
-                .split_whitespace()
-                .next()
-                .context("silence end")?
-                .parse::<f64>()?
-                .min(duration);
-            if end - a >= 8. && a >= 0. {
-                removed.push([a + 1.5, end - 1.5]);
+
+// Scan decoded native samples in every channel without downmixing.
+pub(crate) fn quiet_ranges(
+    source: &Path,
+    format: &Stream,
+    peak: f64,
+    minimum: u64,
+    padding: u64,
+) -> Result<(u64, Vec<[u64; 2]>)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = audio_input("ffmpeg")
+        .args(["-nostdin", "-v", "error", "-xerror", "-i"])
+        .arg(source)
+        .args([
+            "-map",
+            "0:a:0",
+            "-af",
+            "asetpts=N/SR/TB",
+            "-c:a",
+            "pcm_f64le",
+            "-f",
+            "f64le",
+            "pipe:1",
+        ])
+        .env_remove("POD2NOTION_TELEGRAM_TOKEN")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut pipe = child.stdout.take().context("missing decoded audio pipe")?;
+    let analysis = (|| -> Result<_> {
+        let frame = format.channels as usize * 8;
+        let mut buffer = vec![0; frame * 4096];
+        let mut pending = 0;
+        let mut count = 0_u64;
+        let mut silence_start = 0_u64;
+        let mut heard_signal = false;
+        let mut removed = vec![];
+        let mut end_silence = |a, b| {
+            if b - a >= minimum {
+                removed.push([a + padding, b - padding]);
             }
+        };
+        loop {
+            let n = pipe.read(&mut buffer[pending..])?;
+            if n == 0 {
+                break;
+            }
+            let bytes = pending + n;
+            let complete = bytes - bytes % frame;
+            for samples in buffer[..complete].chunks_exact(frame) {
+                let mut quiet = true;
+                for value in samples.as_chunks::<8>().0 {
+                    let sample = f64::from_le_bytes(*value);
+                    ensure!(sample.is_finite(), "nonfinite decoded sample");
+                    quiet &= sample.abs() <= peak;
+                }
+                if !quiet {
+                    end_silence(silence_start, count);
+                    silence_start = count + 1;
+                    heard_signal = true;
+                }
+                count += 1;
+            }
+            buffer.copy_within(complete..bytes, 0);
+            pending = bytes - complete;
         }
-    }
-    Ok(removed)
+        ensure!(pending == 0 && count > 0, "incomplete decoded audio frames");
+        end_silence(silence_start, count);
+        if !heard_signal {
+            removed.clear();
+        }
+        Ok((count, removed))
+    })();
+    drop(pipe);
+    ensure!(child.wait()?.success(), "source decode did not complete");
+    analysis
 }
+
 pub fn chunk(source: &Path, out: &Path, part: &Part) -> Result<()> {
+    if let Some(samples) = &part.samples {
+        let temp = tempfile::tempdir_in(out.parent().context("part directory")?)?;
+        let mut list = String::new();
+        ensure!(!samples.ranges.is_empty(), "empty sample intervals");
+        for (i, &range) in samples.ranges.iter().enumerate() {
+            let name = format!("{i}.flac");
+            let path = if samples.ranges.len() == 1 {
+                out.to_owned()
+            } else {
+                temp.path().join(&name)
+            };
+            slice_samples(source, &path, range, "flac", "flac")?;
+            list.push_str(&format!("file '{name}'\n"));
+        }
+        if samples.ranges.len() > 1 {
+            let manifest = temp.path().join("list");
+            fs::write(&manifest, list)?;
+            checked(concat_input().arg(manifest).args(["-c:a", "flac"]).arg(out))?;
+        }
+        ensure!(
+            sample_count(out)? == samples.length(),
+            "trimmed audio sample count mismatch"
+        );
+        ensure!(
+            fs::metadata(out)?.len() < 5_000_000_000,
+            "lossless part exceeds the provider upload limit"
+        );
+        return Ok(());
+    }
     if part.kept.is_empty() {
         return slice(source, out, part.start, part.end);
     }
@@ -492,6 +832,37 @@ pub fn chunk(source: &Path, out: &Path, part: &Part) -> Result<()> {
     let manifest = tmp.path().join("list");
     fs::write(&manifest, list)?;
     checked(concat_input().arg(manifest).args(["-c:a", "flac"]).arg(out))?;
+    Ok(())
+}
+
+pub(crate) fn slice_samples(
+    source: &Path,
+    out: &Path,
+    [start, end]: [u64; 2],
+    codec: &str,
+    container: &str,
+) -> Result<()> {
+    ensure!(start < end, "empty source sample interval");
+    checked(
+        audio_input("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-xerror", "-y", "-i"])
+            .arg(source)
+            .args([
+                "-map",
+                "0:a:0",
+                "-map_metadata",
+                "-1",
+                "-map_chapters",
+                "-1",
+                "-filter:a",
+                &format!("atrim=start_sample={start}:end_sample={end},asetpts=N/SR/TB"),
+                "-c:a",
+                codec,
+                "-f",
+                container,
+            ])
+            .arg(out),
+    )?;
     Ok(())
 }
 fn concat_input() -> Command {
@@ -691,6 +1062,103 @@ echo '{"id":"1","extractor_key":"Fixture","filepath":"source.wav"}'
         let out = dir.path().join("input.flac");
         chunk(&source, &out, p)?;
         assert!((probe(&out)? - 5.).abs() < 0.01);
+        let samples = p.samples.as_ref().context("sample-exact ASR part")?;
+        assert_eq!(samples.rate, 16_000);
+        assert_eq!(sample_count(&out)?, samples.length());
+        assert_eq!(samples.ranges[0][0], 0);
+        assert_eq!(samples.ranges[1][1], 176_000);
+        let native = stream(&source)?;
+        let (total, all) = quiet_ranges(&source, &native, 0., 8 * 16_000, 24_000)?;
+        assert_eq!(total, 176_000);
+        assert_eq!(all, [[samples.ranges[0][1], samples.ranges[1][0]]]);
+        Ok(())
+    }
+
+    #[test]
+    fn ultraquiet_antiphase_acknowledgement_vetoes_a_cut() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("quiet.wav");
+        let speech = r"if(between(t\,8\,8.3)\,0.00000001*sin(2*PI*440*t)\,if(lt(t\,0.5)\,0.1*sin(2*PI*440*t)\,0))";
+        checked(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("aevalsrc={speech}|-({speech}):s=16000:d=16"),
+                    "-c:a",
+                    "pcm_f64le",
+                ])
+                .arg(&source),
+        )?;
+        let format = stream(&source)?;
+        let (_, removed) = quiet_ranges(&source, &format, 0., 8 * 16_000, 24_000)?;
+        assert!(
+            removed
+                .iter()
+                .all(|&[a, b]| b <= 8 * 16_000 || a >= 83 * 1600)
+        );
+        let (_, old_threshold) = quiet_ranges(&source, &format, 0.000001, 8 * 16_000, 24_000)?;
+        assert!(
+            old_threshold
+                .iter()
+                .any(|&[a, b]| a <= 8 * 16_000 && b >= 83 * 1600)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_vad_preserves_float_audio_that_flac_would_round() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("precise.wav");
+        checked(
+            Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    r"aevalsrc=if(between(t\,1\,10)\,0\,0.00000001*sin(2*PI*440*t)):s=16000:d=11",
+                    "-c:a",
+                    "pcm_f32le",
+                ])
+                .arg(&source),
+        )?;
+        let format = stream(&source)?;
+        let (frames, removed) = quiet_ranges(&source, &format, 0., 8 * 16_000, 24_000)?;
+        assert!(!removed.is_empty());
+        let flac = dir.path().join("roundtrip.flac");
+        slice_samples(&source, &flac, [0, frames], "flac", "flac")?;
+        assert_eq!(sample_count(&flac)?, frames);
+        let decode = |path: &Path| -> Result<Vec<u8>> {
+            Ok(checked(
+                audio_input("ffmpeg")
+                    .args(["-nostdin", "-v", "error", "-i"])
+                    .arg(path)
+                    .args(["-map", "0:a:0", "-f", "f64le", "pipe:1"]),
+            )?
+            .stdout)
+        };
+        assert_ne!(decode(&source)?, decode(&flac)?);
+        let audio = Audio {
+            file: String::new(),
+            bytes: source.metadata()?.len(),
+            duration: probe(&source)?,
+            hash: digest(&source)?,
+        };
+        let planned = parts(&audio, &source, true, None)?;
+        let [part] = planned.as_slice() else {
+            panic!("expected one ASR part")
+        };
+        assert_eq!(part.duration(), audio.duration);
+        assert!(part.samples.is_none());
+        assert!(part.kept.is_empty());
+        assert_eq!(digest(&source)?, audio.hash);
         Ok(())
     }
 

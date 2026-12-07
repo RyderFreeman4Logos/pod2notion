@@ -47,7 +47,7 @@ pub(crate) struct Config {
     ocr_hosted: bool,
     orig_voice_zh: Option<String>,
     orig_voice_en: Option<String>,
-    local_file_root: Option<PathBuf>,
+    pub(super) local_file_root: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -296,7 +296,7 @@ impl Worker<'_> {
         );
         fs::create_dir(&incoming)?;
         let stage = tempfile::tempdir_in(&incoming)?;
-        let candidate = self.bot.download_document(
+        let candidate = self.bot.download_file(
             &doc.file_id,
             stage.path(),
             &doc.name,
@@ -370,7 +370,7 @@ impl Worker<'_> {
                     .and_then(|s| s.to_str())
                     .context("missing document export name")?
                     .to_owned();
-                self.deliver(job, path, &output, "Document export", kind, file)
+                self.deliver(job, path, &output, ("Document export", None), kind, file)
             },
         )?;
         job.notice = Some("Completed.".into());

@@ -59,6 +59,7 @@ fn parse_schema(s: &str) -> Option<(View, SchemaVersion)> {
 #[derive(Deserialize)]
 pub struct Response {
     pub text: String,
+    pub(crate) language_code: Option<String>,
     words: Vec<Word>,
 }
 impl Response {
@@ -86,10 +87,10 @@ impl Response {
 #[derive(Deserialize)]
 pub(crate) struct Word {
     pub(crate) text: String,
-    start: Option<f64>,
-    end: Option<f64>,
+    pub(crate) start: Option<f64>,
+    pub(crate) end: Option<f64>,
     speaker_id: Option<String>,
-    channel_index: Option<serde_json::Value>,
+    pub(crate) channel_index: Option<serde_json::Value>,
     #[serde(rename = "type")]
     pub(crate) kind: Option<serde_json::Value>,
     pub(crate) logprob: Option<serde_json::Value>,
@@ -481,6 +482,9 @@ fn segments_summary(count: usize) -> String {
     }
 }
 pub(crate) fn public_source(m: &Metadata) -> String {
+    if m.extractor_key == "LocalAudio" {
+        return "(uploaded audio)".into();
+    }
     if crate::url_norm::has_userinfo(&m.webpage_url) {
         return "(private URL omitted)".into();
     }
@@ -2321,11 +2325,13 @@ mod tests {
             start: 0.,
             end: 4.9,
             kept: vec![],
+            samples: None,
         };
         let later = crate::media::Part {
             start: 4.9,
             end: 9.9,
             kept: vec![],
+            samples: None,
         };
         let later_words = json!({"text":"後", "words":[{"text":"後","start":0.0,"end":0.5}]});
         let response = json!({"text":source_text,"words":words});
@@ -2369,6 +2375,7 @@ mod tests {
                 start: 0.,
                 end: 40.,
                 kept: vec![],
+                samples: None,
             },
         )])?;
         let without_chapters = BTreeSet::new();
@@ -3015,6 +3022,7 @@ mod tests {
             start: 0.0,
             end: 10.0,
             kept: vec![],
+            samples: None,
         };
         let resp1: Response = serde_json::from_slice(&raw_bytes)?;
         let resp2: Response = serde_json::from_slice(&raw_bytes)?;
@@ -3105,6 +3113,7 @@ mod tests {
                 start: 0.0,
                 end: 10.0,
                 kept: vec![],
+                samples: None,
             },
         )])?;
         let alt_asr_fp = format!("blake3:{}", "2".repeat(64));

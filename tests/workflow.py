@@ -34,6 +34,289 @@ class Workflow(unittest.TestCase):
     def episode(self):
         return next((self.root / ".local/share/pod2notion/episodes").iterdir())
 
+    def test_local_audio_snapshot_and_offline_preview(self):
+        original = self.root / "My audio.WAV"
+        original.write_bytes(b"local source audio")
+        preview = json.loads(self.call("ingest", "--audio-file", original, "--asr-preview").stdout)
+        self.assertGreater(preview["remaining_billable_seconds"], 0)
+        ep = self.episode
+        self.assertFalse((ep/"revision.json").exists())
+        self.call("ingest", "--audio-file", original, "--no-notion")
+        audio = json.loads((ep/"audio.json").read_text())
+        cached = ep / audio["file"]
+        self.assertEqual(cached.read_bytes(), original.read_bytes())
+        same = self.root / "Same bytes.ogg"
+        same.write_bytes(original.read_bytes())
+        original.write_bytes(b"edited audio")
+        self.call("ingest", "--audio-file", same, "--no-notion")
+        self.assertEqual(len(list(ep.parent.iterdir())), 1)
+        self.assertEqual(cached.read_bytes(), same.read_bytes())
+        self.assertEqual(self.count_asr(), 1)
+        calls = [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
+        self.assertFalse(any(row[0] in ("yt-dlp", "ntn") for row in calls))
+        cached.write_bytes(b"corrupt")
+        self.assertIn("checksum mismatch", self.call("ingest", "--audio-file", same, success=False).stderr)
+        self.assertEqual(cached.read_bytes(), b"corrupt")
+
+    def test_dubbing_self_references_and_verified_mock_cli(self):
+        import hashlib
+        import re
+        import shutil
+
+        source = self.root / "Source.wav"
+        ffmpeg = shutil.which("ffmpeg")
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+            r"aevalsrc=if(between(t\,4\,8)\,0\,0.1*sin(2*PI*(440+100*gte(t\,8))*t)):s=24000:d=12",
+            "-c:a", "pcm_s16le", source], check=True)
+        subprocess.run([ffmpeg, "-v", "error", "-i", source, self.root / "tts.mp3"], check=True)
+        for name in ("ffmpeg", "ffprobe"):
+            (self.bin / name).unlink()
+            (self.bin / name).symlink_to(shutil.which(name))
+        for name in ("hymt", "md2audio"):
+            (self.bin / name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        opts = ("ingest", "--audio-file", source, "--no-notion")
+        asr = self.root / "dubbing-asr.json"
+        words = [dict(text="你好，世界。", start=0.2, end=3.8, type="word", speaker_id="speaker_0"),
+                 dict(text=" ", type="spacing"),
+                 dict(text="This is the answer.", start=8.2, end=11.8, type="word", speaker_id="speaker_0")]
+        asr.write_text(json.dumps({"text": "你好，世界。 This is the answer.", "words": words}))
+        self.call(*opts)
+        ep = self.episode
+        original = ep / "r1" / "transcript.original.md"
+        raw = ep / "r1" / "part-0000" / "asr.raw.json"
+        retained = (original.read_bytes(), raw.read_bytes())
+        dub = ("dub", ep.name, "--target", "zh", "--authorization-ref", "synthetic-flite-fixture",
+               "--icl-chunk", "c000002")
+        prepared = self.call(*dub)
+        manifest = Path(prepared.stdout.strip())
+        evidence = json.loads(manifest.read_text())
+        review = re.search(r"Review SHA-256 ([0-9a-f]{64})", prepared.stderr)[1]
+        self.assertEqual(review, hashlib.sha256(manifest.read_bytes()).hexdigest())
+        self.assertEqual([(c["start_sample"], c["end_sample"]) for c in evidence["chunks"]],
+                         [(4800, 91200), (196800, 283200)])
+        self.assertEqual([w["index"] for c in evidence["chunks"] for w in c["words"]], [0, 2])
+        self.assertFalse((self.root / "hymt-inputs").exists())
+        self.assertIn("approval does not match", self.call(*dub, "--approve-review", "bad", success=False).stderr)
+        approved = (*dub, "--approve-review", review)
+        plan = json.loads(Path(self.call(*approved).stdout.strip()).read_text())
+        self.assertEqual(["xvector", "icl"], [c["reference"]["mode"] for c in plan["segments"]])
+        self.assertEqual("This is the answer.", plan["segments"][1]["reference"]["text"])
+        self.assertNotIn("text", plan["segments"][0]["reference"])
+        self.assertEqual([c["text"] for c in plan["segments"]], ["zh 你好，世界。", "zh This is the answer."])
+        provider = self.root / "provider.toml"
+        provider.touch()
+        (self.root / "lose-dubbing").touch()
+        self.call(*approved, "--provider-config", provider, success=False)
+        self.assertFalse(list(manifest.parent.glob("*.mp3")))
+        result = Path(self.call(*approved, "--provider-config", provider).stdout.strip())
+        self.assertEqual(result.read_bytes(), (self.root / "tts.mp3").read_bytes())
+        (self.root / "lose-dubbing").touch()
+        self.assertEqual(Path(self.call(*approved, "--provider-config", provider).stdout.strip()), result)
+        self.assertTrue((self.root / "lose-dubbing").exists())
+        provider.write_text("# changed provider configuration")
+        self.call(*approved, "--provider-config", provider, success=False)
+        variant = Path(self.call(*approved, "--provider-config", provider).stdout.strip())
+        self.assertNotEqual(variant, result)
+        self.assertEqual(variant.read_bytes(), result.read_bytes())
+        self.assertEqual(len((self.root / "hymt-inputs").read_text().splitlines()), 2)
+        self.assertEqual((original.read_bytes(), raw.read_bytes()), retained)
+        self.assertEqual(self.count_asr(), 1)
+
+        before = (self.root / "calls").read_bytes()
+        speakers = ("speaker-references", ep.name, "--revision", "1",
+                    "--authorization-ref", "synthetic-flite-fixture")
+        ref_report = Path(self.call(*speakers).stdout.strip())
+        self.assertEqual(ref_report.parent.parent, ep/"r1"/"speaker-references")
+        speaker_evidence = json.loads(ref_report.read_text())
+        self.assertEqual(speaker_evidence["schema"], "speaker-references-v1")
+        speaker, = speaker_evidence["speakers"]
+        self.assertEqual(speaker["voice"], "Voice1")
+        self.assertEqual(speaker["source_words"], 2)
+        self.assertEqual(speaker["candidate_chunks"], ["c000001", "c000002"])
+        self.assertEqual([c["sha256"] for c in speaker_evidence["chunks"]], [c["sha256"] for c in evidence["chunks"]])
+        self.assertEqual(Path(self.call(*speakers).stdout.strip()), ref_report)
+        self.assertEqual((self.root / "calls").read_bytes(), before)
+
+        words[0].pop("speaker_id")
+        words[2]["speaker_id"] = "speaker_9"
+        asr.write_text(json.dumps({"text": "你好，世界。 This is the answer.", "words": words}))
+        self.call(*opts, "--retranscribe")
+        evidence2 = json.loads(Path(self.call(*dub).stdout.strip()).read_text())
+        self.assertEqual([c["sha256"] for c in evidence["chunks"]], [c["sha256"] for c in evidence2["chunks"]])
+        self.assertEqual((original.read_bytes(), raw.read_bytes()), retained)
+
+    def test_dubbing_review_attests_native_aac_and_opus_and_exact_pcm16_wire(self):
+        import hashlib
+        import shutil
+
+        ffmpeg = shutil.which("ffmpeg")
+        for name in ("ffmpeg", "ffprobe"):
+            (self.bin / name).unlink()
+            (self.bin / name).symlink_to(shutil.which(name))
+        (self.bin / "hymt").symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        word = dict(text="Authorized synthetic audio.", start=1.123, end=4.456, type="word")
+        (self.root / "dubbing-asr.json").write_text(json.dumps({"text": word["text"], "words": [word]}))
+
+        def decode(source, codec, container):
+            return subprocess.check_output([ffmpeg, "-v", "error", "-i", source,
+                "-map", "0:a:0", "-c:a", codec, "-f", container, "pipe:1"])
+
+        for ext, codec, rate in (("m4a", "aac", 24000), ("webm", "libopus", 48000)):
+            with self.subTest(codec=codec):
+                source = self.root / f"source.{ext}"
+                data = self.root / ext
+                signal = f"aevalsrc=0.1*sin(2*PI*440*t)|0.2*sin(2*PI*550*t):s={rate}:d=6"
+                subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", signal,
+                    "-c:a", codec, source], check=True)
+                original = source.read_bytes()
+                self.call("--data-dir", data, "ingest", "--audio-file", source, "--no-notion")
+                ep = next((data / "episodes").iterdir())
+                args = ("--data-dir", data, "dub", ep.name, "--target", "en",
+                        "--authorization-ref", "synthetic-codec-fixture")
+                manifest = Path(self.call(*args).stdout.strip())
+                review = hashlib.sha256(manifest.read_bytes()).hexdigest()
+                evidence = json.loads(manifest.read_text())
+                chunk, = evidence["chunks"]
+                wire = chunk["wire"]
+                native_path = manifest.parent / chunk["audio_path"]
+                wire_path = manifest.parent / wire["audio_path"]
+                self.assertNotEqual(native_path, wire_path)
+                start, end = (round(word[k] * rate) for k in ("start", "end"))
+                self.assertEqual((chunk["start_sample"], chunk["end_sample"], wire["frames"]),
+                                 (start, end, end - start))
+                self.assertEqual((evidence["sample_rate"], evidence["channels"]), (rate, 2))
+                self.assertEqual(wire["codec"], "pcm_s16le")
+                self.assertEqual(decode(native_path, "pcm_f32le", "f32le"),
+                                 decode(source, "pcm_f32le", "f32le")[start * 8:end * 8])
+                self.assertEqual(decode(wire_path, "pcm_s16le", "s16le"),
+                                 decode(source, "pcm_s16le", "s16le")[start * 4:end * 4])
+                for path, digest in ((native_path, chunk["sha256"]), (wire_path, wire["sha256"])):
+                    self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest)
+                approved = (*args, "--approve-review", review)
+                plan = json.loads(Path(self.call(*approved).stdout.strip()).read_text())
+                ref = plan["segments"][0]["reference"]
+                self.assertEqual((ref["audio_path"], ref["sha256"]), (wire["audio_path"], wire["sha256"]))
+                with wire_path.open("ab") as out:
+                    out.write(b"edited")
+                self.assertIn("saved reference checksum mismatch", self.call(*approved, success=False).stderr)
+                cached = ep / json.loads((ep / "audio.json").read_text())["file"]
+                self.assertEqual(cached.read_bytes(), original)
+        self.assertEqual(self.count_asr(), 2)
+
+    def test_provider_alias_cli_reuses_exact_all_external_edition(self):
+        import tomllib
+
+        for name in ("hymt", "md2audio"):
+            (self.bin / name).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        words = [dict(text="First.", start=0.2, end=0.5, type="word", speaker_id="speaker_0"),
+                 dict(text=" ", type="spacing"),
+                 dict(text="Second.", start=0.8, end=1.4, type="word", speaker_id="speaker_1")]
+        (self.root / "dubbing-asr.json").write_text(json.dumps({"text": "First. Second.", "words": words}))
+        self.call(URL, "--no-notion")
+        providers = self.root / "providers.toml"
+        private_comment = "fixture-provider-comment-not-for-the-cache"
+        providers.write_text(
+            f"# {private_comment}\nschema_version = 2\n[providers.preset]\nprofile='preset'\n"
+            "base_url='http://127.0.0.1:1'\nmodel='synthetic-preset'\nmodel_revision='v1'\n")
+        aliases = self.root / "aliases.toml"
+        aliases.write_text(
+            "schema_version = 2\n[speakers.Host]\nprovider='preset'\nvoice='host'\n"
+            "[speakers.Guest]\nprovider='preset'\nvoice='guest'\n")
+        command = ("resume", self.episode.name, "--translate", "zh", "--audio", "--no-notion",
+                   "--tts-provider-config", providers, "--tts-voice-catalog", aliases,
+                   "--voice-alias", "Host", "--voice-alias", "Guest")
+        result = self.call(*command)
+        self.assertNotIn(private_comment, result.stdout + result.stderr)
+        self.assertFalse(list(self.episode.rglob("providers.toml")))
+        calls = self.root / "calls"
+        stages = [row for row in map(json.loads, calls.read_text().splitlines()) if row[0] == "md2audio"]
+        self.assertEqual([r[1] for r in stages], ["capabilities", "voices", "plan", "synth"])
+        config = Path(stages[-1][stages[-1].index("--speaker-config") + 1])
+        self.assertEqual(tomllib.loads(config.read_text())["speakers"], {
+            "Voice1":{"provider":"preset", "voice":"host"},
+            "Voice2":{"provider":"preset", "voice":"guest"},
+        })
+        before = calls.read_bytes()
+        self.assertNotIn(private_comment.encode(), before)
+        self.call(*command)
+        self.assertEqual(calls.read_bytes(), before)
+        self.assertEqual(self.count_asr(), 1)
+
+    def test_speaker_reference_opt_in_precedes_source_cleanup_and_prunes_expired_bundles(self):
+        import hashlib
+        import shutil
+        import time
+        import wave
+
+        for name in ("ffmpeg", "ffprobe"):
+            (self.bin / name).unlink()
+            (self.bin / name).symlink_to(shutil.which(name))
+        config = self.root / "policy.toml"
+        config.write_text("retain_audio = false\nspeaker_reference_retention_days = 1\n")
+        fixture = self.root / "dubbing-asr.json"
+        fixture.write_text(json.dumps({
+            "text": "Recorded speech.",
+            "words": [{"text": "Recorded speech.", "start": 0.25, "end": 3.25,
+                       "type": "word", "speaker_id": "speaker_0"}],
+        }))
+
+        def make_input(name, hz):
+            path = self.root / name
+            subprocess.run([shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi", "-i",
+                            f"sine=duration=4:sample_rate=24000:frequency={hz}",
+                            "-c:a", "pcm_s16le", path], check=True)
+            return path
+
+        source = make_input("authorized.wav", 440)
+        original = source.read_bytes()
+        ingest = ("--config", config, "ingest", "--no-notion", "--audio-file", source)
+        result = self.call(*ingest, "--speaker-reference-authorization-ref", "fixture-approval")
+        ep = self.episode
+        rev = ep / "r1"
+        raw, = rev.glob("part-*/asr.raw.json")
+        raw_bytes = raw.read_bytes()
+        archive = ep / json.loads((ep / "audio.json").read_text())["file"]
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(archive.exists())
+        manifest, = rev.glob("speaker-references/*/source-evidence-*.json")
+        self.assertIn(str(manifest), result.stderr)
+        reference = json.loads(manifest.read_text())["chunks"][0]
+        clip = manifest.parent / reference["audio_path"]
+        digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+        self.assertEqual(digest, reference["sha256"])
+        self.assertEqual([reference["start_sample"], reference["end_sample"]], [6000, 78000])
+        with wave.open(str(clip)) as wav:
+            self.assertEqual((wav.getnframes(), wav.getframerate()), (72_000, 24_000))
+
+        unrelated = rev / "dubbing"
+        unrelated.mkdir()
+        (unrelated / "keep").write_text("separate edition evidence")
+        prune = ("speaker-references", ep.name, "--revision", "1", "--prune")
+        self.assertIn("set speaker_reference_retention_days", self.call(*prune, success=False).stderr)
+        self.assertIn("Removed 0", self.call("--config", config, *prune).stdout)
+        self.assertEqual(hashlib.sha256(clip.read_bytes()).hexdigest(), digest)
+        symlink = manifest.parent.parent / ("a" * 64)
+        symlink.symlink_to(unrelated, target_is_directory=True)
+        expired = time.time() - 2 * 86_400
+        os.utime(manifest.parent, (expired, expired))
+        self.assertIn("Removed 1", self.call("--config", config, *prune).stdout)
+        self.assertFalse(manifest.exists())
+        self.assertTrue(symlink.is_symlink())
+        self.assertTrue((unrelated / "keep").is_file())
+        self.assertEqual(raw.read_bytes(), raw_bytes)
+        self.assertEqual(source.read_bytes(), original)
+
+        plain = make_input("ordinary.wav", 550)
+        self.call("--config", config, "ingest", "--audio-file", plain, "--no-notion")
+        other, = [candidate for candidate in ep.parent.iterdir() if candidate != ep]
+        other_audio = json.loads((other / "audio.json").read_text())
+        self.assertFalse((other / other_audio["file"]).exists())
+        self.assertFalse((other / "r1" / "speaker-references").exists())
+        self.assertTrue(plain.is_file())
+        self.assertEqual(self.count_asr(), 2)
+        tools = [json.loads(row)[0] for row in (self.root / "calls").read_text().splitlines()]
+        self.assertFalse(set(tools) & {"hymt", "md2audio", "ntn", "yt-dlp"})
+
     def test_native_settings_validate_and_preserve_legacy_replay(self):
         self.call(URL, "--no-notion")
         ep = self.episode
@@ -222,6 +505,11 @@ class Workflow(unittest.TestCase):
                             f"os.execv({real!r}, [{real!r}, *sys.argv[1:]])\n")
             tool.chmod(0o700)
         (self.root / "short").touch()
+        preview = json.loads(self.call("ingest", URL, "--vad", "--asr-preview").stdout)
+        self.assertAlmostEqual(preview["removed_audio_seconds"], 9, delta=0.002)
+        self.assertAlmostEqual(preview["estimated_savings_usd"], 9 * 0.20 / 3600, delta=0.000001)
+        self.assertEqual(self.count_asr(), 0)
+        self.assertFalse((self.episode / "revision.json").exists())
         self.call("ingest", URL, "--vad", "--no-notion")
         seen = set()
         for name, *args in map(json.loads, (self.root/"media-calls").read_text().splitlines()):

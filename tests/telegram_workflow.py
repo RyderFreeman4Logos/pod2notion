@@ -147,6 +147,7 @@ class TelegramFixture(unittest.TestCase):
                     case.assertNotIn("protect_content", fields)
                     case.wire.append((method, fields))
                     status = 200
+                    description = case.description
                     if method == "getMe":
                         result = {"id": 42, "username": BOT}
                     elif method == "getFile":
@@ -172,9 +173,12 @@ class TelegramFixture(unittest.TestCase):
                             case.assertEqual(fields["action"], "upload_document")
                             result = True
                         elif method == "deleteMessage":
+                            if status == 200:
+                                # A resumed job may retry after Telegram already deleted its progress card.
+                                if case.text_messages.pop((chat, fields["message_id"]), None) is None:
+                                    status = 400
+                                    description = "Bad Request: message to delete not found"
                             result = status == 200
-                            if result:
-                                del case.text_messages[chat, fields["message_id"]]
                         elif method == "sendMessage":
                             result = None
                             if status == 200:
@@ -207,8 +211,9 @@ class TelegramFixture(unittest.TestCase):
                             if case.files:
                                 stage = key
                             else:
-                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech) \(\d+/\d+\)(?: · Swapped voices)?$", label)[1]
-                                case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech") else "document")
+                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech|中文译文|中文配音|中文 AI 合成配音|AI-translated synthetic dubbing) \(\d+/\d+\)(?: · (?:Swapped voices|已交换音色))?$", label)[1]
+                                stage = {"中文译文": "Translation", "中文配音": "Speech", "中文 AI 合成配音": "DubbedSpeech", "AI-translated synthetic dubbing": "DubbedSpeech"}.get(stage, stage)
+                                case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech", "DubbedSpeech") else "document")
                             case.times.append((stage, time.monotonic()))
                             if case.reject and case.reject[0][0] == stage:
                                 _, status = case.reject.pop(0)
@@ -229,7 +234,7 @@ class TelegramFixture(unittest.TestCase):
                                     case.audio_messages[chat, result["message_id"]] = result
                     reply = {"ok":True, "result":result}
                     if status != 200:
-                        reply = {"ok":False, "error_code":status, "description":case.description,
+                        reply = {"ok":False, "error_code":status, "description":description,
                                  "parameters":{"retry_after":case.retry_after(method)}}
                     payload = b"proxy limit" if status == 413 else json.dumps(reply).encode()
                     self.send_response(status)
@@ -353,6 +358,481 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
 
 class Delivery(TelegramFixture):
+    def prepare_dubbing_fixture(self):
+        self.cap = 2_000_000
+        source = self.root / "rehearsal.m4a"
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            r"aevalsrc=if(between(t\,4\,8)\,0\,0.1*sin(2*PI*440*t)):s=24000:d=12",
+            "-c:a", "aac", source], check=True)
+        source.replace(self.root / "input.m4a")
+        words = [{"text": "This is synthetic speech.", "start": 0.2, "end": 3.8,
+                  "type": "word", "speaker_id": "speaker_0"},
+                 {"text": " ", "type": "spacing"},
+                 {"text": "So is this speech.", "start": 8.2, "end": 11.8,
+                  "type": "word", "speaker_id": "speaker_1"}]
+        (self.root / "dubbing-asr.json").write_text(json.dumps({
+            "text": "".join(word["text"] for word in words), "language_code": "eng", "words": words}))
+
+    def dubbing_scope(self, chat, topic=None):
+        import hashlib
+
+        ep, = (self.data / "episodes").iterdir()
+        opts = ("dub", ep.name, "--target", "zh", "--authorization-ref", "synthetic-flite-fixture")
+        manifest = Path(self.call(*opts).stdout.strip())
+        review = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        config = self.root / "providers.toml"
+        config.touch()
+        scoped = (*opts, "--approve-review", review, "--provider-config", config,
+                  "--telegram-chat", str(chat))
+        return scoped if topic is None else (*scoped, "--telegram-topic", str(topic))
+
+    def test_approved_dubbing_delivery_keeps_preset_and_reference_assets_separate(self):
+        self.prepare_dubbing_fixture()
+        self.poll(update(1, message_id=1001))
+        original = self.job()
+        self.assertEqual(original["status"], "Done")
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        completion = self.text_messages[ME, original["progress_id"]]
+        ep, = (self.data / "episodes").iterdir()
+        scoped = self.dubbing_scope(ME)
+        (self.root / "lose-dubbing").touch()
+        self.call(*scoped, expected=1)
+        self.assertFalse((ep / "dubbing-delivery").exists())
+        result = self.call(*scoped)
+        approval = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", result.stderr)[1]
+        self.assertTrue(Path(result.stdout.strip()).is_file())
+
+        def request(n, command, reply, key=approval):
+            item = update(n, f"/{command} {key}", message_id=1000 + n)
+            item["message"]["reply_to_message"] = reply
+            return item
+
+        other = self.call(*scoped[:-1], str(OWNER))
+        wrong_chat = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", other.stderr)[1]
+        before = self.calls()
+        self.poll(request(2, "dub", {**completion, "forward_origin": {"type": "user"}}))
+        self.assertEqual(len(self.media), 4)
+        self.poll(request(3, "dub", completion, wrong_chat))
+        self.assertEqual(len(self.media), 4)
+        self.assertIn("No matching dubbing approval", self.messages[-1])
+        self.poll(request(4, "dub", completion))
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech", "DubbedSpeech"])
+        self.assertIn("zh ", self.media[-1][1])
+        self.assertIn("中文 AI 合成配音", self.media[-1][1])
+        self.assertTrue(any("synthetic-dub" in name for name in self.upload_names))
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(list((self.state / "jobs").glob("*.json"))), 2)
+        self.poll(request(5, "dub", completion))
+        self.assertEqual(len(self.media), 5)
+        self.poll(request(6, "resend_dub", completion))
+        self.assertEqual(self.media[-1][0], "DubbedSpeech")
+        self.assertEqual(len(self.media), 6)
+        self.assertIsInstance(self.media[-1][2], str)
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertFalse(any("references/" in str(payload) for _, payload in self.wire))
+
+    def test_approved_dubbing_can_be_the_only_audio_edition(self):
+        self.prepare_dubbing_fixture()
+        self.groups('voices=["zh-CN-YunyangNeural"]\n')
+        topic = 84
+        self.poll(group(1, "/pod --no-preset " + URL, topic=topic))
+        original = self.job()
+        self.assertEqual(original["status"], "Done")
+        self.assertTrue(original["no_preset"])
+        self.assertFalse(original["edition"]["audio"])
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation"])
+        self.assertFalse(any(row[0] == "md2audio" for row in self.calls()))
+
+        before = self.calls()
+        self.groups('language="en"\n')
+        self.poll(group(2, "/resend " + URL, topic=topic))
+        original = self.job()
+        self.assertEqual(original["status"], "Done")
+        self.assertTrue(original["no_preset"])
+        self.assertFalse(original["edition"]["audio"])
+        self.assertEqual(original["edition"]["translate"], "zh")
+        self.assertEqual(self.calls(), before)
+        self.assertEqual([row[0] for row in self.media],
+                         ["OriginalAudio", "Transcript", "Translation"] * 2)
+
+        completion = self.text_messages[GROUP, original["progress_id"]]
+        result = self.call(*self.dubbing_scope(GROUP, topic))
+        approval = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", result.stderr)[1]
+        before = self.calls()
+        self.poll(group(3, f"/dub {approval}", topic=topic, reply=completion))
+        self.assertEqual(self.media[-1][0], "DubbedSpeech")
+        self.assertEqual(len(self.media), 7)
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_uploaded_episode_can_skip_preset_and_deliver_approved_dubbing(self):
+        self.prepare_dubbing_fixture()
+        self.groups('voices=["zh-CN-YunyangNeural"]\nmax_audio_input_bytes=2000000\n')
+        (self.root / "file-limit").write_text("2000000")
+        source = (self.root / "input.m4a").read_bytes()
+        remote = "audio/uploaded.m4a"
+        attrs = {"file_id": "uploaded", "file_unique_id": "original", "file_size": len(source)}
+        self.files["uploaded"] = {**attrs, "file_path": remote}
+        self.file_bodies[remote] = source
+        topic = 86
+
+        def upload(n, caption):
+            item = group(n, topic=topic)
+            msg = item["message"]
+            del msg["text"]
+            msg["audio"] = {**attrs, "file_name": "Archive.m4a"}
+            msg["caption"] = caption
+            return item
+
+        submitted = self.poll(upload(1, "/pod --no-preset"))
+        self.assertEqual(self.job()["status"], "Done", submitted.stderr)
+        replayed = self.poll(upload(2, "/resend"))
+        original = self.job()
+        self.assertEqual(original["status"], "Done", replayed.stderr)
+        self.assertTrue(original["no_preset"])
+        self.assertFalse(original["edition"]["audio"])
+        self.assertEqual([row[0] for row in self.media], ["audio", "document", "document"] * 2)
+        self.assertFalse(any(row[0] in ("yt-dlp", "md2audio") for row in self.calls()))
+        result = self.call(*self.dubbing_scope(GROUP, topic))
+        approval = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", result.stderr)[1]
+        completion = self.text_messages[GROUP, original["progress_id"]]
+        before = self.calls()
+        self.poll(group(3, f"/dub {approval}", topic=topic, reply=completion))
+        self.assertEqual(len(self.media), 7)
+        self.assertEqual(self.media[-1][0], "audio")
+        self.assertIn("中文 AI 合成配音", self.media[-1][1])
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_approved_dub_can_follow_a_verified_terminal_preset_failure(self):
+        self.prepare_dubbing_fixture()
+        self.groups('voices=["zh-CN-YunyangNeural"]\n')
+        topic = 85
+        self.reject = [("Translation", 403)]
+        self.poll(group(1, topic=topic))
+        early = self.job()
+        self.assertEqual((early["status"], early["stage"]), ("Failed", "Translation upload"))
+        early_anchor = self.text_messages[GROUP, early["progress_id"]]
+        result = self.call(*self.dubbing_scope(GROUP, topic))
+        approval = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", result.stderr)[1]
+        before = self.calls()
+        self.poll(group(2, f"/dub {approval}", topic=topic, reply=early_anchor))
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript"])
+
+        self.poll(group(3, "/resume " + URL, topic=topic))
+        failed = self.job()
+        self.assertEqual((failed["status"], failed["stage"]), ("Failed", "TTS"))
+        anchor = self.text_messages[GROUP, failed["progress_id"]]
+        self.assertIn("reply here with /dub APPROVAL", anchor["text"])
+        before = self.calls()
+        self.poll(group(4, f"/dub {approval}", topic=topic, reply={**anchor, "text": "Completed."}),
+                  group(5, f"/dub {approval}", topic=topic, user=24, reply=anchor),
+                  group(6, f"/dub {approval}", topic=topic + 1, reply=anchor),
+                  group(7, f"/dub {approval}", topic=topic, reply={**anchor, "forward_origin": {}}))
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(len(self.media), 3)
+        self.assertEqual(self.calls(), before)
+        self.poll(group(8, f"/dub {approval}", topic=topic, reply=anchor))
+        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "DubbedSpeech"])
+        self.assertEqual(self.calls(), before)
+
+        self.reject = [("Speech", 403)]
+        self.poll(group(9, "/resume --single-voice " + URL, topic=topic))
+        original, = [job for job in self.jobs() if "dub" not in job]
+        self.assertEqual((original["status"], original["stage"]), ("Failed", "Speech upload"))
+        anchor = self.text_messages[GROUP, original["progress_id"]]
+        before = self.calls()
+        self.poll(group(10, f"/resend_dub {approval}", topic=topic, reply=anchor))
+        self.assertEqual(self.media[-1][0], "DubbedSpeech")
+        self.assertEqual(len(self.media), 5)
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_translated_captions_use_cached_target_metadata_on_legacy_resend(self):
+        title = "Original bilingual title 🎧 " + "🎵" * 650
+        description = "Source description " + "文字" * 2100
+        (self.root / "metadata-fixture.json").write_text(json.dumps({"title":title, "description":description}))
+        self.poll(update(1))
+        self.assertEqual(len(self.paid()), 1)
+        for kind, caption, _, _ in self.media:
+            if kind in ("Translation", "Speech"):
+                self.assertTrue(caption.startswith("zh Original bilingual title"))
+                self.assertIn("中文译文" if kind == "Translation" else "中文配音", caption)
+            else:
+                self.assertTrue(caption.startswith("Original bilingual title"))
+            self.assertLessEqual(len(caption.encode("utf-16-le")) // 2, 1024)
+        metadata = self.translated_metadata_messages()
+        self.assertEqual(len(metadata), 3)
+        self.assertTrue(any("zh Source description" in row["text"] for row in metadata))
+        old_path, = (self.state / "jobs").glob("*.json")
+        old = json.loads(old_path.read_text())
+        old.pop("edition", None)
+        old_path.write_text(json.dumps(old))
+        before = len(self.media)
+        counts = self.calls()
+        self.extra = "language='en'\n"
+        self.poll(update(2, "/resend " + URL))
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(len(self.media), 2 * before)
+        self.assertTrue(all(isinstance(row[2], str) for row in self.media[before:]))
+        self.assertTrue(all("zh Original bilingual title" in row[1]
+            for row in self.media[before:] if row[0] in ("Translation", "Speech")))
+        self.assertFalse(any(row[0] in ("hymt", "md2audio") for row in self.calls()[len(counts):]))
+        self.assertEqual(len(self.translated_metadata_messages()), 6)
+
+        before = len(self.media)
+        title = "中文原节目 🎧"
+        (self.root / "metadata-fixture.json").write_text(json.dumps({"title": title}))
+        self.poll(update(3, OTHER))
+        fresh = self.media[before:]
+        self.assertEqual([kind for kind, *_ in fresh], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        for kind, caption, *_ in fresh:
+            expected = f"en {title}" if kind in ("Translation", "Speech") else title
+            self.assertTrue(caption.startswith(f"{expected} · {kind} ("))
+        delivered = [row["text"] for row in self.translated_metadata_messages()[6:]]
+        self.assertTrue(any(f"en {title}" in text for text in delivered))
+        self.assertTrue(any("No description was provided by the source." in text for text in delivered))
+
+    def test_unauthorized_and_oversized_audio_attachments_never_download(self):
+        self.extra = "max_audio_input_bytes=500000\n"
+        entries = []
+        for n, user, size in [(1, 98, 40), (2, ME, 500_001)]:
+            item = update(n, user=user, chat=user, message_id=1000+n)
+            del item["message"]["text"]
+            item["message"]["voice"] = {"file_id":"upload_id", "file_unique_id":"unique", "file_size":size}
+            entries.append(item)
+        self.poll(*entries)
+        self.assertNotIn("getFile", self.requests)
+        message, = [s for s in self.messages if "download limit" in s]
+        self.assertIn("500000-byte", message)
+        self.assertIn("Send a smaller file", message)
+        self.assertNotIn("upload_id", message)
+        self.assertEqual(self.calls(), [])
+
+    def test_uploaded_audio_voice_file_preview_and_job_vad_pin(self):
+        self.cap = 2_000_000
+        self.top = "vad = true\n"
+        self.extra = "confirm_over_secs=1\nmax_audio_input_bytes=2000000\n"
+        (self.root / "file-limit").write_text("2000000")
+        source = self.root / "archive.wav"
+        if MODE == "local":
+            self.extra += f'local_audio_file_root="{self.root}"\n'
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            r"aevalsrc=if(between(t\,2\,12)\,0\,0.1*sin(2*PI*440*t)):s=16000:d=14",
+            "-c:a", "pcm_s16le", source], check=True)
+        raw = source.read_bytes()
+        (self.root / "dubbing-asr.json").write_text(json.dumps({
+            "text": "Hello.", "words": [{"text":"Hello.", "start":0.2, "end":1.7, "speaker_id":"speaker_0"}]
+        }))
+
+        def attach(n, kind, caption, unique="owner-same-audio"):
+            fid = f"upload_{n}"
+            remote = f"audio/source_{n}.wav"
+            attrs = {"file_id": fid, "file_unique_id": unique, "file_size": len(raw)}
+            local_path = str(source) if MODE == "local" and kind == "audio" else remote
+            self.files[fid] = {**attrs, "file_path": local_path}
+            self.file_bodies[remote] = raw
+            item = update(n, message_id=1000+n)
+            msg = item["message"]
+            del msg["text"]
+            msg[kind] = attrs if kind == "voice" else {**attrs, "file_name": "My upload.WAV"}
+            msg["caption"] = caption
+            return item
+
+        self.poll(attach(1, "audio", "/pod --no-vad --asr-preview"))
+        quote, = [text for text in self.messages if text.startswith("ASR preview.")]
+        self.assertIn("14.00 billable seconds", quote)
+        self.assertIn("Removed 0.000 audio seconds, estimated savings $0.000000.", quote)
+        self.assertIn("No ASR submitted.", quote)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(len(self.file_gets), 0 if MODE == "local" else 1)
+        self.poll(attach(2, "audio", "/pod --vad --asr-preview", unique="trim-preview"))
+        quote = [text for text in self.messages if text.startswith("ASR preview.")][-1]
+        self.assertIn("7.00 billable seconds", quote)
+        self.assertIn("Removed 7.000 audio seconds, estimated savings $0.000389.", quote)
+        self.assertIn("No ASR submitted.", quote)
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(list((self.data / "episodes").glob("*/revision.json")))
+
+        self.poll(attach(3, "voice", "/pod"))
+        def records():
+            return [json.loads(p.read_text()) for p in (self.state/"jobs").glob("*.json")]
+        active, = [j for j in records() if not j["asr_preview"]]
+        self.assertEqual(active["status"], "AwaitingConfirm")
+        self.assertTrue(active["vad_default"])
+        self.assertTrue(any("/confirm " + active["ticket"] in text for text in self.messages))
+        self.assertEqual(len(self.paid()), 0)
+
+        self.top = "vad = false\n"
+        self.poll(update(4, "/confirm " + active["ticket"], message_id=1004))
+        active, = [j for j in records() if not j["asr_preview"]]
+        self.assertEqual(active["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+        ep, = (self.data / "episodes").iterdir()
+        plan = json.loads((ep / "r1" / "plan.json").read_text())
+        self.assertTrue(plan["settings"]["vad"])
+        self.assertEqual(plan["parts"][0]["samples"]["ranges"], [[0, 56000], [168001, 224000]])
+        audio = json.loads((ep / "audio.json").read_text())
+        self.assertEqual((ep / audio["file"]).read_bytes(), raw)
+        self.assertFalse(any(row[0] == "yt-dlp" for row in self.calls()))
+
+        seen = list(self.file_gets)
+        self.poll(attach(5, "document", "/pod"))
+        self.assertEqual(self.file_gets, seen)
+        self.assertEqual(len(self.paid()), 1)
+
+        self.poll(attach(6, "document", "/pod --no-vad"))
+        self.assertTrue(any("VAD is pinned" in text for text in self.messages))
+        active, = [j for j in records() if not j["asr_preview"]]
+        self.assertEqual(active["status"], "Done")
+        self.assertTrue(active["vad_default"])
+        self.assertEqual(self.file_gets, seen)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_uploaded_audio_recovers_only_from_authentic_metadata_reply(self):
+        self.groups("max_audio_input_bytes=100000\n")
+        self.cap = 100_000
+        topic = 92
+        source = (self.root / "input.m4a").read_bytes()
+        (self.root / "file-limit").write_text("100000")
+        (self.root / "metadata-fixture.json").write_text(json.dumps({"description": "Uploaded description"}))
+
+        def attach(n, caption="", user=23, thread=topic, unique="original-file", reply=None):
+            item = group(n, caption, user=user, topic=thread, reply=reply)
+            fid = f"attachment_{n}"
+            path = f"audio/{fid}.m4a"
+            attrs = {"file_id": fid, "file_unique_id": unique, "file_size": len(source)}
+            self.files[fid] = {**attrs, "file_path": path}
+            self.file_bodies[path] = source
+            del item["message"]["text"]
+            item["message"]["audio"] = {**attrs, "file_name": "Archive.m4a"}
+            item["message"]["caption"] = caption
+            return item
+
+        self.interrupt = "Translated episode description ("
+        self.poll(attach(1), expected=-signal.SIGKILL)
+        quote, = [msg for msg in self.text_messages.values()
+                  if msg["text"].startswith("Translated episode description")]
+        self.assertIsNone(self.job()["translated_metadata"]["receipts"][-1]["message_id"])
+        self.assertEqual([row[0] for row in self.media], ["audio", "document"])
+        self.poll()
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertIn("reply to it in this topic with the original audio attachment", " ".join(self.messages))
+        self.assertEqual(len(self.paid()), 1)
+        requests = list(self.file_gets)
+        metadata = self.translated_metadata_messages()
+        self.assertEqual(len(metadata), 2)
+
+        self.poll(attach(2), attach(3, "/resume", user=24, reply=quote),
+                  attach(4, "/resume", thread=topic+1, reply=quote),
+                  attach(5, "/resume", unique="different-file", reply=quote),
+                  attach(6, reply={**quote, "forward_origin": {}}),
+                  attach(7, reply={**quote, "chat": {**quote["chat"], "id": GROUP-1}}))
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertIsNone(self.job()["translated_metadata"]["receipts"][-1]["message_id"])
+        self.assertEqual(self.file_gets, requests)
+        self.assertEqual(self.translated_metadata_messages(), metadata)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(len(self.media), 2)
+
+        self.poll(attach(8, reply=quote))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.job()["translated_metadata"]["receipts"][-1]["message_id"],
+                         quote["message_id"])
+        self.assertEqual(self.translated_metadata_messages(), metadata)
+        self.assertEqual([row[0] for row in self.media], ["audio", "document", "document", "audio"])
+        self.assertEqual(self.file_gets, requests)
+        self.assertEqual(len(self.paid()), 1)
+
+        self.drop_response = "Translated episode description ("
+        self.poll(attach(9, "/resend"))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertIsNone(self.job()["translated_metadata"]["receipts"][-1]["message_id"])
+        self.poll(attach(10, "/resend"))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.translated_metadata_messages()), 6)
+        self.assertEqual(self.file_gets, requests)
+        self.assertEqual(len(self.paid()), 1)
+
+    def original_audio_fixture(self):
+        self.groups("max_audio_input_bytes=100000\n")
+        self.cap = 100_000
+        topic = 92
+        source = (self.root / "input.m4a").read_bytes()
+        (self.root / "file-limit").write_text("100000")
+
+        def attach(n, caption=""):
+            item = group(n, caption, user=23, topic=topic)
+            fid = f"initial_audio_{n}"
+            path = f"audio/{fid}.m4a"
+            attrs = {"file_id": fid, "file_unique_id": "initial-audio", "file_size": len(source)}
+            self.files[fid] = {**attrs, "file_path": path}
+            self.file_bodies[path] = source
+            del item["message"]["text"]
+            item["message"]["audio"] = {**attrs, "file_name": "Archive.m4a"}
+            item["message"]["caption"] = caption
+            return item
+
+        return topic, attach
+
+    def test_uploaded_audio_resend_before_asr_uses_normal_cost_gates(self):
+        topic, attach = self.original_audio_fixture()
+        self.drop_response = "Episode description ("
+        self.poll(attach(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        receipts = self.job()["metadata"]["receipts"]
+        self.assertIsNotNone(receipts[0]["message_id"])
+        self.assertIsNone(receipts[1]["message_id"])
+        (lost,) = [key for key, msg in self.text_messages.items()
+                   if msg["text"].startswith("Episode description (")]
+        del self.text_messages[lost]  # The mock send had no durable effect at Telegram.
+        self.assertFalse(self.paid())
+        self.assertFalse(self.ledger())
+        self.assertFalse(self.media)
+        gets = list(self.file_gets)
+
+        self.extra += "confirm_over_secs=1\n"
+        self.poll(attach(2, "/resend"))
+        self.assertEqual(self.job()["status"], "AwaitingConfirm")
+        self.assertFalse(self.job().get("cached_asr_only", False))
+        self.assertFalse(self.paid())
+        self.extra += "daily_budget_usd=0\n"
+        self.poll(group(3, "/confirm " + self.job()["ticket"], user=23, topic=topic))
+        self.assertEqual(self.job()["status"], "AwaitingOwnerApproval")
+        self.assertFalse(self.paid())
+        self.poll(dm(4, "/approve " + self.job()["ticket"]))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.job()["metadata"]["receipts"][0], receipts[0])
+        for heading in ("Episode title (", "Episode description ("):
+            self.assertEqual(sum(msg["text"].startswith(heading)
+                                 for msg in self.text_messages.values()), 1)
+        self.assertEqual(self.file_gets, gets)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(sum(map(len, self.ledger().values())), 1)
+        self.assertEqual([kind for kind, *_ in self.media],
+                         ["audio", "document", "document", "audio"])
+
+    def test_uploaded_audio_resend_preserves_unknown_asr_request(self):
+        _, attach = self.original_audio_fixture()
+        (self.root / "lose-asr").touch()
+        self.poll(attach(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        pending, = self.data.glob("episodes/*/r1/part-*/request.json")
+        request = pending.read_bytes()
+        ledger = self.ledger()
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(sum(map(len, ledger.values())), 1)
+        self.poll(attach(2, "/resend"))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(pending.read_bytes(), request)
+        self.assertEqual(self.ledger(), ledger)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual([kind for kind, *_ in self.media], ["audio"])
+
     def test_multichannel_approval_and_ledger_use_both_tracks(self):
         self.groups('confirm_over_secs=1\nasr_usd_per_hour=3600\ndaily_budget_usd=20\n')
         self.top = "[asr]\nmulti_channel=2\n"
@@ -381,7 +861,7 @@ class Delivery(TelegramFixture):
         self.poll(group(1, topic=topic))
         self.assertEqual(self.job()["status"], "Done")
         self.assertFalse(list((self.data/"episodes").glob("*/download/*.m4a")))
-        replies = [m for m in self.audio_messages.values() if " Speech " in m["caption"]]
+        replies = [m for m in self.audio_messages.values() if any(label in m["caption"] for label in (" Speech ", " 中文配音 "))]
         self.assertGreater(len(replies), 1)
         self.assertEqual(len(self.job()["cast_messages"]), len(replies))
         tts = [row for row in self.calls() if row[0] == "md2audio"]
@@ -403,7 +883,7 @@ class Delivery(TelegramFixture):
         def reject_second(method, fields):
             if method == "sendAudio":
                 caption = fields["caption"].decode()
-                if "Swapped voices" in caption:
+                if "Swapped voices" in caption or "已交换音色" in caption:
                     if " (1/" in caption:
                         preserved.extend(cache.glob("*/*swapped*.mp3"))
                     if " (2/" in caption:
@@ -421,7 +901,7 @@ class Delivery(TelegramFixture):
         files = [name for name in self.upload_names if ".swapped." in name]
         self.assertGreater(len(files), 1)
         self.assertEqual(len(set(files)), len(files) - 1)  # The rejected second part was retried once.
-        sent = [m["caption"] for m in self.audio_messages.values() if "Swapped voices" in m["caption"]]
+        sent = [m["caption"] for m in self.audio_messages.values() if any(label in m["caption"] for label in ("Swapped voices", "已交换音色"))]
         self.assertEqual(len(sent), len(set(sent)))
         self.assertEqual(len(sent), len(set(files)))
         self.assertTrue(all(".zh.swapped.part" in name for name in files))
@@ -712,12 +1192,14 @@ class Delivery(TelegramFixture):
         self.assertEqual(first.count("voice = "), 4)
         for voice in voices:
             self.assertIn(f'voice = "{voice}"', first)
+        self.extra = f"voices={json.dumps(voices[::-1])}\nrandom_reuse_policy='threshold'\nprincipal_speaker_min_share=1.0\n"
         self.poll(update(3, "/resume " + URL))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(cast(), first)
         self.assertEqual([row[0] for row in self.media], delivered + ["Speech"])
         self.assertEqual(len(self.paid()), 1)
 
+        self.extra = f"voices={json.dumps(voices)}\n"
         self.poll(update(4, OTHER))
         self.assertEqual([j["stage"] for j in self.jobs() if j["status"] == "Failed"], ["TTS"])
         self.poll(update(5, "/resume --single-voice " + OTHER))
@@ -732,6 +1214,89 @@ class Delivery(TelegramFixture):
             self.extra = f"random_reuse=true\nsingle_voice=true\nlocal_tts={local}\n"
             self.assertIn("random_reuse", self.poll(expected=1).stderr)
         self.assertEqual(self.requests, before)
+
+    def test_uploaded_audio_voice_shortage_recovers_from_caption(self):
+        self.cap = 2_000_000
+        self.extra = 'voices=["zh-CN-YunyangNeural"]\nmax_audio_input_bytes=2000000\n'
+        (self.root / "file-limit").write_text("2000000")
+        (self.root / "short").unlink()
+        (self.root / "split-speakers").touch()
+        data = (self.root / "input.m4a").read_bytes()
+        self.file_bodies["audio/input.m4a"] = data
+        attrs = {"file_id": "audio-shortage", "file_unique_id": "audio-shortage",
+                 "file_name": "input.m4a", "file_size": len(data)}
+        self.files["audio-shortage"] = {**attrs, "file_path": "audio/input.m4a"}
+
+        def upload(n, caption):
+            update_with_audio = update(n, message_id=1000 + n)
+            msg = update_with_audio["message"]
+            del msg["text"]
+            msg.update(audio=attrs, caption=caption)
+            return update_with_audio
+
+        self.poll(upload(1, "/pod"))
+        self.assertEqual(self.job()["stage"], "TTS")
+        self.assertIn("Repost the same audio with /resume --random-reuse", self.messages[-1])
+        count = len(self.paid())
+        seen = list(self.file_gets)
+        cached, = (self.data / "episodes").glob("*/download/*.m4a")
+        cached.unlink()
+        self.poll(upload(2, "/resume --random-reuse"))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), count)
+        self.assertEqual(self.file_gets, seen)
+
+    def test_provider_pool_is_validated_and_pinned_across_resumes_and_swap(self):
+        import tomllib
+
+        provider = self.root / "provider.toml"
+        preset = ("schema_version=2\n[providers.hq]\nprofile='preset'\n"
+                  "base_url='http://127.0.0.1:1'\nmodel='synthetic-model'\nmodel_revision='fixture-v1'\n")
+        provider.write_text(preset)
+        voices = self.root / "aliases.toml"
+        voices.write_text("schema_version=2\n[speakers.Host]\nvoice='zh-CN-YunyangNeural'\n"
+                          "[speakers.Guest]\nprovider='hq'\nvoice='local-guest'\n")
+        self.extra = (f"[telegram.external_voices]\ntts_provider_config='{provider}'\n"
+                      f"tts_voice_catalog='{voices}'\nvoice_alias=['Host','Guest']\n")
+
+        (self.root / "incompatible-md2audio").touch()
+        self.poll(update(1, message_id=1001))
+        self.assertEqual(self.job()["stage"], "TTS")
+        self.assertFalse(any(row[:2] == ["md2audio", "synth"] for row in self.calls()))
+        (self.root / "incompatible-md2audio").unlink()
+        (self.root / "lose-audio").touch()
+        self.poll(update(2, "/resume " + URL, message_id=1002))
+        self.assertEqual(self.job()["stage"], "TTS")
+
+        def synths():
+            return [row for row in self.calls() if row[:2] == ["md2audio", "synth"]]
+
+        attempt, = synths()
+        first = tomllib.loads(Path(attempt[attempt.index("--speaker-config") + 1]).read_text())
+        self.assertNotIn("--local-tts", attempt)
+        self.assertEqual(first["speakers"]["Voice1"]["provider"], "edge")
+        self.assertEqual(first["speakers"]["Voice2"], {"provider":"hq", "voice":"local-guest"})
+        self.assertEqual(first["schema_version"], 2)
+
+        provider.write_text(preset.replace("fixture-v1", "fixture-v2"))
+        failed = self.poll(update(3, "/resume " + URL, message_id=1003))
+        self.assertIn("restore the pinned config", failed.stderr)
+        self.assertEqual(len(synths()), 1)
+        provider.write_text(preset)
+        self.poll(update(4, "/resume " + URL, message_id=1004))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(len(synths()), 2)
+        self.assertEqual(self.job()["casting"]["qualified"]["bindings"][1]["voice"], "local-guest")
+        reply = next(m for m in self.audio_messages.values() if " 中文配音 " in m["caption"])
+        request = update(5, "/swapvoices", message_id=1005)
+        request["message"]["reply_to_message"] = reply
+        self.poll(request)
+        swapped = synths()[-1]
+        swapped_config = tomllib.loads(Path(swapped[swapped.index("--speaker-config") + 1]).read_text())
+        self.assertEqual(swapped_config["speakers"]["Voice1"], first["speakers"]["Voice2"])
+        self.assertEqual(swapped_config["speakers"]["Voice2"], first["speakers"]["Voice1"])
+        self.assertEqual(len(self.paid()), 1)
 
     def test_resume_voice_override_can_recover_after_switching_to_local_tts(self):
         (self.root/"short").unlink()
@@ -1037,7 +1602,9 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(deletes[0][1], 20001)
         self.assertGreater(deletes[0][0], progress[0][0])
         self.assertGreater(deletes[-1][0], posts[-1][0])
-        self.assertTrue(all(label.startswith(title + " · ") for _, label, _, _ in self.media))
+        for kind, caption, _, _ in self.media:
+            expected_title = f"zh {title}" if kind in ("Translation", "Speech") else title
+            self.assertTrue(caption.startswith(expected_title + " · "), (kind, caption))
         self.assertTrue(all("This is its ending" not in name for name in self.upload_names))
         self.assertEqual(len(self.paid()), 1)
 

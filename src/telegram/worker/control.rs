@@ -1,17 +1,17 @@
 //! Admission, confirmations, and the last authorization check at the ASR submission boundary.
 use super::{
     Job, Status, VoiceMode, Worker, authorized, documents, json_args, message_topic, metadata,
-    source, storage_used, unix_seconds,
+    source, storage_used, unix_seconds, uploads::Upload,
 };
 use crate::{
     Artifact, StageEvents, asr, store,
     telegram::{Config, Rejected, limits},
     url_norm,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -54,18 +54,44 @@ impl Worker<'_> {
         }
         Ok(ok)
     }
-    fn cached_response(&self, url: &str) -> Result<bool> {
-        let norm = url_norm::canonicalize_url(url)?;
-        let Some(id) = crate::locate_cached(self.root, url, &norm)? else {
-            return Ok(false);
+    fn asr_plan(&self, job: &Job) -> Result<Option<(PathBuf, asr::Plan)>> {
+        let id = if let Some(upload) = &job.upload {
+            upload.episode.clone()
+        } else {
+            let norm = url_norm::canonicalize_url(&job.url)?;
+            crate::locate_cached(self.root, &job.url, &norm)?
         };
+        let Some(id) = id else { return Ok(None) };
         let ep = crate::episode(self.root, &id)?;
         if !ep.join("revision.json").try_exists()? {
-            return Ok(false);
+            return Ok(None);
         }
         let dir = ep.join(format!("r{}", crate::revision(&ep)?));
         let plan: asr::Plan = store::read(&dir.join("plan.json"))?;
+        Ok(Some((dir, plan)))
+    }
+
+    fn cached_response(&self, job: &Job) -> Result<bool> {
+        let Some((dir, plan)) = self.asr_plan(job)? else {
+            return Ok(false);
+        };
         Ok(!plan.parts.is_empty() && asr::checkpoints(&dir, &plan)?.0 == plan.parts.len())
+    }
+
+    fn before_uploaded_asr(&self, job: &Job) -> Result<bool> {
+        if job.status != Status::Failed
+            || job.cached_asr_only
+            || job.stage != "episode metadata"
+            || job.metadata.is_none()
+            || job.translated_metadata.is_some()
+        {
+            return Ok(false);
+        }
+        let Some((dir, plan)) = self.asr_plan(job)? else {
+            return Ok(false);
+        };
+        let (complete, pending) = asr::checkpoints(&dir, &plan)?;
+        Ok(!plan.parts.is_empty() && complete == 0 && pending.is_empty())
     }
 
     pub(super) fn accept(&self, update: &Value, id: i64, epoch: u64) -> Result<()> {
@@ -79,11 +105,16 @@ impl Worker<'_> {
         if !(group || msg["chat"]["type"] == "private" && chat > 0) {
             return Ok(());
         }
-        let attachment = msg.get("document");
-        let text = match (attachment, msg["text"].as_str()) {
-            (Some(_), _) => "",
-            (None, Some(text)) => text.trim(),
-            _ => return Ok(()),
+        let audio_attachment = Upload::attachment(msg);
+        let attachment = msg.get("document").filter(|_| audio_attachment.is_none());
+        let text = if audio_attachment.is_some() {
+            msg["caption"].as_str().unwrap_or("").trim()
+        } else {
+            match (attachment, msg["text"].as_str()) {
+                (Some(_), _) => "",
+                (None, Some(text)) => text.trim(),
+                _ => return Ok(()),
+            }
         };
         let (cmd, raw) = if text.starts_with('/') {
             let (address, raw) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
@@ -113,6 +144,9 @@ impl Worker<'_> {
         }
         let cfg = &self.cfg.telegram;
         let owner = cfg.owner_user_id == Some(user);
+        if matches!(cmd, "/dub" | "/resend_dub") {
+            return self.accept_dubbing(msg, id, epoch, raw, cmd == "/resend_dub");
+        }
         if cmd == "/swapvoices" {
             return self.accept_swap(msg, id, epoch, raw);
         }
@@ -203,8 +237,11 @@ impl Worker<'_> {
         }
         if !matches!(cmd, "" | "/pod" | "/resume" | "/resend") {
             if !group {
-                self.bot
-                    .message(chat, "Send an episode URL or /pod URL.", reply)?;
+                self.bot.message(
+                    chat,
+                    "Send episode audio, a voice message, or /pod URL.",
+                    reply,
+                )?;
             }
             return Ok(());
         }
@@ -214,27 +251,54 @@ impl Worker<'_> {
         let fingerprint = store::hash(&serde_json::to_vec(update)?);
         let message_id = msg["message_id"].as_i64();
         let topic = message_topic(msg);
-        let (voice_mode, raw) = if cmd == "/resume" && raw.starts_with("--") {
-            let (flag, url) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
-            let mode = match flag {
-                "--random-reuse" if !cfg.local_tts => Some(VoiceMode::RandomReuse),
-                "--single-voice" => Some(VoiceMode::SingleVoice),
-                _ => None,
-            };
-            if mode.is_none() || url.trim().is_empty() {
-                self.bot.send_text(
-                    chat,
-                    "Use /resume --single-voice URL or /resume --random-reuse URL with Edge TTS.",
-                    reply,
-                    topic,
-                )?;
-                return Ok(());
+        let mut voice_mode = None;
+        let mut vad = None;
+        let mut asr_preview = false;
+        let mut no_preset = false;
+        let mut raw = raw;
+        while raw.starts_with("--") {
+            let (flag, rest) = raw.split_once(char::is_whitespace).unwrap_or((raw, ""));
+            match flag {
+                "--random-reuse" if cmd == "/resume" && !cfg.local_tts && voice_mode.is_none() => {
+                    voice_mode = Some(VoiceMode::RandomReuse);
+                }
+                "--single-voice" if cmd == "/resume" && voice_mode.is_none() => {
+                    voice_mode = Some(VoiceMode::SingleVoice);
+                }
+                "--vad" | "--no-vad" if vad.is_none() => vad = Some(flag == "--vad"),
+                "--asr-preview" if cmd != "/resume" && cmd != "/resend" => asr_preview = true,
+                "--no-preset" if cmd == "/pod" && !no_preset => no_preset = true,
+                _ => {
+                    self.bot.send_text(chat, "Use --vad, --no-vad or --asr-preview before the URL or in the audio caption. Use /pod --no-preset to skip preset audio. /resume accepts --single-voice or --random-reuse for cached TTS.", reply, topic)?;
+                    return Ok(());
+                }
             }
-            (mode, url.trim())
-        } else {
-            (None, raw)
-        };
-        let (key, url, document) = if let Some(attachment) = attachment {
+            raw = rest.trim();
+        }
+        if no_preset && asr_preview {
+            self.bot.send_text(
+                chat,
+                "Use /pod --no-preset to start an episode job without preset audio. For a quote, use /pod --asr-preview.",
+                reply,
+                topic,
+            )?;
+            return Ok(());
+        }
+        let (key, url, document, upload) = if let Some((file, name)) = audio_attachment {
+            let upload = match Upload::parse(file, name, cfg.audio_input_limit()) {
+                Ok(upload) => upload,
+                Err(err) => {
+                    self.bot.send_text(chat, &err.to_string(), reply, topic)?;
+                    return Ok(());
+                }
+            };
+            (
+                upload.key(user, topic, asr_preview)?,
+                String::new(),
+                None,
+                Some(upload),
+            )
+        } else if let Some(attachment) = attachment {
             if !cfg.doc.enabled {
                 return Ok(());
             }
@@ -247,7 +311,7 @@ impl Worker<'_> {
                     return Ok(());
                 }
             };
-            (doc.key(user, topic)?, String::new(), Some(doc))
+            (doc.key(user, topic)?, String::new(), Some(doc), None)
         } else {
             let Ok(url) = source(raw, cfg.restricted_downloader.is_some()) else {
                 if !group || !cmd.is_empty() {
@@ -259,12 +323,19 @@ impl Worker<'_> {
                 }
                 return Ok(());
             };
-            (url.canonical, url.fetch, None)
+            let key = if asr_preview {
+                format!("preview:{}", url.canonical)
+            } else {
+                url.canonical
+            };
+            (key, url.fetch, None, None)
         };
         let path = self.job_path(chat, &key);
         let jobs = self.jobs()?;
         // A redelivered update keeps its identity even if the default package has changed.
-        if document.is_some() && jobs.iter().any(|(_, job)| job.last_event == fingerprint) {
+        if (document.is_some() || upload.is_some())
+            && jobs.iter().any(|(_, job)| job.last_event == fingerprint)
+        {
             return Ok(());
         }
         let existing = path.try_exists()?;
@@ -281,13 +352,34 @@ impl Worker<'_> {
             if j.user != user && !owner {
                 return Ok(());
             }
+            if no_preset && !j.no_preset {
+                self.bot.send_text(
+                    chat,
+                    "Preset selection is pinned for this job. You can request an approved dub from its job status.",
+                    reply,
+                    topic,
+                )?;
+                return Ok(());
+            }
+            if let Some(requested) = vad
+                && j.vad.or(j.vad_default) != Some(requested)
+            {
+                self.bot.send_text(
+                    chat,
+                    "VAD is pinned for this job. Retry with its original setting.",
+                    reply,
+                    topic,
+                )?;
+                return Ok(());
+            }
             let can_replay = matches!(
                 (cmd, j.status),
                 ("" | "/pod", Status::Done | Status::Failed)
             );
-            let can_recast = j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
-            let cached = (can_replay || voice_mode.is_some() && can_recast)
-                && match self.cached_response(&j.url) {
+            let can_recast =
+                !j.no_preset && j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
+            let cached = (upload.is_none() && can_replay || voice_mode.is_some() && can_recast)
+                && match self.cached_response(&j) {
                     Ok(complete) => complete,
                     Err(err) => {
                         eprintln!("Cannot check cached ASR response: {err:#}");
@@ -300,9 +392,48 @@ impl Worker<'_> {
                     return Ok(());
                 }
                 j.voice_mode = Some(mode);
+                j.edition = None;
                 j.cached_asr_only = true;
             }
-            match (cmd, j.status) {
+            if let Some(upload) = upload {
+                if !matches!(j.status, Status::Done | Status::Failed)
+                    || j.chat != chat
+                    || j.user != user
+                    || j.topic != topic
+                    || j.upload.as_ref().context("audio job input missing")?.key(
+                        user,
+                        topic,
+                        asr_preview,
+                    )? != key
+                {
+                    return Ok(());
+                }
+                if j.status == Status::Done || cmd == "/resend" {
+                    if cmd == "/resend" && self.before_uploaded_asr(&j)? {
+                        metadata::retry_original(&mut j);
+                    } else {
+                        j.start_delivery();
+                        j.cached_asr_only = !asr_preview;
+                    }
+                    j.progress_id = None;
+                } else if metadata::pending(&j) {
+                    if !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id) {
+                        self.bot.send_text(
+                            chat,
+                            super::uploads::METADATA_RECOVERY,
+                            reply,
+                            topic,
+                        )?;
+                        return Ok(());
+                    }
+                    j.cached_asr_only |= j.translated_metadata.is_some();
+                }
+                j.upload
+                    .as_mut()
+                    .context("audio job input missing")?
+                    .renew(upload);
+            } else {
+                match (cmd, j.status) {
                 (_, Status::Failed) if document.is_some() => { j.document = document; }
                 _ if document.is_some() => return Ok(()),
                 ("/resume", Status::Failed) => {
@@ -328,6 +459,7 @@ impl Worker<'_> {
                     reply,
                 ),
             }
+            }
             j.update = id;
             j.epoch = epoch;
             j.message_id = message_id;
@@ -342,7 +474,13 @@ impl Worker<'_> {
             j
         } else {
             if !matches!(cmd, "" | "/pod") {
-                return self.bot.message(chat, "Send the episode URL first.", reply);
+                let hint = if upload.is_some() {
+                    "Send the original audio in this topic first."
+                } else {
+                    "Send the episode URL first."
+                };
+                self.bot.send_text(chat, hint, reply, topic)?;
+                return Ok(());
             }
             if jobs.len() >= cfg.max_jobs {
                 return self.bot.message(
@@ -356,6 +494,11 @@ impl Worker<'_> {
                 user,
                 url,
                 document,
+                upload,
+                vad,
+                vad_default: Some(self.cfg.vad.unwrap_or(false)),
+                asr_preview,
+                no_preset,
                 update: id,
                 epoch,
                 status: Status::Pending,
@@ -374,7 +517,9 @@ impl Worker<'_> {
             }
         };
         if !can_queue(cfg, &jobs, job.user, owner) {
-            let hint = if job.document.is_some() {
+            let hint = if job.upload.is_some() {
+                "Queue full. Repost the audio later."
+            } else if job.document.is_some() {
                 "Queue full. Repost the document later."
             } else {
                 "Queue full. Submit the URL again later."
@@ -389,6 +534,7 @@ impl Worker<'_> {
                     .document
                     .as_ref()
                     .and_then(|doc| doc.size)
+                    .or_else(|| job.upload.as_ref().and_then(|upload| upload.size))
                     .is_some_and(|n| n > available)
         {
             return self.bot.message(
@@ -507,23 +653,28 @@ impl StageEvents for Delivery<'_, '_> {
             .set(format!("{stage} ({index}/{total})"));
     }
     fn ready(&mut self, ep: &str, rev: &str, kind: Artifact, file: &Path) -> Result<()> {
-        match kind {
+        let lang = self
+            .job
+            .translation_language(self.worker.cfg.telegram.language);
+        let title = match kind {
             Artifact::OriginalAudio => self
                 .worker
                 .deliver_metadata(self.job, self.path, self.meta, None)?,
-            Artifact::Translation => self.worker.deliver_metadata(
-                self.job,
-                self.path,
-                self.meta,
-                Some(self.episode_dir),
-            )?,
-            _ => {}
-        }
+            Artifact::Transcript => self.meta.title.clone(),
+            Artifact::Translation | Artifact::Speech | Artifact::DubbedSpeech => {
+                self.worker.deliver_metadata(
+                    self.job,
+                    self.path,
+                    self.meta,
+                    Some((self.episode_dir, lang)),
+                )?
+            }
+        };
         self.worker.deliver(
             self.job,
             self.path,
             &self.worker.root.join("episodes").join(ep),
-            &format!("{ep} {rev}"),
+            (&format!("{ep} {rev}"), Some(&title)),
             kind,
             file,
         )

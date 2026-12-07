@@ -84,6 +84,8 @@ pod2notion doctor
 ```sh
 pod2notion 'https://x.com/miriberkeley/status/2122788506519134377' -o ./output
 pod2notion ingest 'https://example.org/episode' --no-notion
+pod2notion ingest --audio-file interview.wav --no-notion
+pod2notion ingest --audio-file interview.wav --asr-preview
 pod2notion ingest --batch urls.txt -o ./output
 ```
 
@@ -98,6 +100,127 @@ pod2notion render "$episode" --granular -o ./output
 pod2notion render "$episode" --format srt -o ./output
 pod2notion render "$episode" --format vtt --stdout -o ./output
 ```
+
+本地录音使用 `ingest --audio-file FILE`，无需公开链接。文件先按原字节导入缓存，同一份音频即使改名也复用已有节目和 ASR。默认保留原音频，`retain_audio = false` 可在处理后清理缓存副本。预览会准备缓存并显示待提交时长与费用估算。
+
+### 保留原声特征的译配
+
+预设语音不足时，`--random-reuse` 按原文发言字符总量排序。默认
+`--random-reuse-policy ranked` 为前 N−1 个标签保留独立音色，其余标签
+统一使用最后一个音色。`threshold` 为排名前两位与达到发言比例阈值的
+标签保留音色，始终留出至少一个供其他标签共享。可用
+`--principal-speaker-min-share` 设置阈值，默认 0.10，在 ranked 模式下
+不参与分配。CLI 配置放在 `[casting]`，Telegram 默认值放在
+`[telegram]`。重试已分配的工作时复用所选策略与音色。CLI 可显式
+更改策略选项，或用 `--resynthesize` 开始新的合成版本。
+
+如需使用 md2audio 配置中的音色别名，可通过 `--tts-provider-config FILE`
+选择服务配置，通过 `--tts-voice-catalog FILE` 提供 schema_version = 2 的
+说话人配置，再依次指定 `--voice-alias NAME`。目录可以同时包含 Edge
+和外部预设音色，播报仍由 md2audio 调度。
+
+示例使用 Edge 主持人音色和一个外部嘉宾音色。请替换服务地址、模型、
+模型版本和嘉宾音色。模型与音色名称由你的服务决定。
+[md2audio 服务配置](https://github.com/RyderFreeman4Logos/md2audio/blob/99a567c223b27d48df11bf567ea89e9970f98c5f/README.md)
+
+```toml
+# providers.toml
+schema_version = 2
+
+[providers.studio]
+profile = "preset"
+base_url = "http://127.0.0.1:8000"
+model = "approved-preset-model"
+model_revision = "deployed-revision"
+bearer_token_env = "STUDIO_TTS_TOKEN"
+```
+
+```toml
+# aliases.toml
+schema_version = 2
+
+[speakers.Host]
+voice = "zh-CN-YunyangNeural"
+
+[speakers.Guest]
+provider = "studio"
+voice = "approved-voice"
+```
+
+```bash
+pod2notion resume EPISODE --translate zh --audio --no-notion \
+  --tts-provider-config providers.toml --tts-voice-catalog aliases.toml \
+  --voice-alias Host --voice-alias Guest
+```
+
+Telegram 在 `[telegram.external_voices]` 使用 `tts_provider_config`、
+`tts_voice_catalog` 和 `voice_alias = ["Host", "Guest"]`。新工作读取当前
+配置。已有工作保留原路径、配置及别名文件的摘要，以及已确定的音色分配。
+md2audio 目前没有可无密钥往返使用的服务配置快照，所以保留旧版配置文件，
+并让待完成的工作继续使用相同字节。如果原路径上的配置已修改，请还原旧
+文件，或为新配置发起单独的音频版次。已核验的音频可直接复用。
+服务配置通过匿名临时文件传给 md2audio，节目缓存只保留必要的摘要和音色分配。
+参考条件音色通过单独审核的 `dub` 方案使用。
+
+`dub` 从已保存的 ASR 版次和原始音频准备私有参考。它结合原始词时间、
+停顿、标点和逐声道音量判断切分位置。每段使用自身的连续音频，ASR 说话人
+标签只用于核对旧译文范围。即使存在停顿也需要实际试听。无间隔换人、未标注的
+背景声或重叠发言可能需要人工判断。短于 3 秒、长于 15 秒或带有明确重叠警告的
+参考会留在检查清单，生成配音计划时会提示。不会填充静音来凑时长。
+
+```bash
+pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID
+pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID --approve-review REVIEW_SHA256
+pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID --approve-review REVIEW_SHA256 --provider-config provider.toml
+```
+
+第一步只做本地准备，输出检查清单路径和 SHA-256。试听参考并确认有权使用和
+分享该声音后，使用实际审批记录和对应摘要。可加 `--revision N` 选择 ASR 版次。
+默认用 xvector，可重复 `--icl-chunk c000004` 为指定段附上原文，或
+`--mode icl` 为每段附上原文。审核摘要绑定目标语言和 ICL 设置。
+
+第二步优先复用范围完全符合的译文，只通过 hymt 翻译其他片段。独立片段的译文
+措辞可以与 Markdown 的段落译文不同。它生成 `md2audio.segment-plan.v1`，
+私有清单保存采样率、半开原始采样区间、词索引和修订指纹。已有原文、译文和
+预设语音继续保存在各自缓存中。带 `--provider-config` 时交给 md2audio
+合成，输出名称有 `synthetic-dub` 标记。方案与 provider 配置文件的摘要
+共同确定合成版本。相同版本复用已核验的输出；明确传入不同配置时创建独立
+版本。收据只保存配置摘要。检查清单保存原解码精度参考，并记录
+实际发送的 PCM16 参考及其校验和。8–48 kHz 单声道或双声道不用重采样或
+混音。输入已经是 PCM16 时复用原精度参考。其他采样率或声道布局可保留
+原精度参考供本地评审。准备阶段使用临时 PCM 文件按采样位置提取参考。
+
+如果需要按匿名说话人查看候选，可离线运行
+`pod2notion speaker-references EPISODE --revision N --authorization-ref APPROVAL_ID`。
+清单为每个有发言的标签给出 VoiceN、原始词数和连续的参考候选。
+独立的说话人候选尽量保留较长的连续发言和短呼吸停顿，优先在约 20–45 秒后的自然停顿处切分。
+混合标签、未知标签或有明确重叠的区间会排除出候选，仍会记录未取得候选的
+标签。ASR 标签本身无法证明说话人身份。该命令不调用 ASR、hymt 或 md2audio。
+候选单独保存在对应版次的 `speaker-references/` 目录中。
+如果设置了 `retain_audio = false`，请在 `ingest` 时显式传入
+`--speaker-reference-authorization-ref APPROVAL_ID`，在移除源音频缓存前导出候选。
+普通导入不会创建候选。源录音文件及原始 ASR 响应仍按各自的既有规则保存。
+
+配置 `speaker_reference_retention_days = 14` 后，可离线运行
+`pod2notion speaker-references EPISODE --revision N --prune`。
+命令按照候选目录的修改时间清理该版次已到期的本地候选。未设置期限时保留候选。
+设为 `0` 可用同一命令清理该版次的候选。清理需要显式执行。
+
+需要把已合成的配音交付给 Telegram 时，运行同一条已审核的 `dub` 命令，
+并加上 `--telegram-chat CHAT_ID`。群组可用 `--telegram-topic TOPIC_ID`
+限定交付话题。命令输出批准编号。授权请求人可在原节目完成消息下回复
+`/dub APPROVAL`。译文已送达时，也可在预设语音合成或上传失败的消息下回复。
+重新发送用 `/resend_dub APPROVAL`。只有审核通过且已完成的 MP3 可交付。
+Telegram 配音有独立收据、语种和合成标记。参考音频和原文审核清单仅保存在
+本地私有目录。
+
+默认提交会生成预设语音，也可随后交付审核通过的配音。新提交时使用
+`/pod --no-preset URL`，或在音频附件说明中写 `/pod --no-preset`，即可跳过
+预设语音。重试和重新发送沿用该节目的选择。
+
+参考目录位于相应版次的 `dubbing/` 下，不会自动发布。手动清理该目录前先
+确认其中保存的审批记录、方案和合成结果是否仍需保留。缺少原片时请恢复匹配
+的缓存文件。旧版裁剪版次若缺少精确采样区间，无法生成可验证的来源映射。
 
 Markdown 与 Notion 默认输出 `compact-v3`，译文使用 `translated-v2`。段落定位为 `S00001–S00012` 或 `S00001`。简洁读稿仍保留发布日期、来源、ASR 版次与指纹，以及全文结束标记。原始响应、`segments.json` 和字幕保留时间。`--timestamped` 可显式导出保留时间的紧凑视图（`compact-v2`），`--granular` 输出含逐段时间的 `granular-v2`。这两个选项可用于 `ingest`、`resume` 和 `render`。节目目录中的 `rN/transcript.original.md` 始终保存默认读稿。旧版导出可以从缓存离线重放到新版，维持原有段号与指纹；同一节目重新发布会更新原 Notion 页面。
 
@@ -170,7 +293,7 @@ pod2notion "$url" --translate zh --audio --single-voice --voice zh-TW-HsiaoChenN
 - `r1/plan.json` 固定模型、语言、关键词、音频哈希、分片和时间映射。`r1/part-0000/request.json` 在上传前落盘。`asr.raw.json` 保留成功响应的原始字节和全部字段，旁边的 `blake3.json` 可验证完整性。`segments.json`、`transcript.original.md` 以及 SRT/VTT 字幕均为可重建产物，且 `segments.json` 与字幕保留原始细粒度段号和词级时间轴。Markdown 与 Notion 的文首来源信息和文末结束标记同时写入两个指纹：`ASR fingerprint: blake3:...`（基于 `plan.json` 与各分片 `asr.raw.json` 顺序 BLAKE3 校验和计算的不可变来源指纹，可区分不同数据目录或重跑中同为 `r1` 的不同原始转录结果）和 `Segments fingerprint: blake3:...`（基于规范 `segments.json` 计算的派生分段指纹）；切换 `--granular` 与默认紧凑视图不会改变这两个指纹，也不会触发新的 ASR 调用。每个节目使用独占文件锁。
 - 重跑原 URL 会跳过已完成的分片。未知收费状态会停止。若在 ElevenLabs 侧找到了对应转录 ID，使用 `pod2notion URL --recover-id TRANSCRIPTION_ID` 取回第一个待确认分片。核对该 ID 确实属于此段音频。如果必须再次提交，`--retry-unknown` 明确允许该请求再次收费。明确的 4xx 拒绝会保留记录，修正原因后可以恢复。
 - `--retranscribe` 发起新的收费转录并保留旧版本。使用 `render ID --revision 1` 可重放旧版本。编辑之前导出的文件请先另存。单个请求能容纳时尽量整集提交，过长或过大时按原时间切分并独立检查点。跨分片的说话人标有分片号，边界处的同一人需要人工确认。
-- 默认保留所有停顿。`--vad` 启用保守的静音检测，仅裁剪所有声道连续至少 8 秒、低于 −120 dB 的区间，两端各保留 1.5 秒。保留区间写入请求计划，导出的字幕映射回原片时间轴。有底噪的节目可能几乎没有节省。
+- 默认保留所有停顿。`--vad` 仅裁剪解码后所有声道连续至少 8 秒为数字零的区间，两端各保留 1.5 秒。全静音或分析失败时保留音频。 可整段提交的文件若无法通过 FLAC 保留解码精度，VAD 保留原文件，预览的裁剪秒数及节省金额均为零。请求计划保存原采样率和半开采样范围，字幕映射回原片时间轴。有底噪的节目可能没有节省。可以在配置中设置 `vad = true`，命令行用 `--vad=false` 覆盖该默认值。已生成的请求计划继续使用原设置。
 
 ## Notion
 
@@ -282,7 +405,33 @@ language = "zh"
 
 Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
 
-The bot posts silent progress as fresh messages through download, transcription, translation, speech synthesis and delivery. Progress includes elapsed time and part or passage counts when available. Completion and failure also arrive as fresh messages. After a new status arrives, the bot removes the preceding status when Telegram allows it. Episode attachments use the full source title in their captions, within Telegram’s caption limit. During file uploads the bot refreshes Telegram's native upload indicator in the destination chat or topic. The bot allows copying and forwarding messages and files subject to the chat's own settings.
+The bot posts silent progress as fresh messages through download, transcription, translation, speech synthesis and delivery. Progress includes elapsed time and part or passage counts when available. Completion and failure also arrive as fresh messages. After a new status arrives, the bot removes the preceding status when Telegram allows it. Original attachments use the source title. Translated Markdown and audio use the cached translated title and a label in the target language. The bot sends the full title and description in messages before the translated attachments. During file uploads the bot refreshes Telegram's native upload indicator in the destination chat or topic. The bot allows copying and forwarding messages and files subject to the chat's own settings.
+
+The bot also accepts audio attachments, audio sent as a file, and voice notes.
+Send `/pod --vad`, `/pod --no-vad`, or `/pod --asr-preview` in the caption.
+For a URL, put the flags before the link. A preview shows duration and estimated
+ASR cost without submitting audio to ASR. The bot pins the selected VAD default
+when it queues a job. To skip preset speech for a new job, send
+`/pod --no-preset URL` or use `/pod --no-preset` in the audio caption. Retries
+and resends keep that choice. Reply with `/dub APPROVAL` to the original job's
+completion message to deliver an approved dub. You can also reply to its preset
+synthesis or speech upload failure message after Telegram received the translated
+Markdown. Repost an audio attachment in the original topic to retry.
+If the bot says a metadata delivery is uncertain, reply to that metadata message
+with the same audio. If the message did not arrive, send the same audio with
+`/resend` in the caption. If original metadata delivery stopped before the
+first ASR request, the bot retries the missing metadata and checks the current
+budget and approval policy before transcription. A completed job resends
+from its verified cache.
+
+Hosted Telegram supports audio downloads up to 20 MB. Use the local Bot API
+transport for larger files. Set `telegram.local_audio_file_root` to the absolute
+directory containing locally returned Bot API file paths. The bot enforces its
+own `telegram.max_audio_input_bytes` and storage limits. Group ownership,
+topic, approval and queue checks apply to both transports.
+[Telegram Bot API](https://core.telegram.org/bots/api#getfile)
+
+The preview includes removed audio seconds and estimated savings. An accepted job retains its VAD setting across configuration changes and retries.
 
 By default the bot accepts public HTTPS YouTube video and X status links and passes reconstructed platform URLs to yt-dlp. To support other public yt-dlp sites, set `telegram.restricted_downloader` to an absolute executable path. This operator-managed wrapper must accept the yt-dlp argument vector, enforce public-only egress for its process **and all descendants** (DNS changes, redirects, manifests and media requests included), deny access to local/internal resources, and return the usual discovery/download JSON. Use a restricted network namespace or an enforcing egress proxy with direct network access disabled. Merely forwarding to yt-dlp provides no network isolation. Both discovery and download, including source recovery, invoke this same executable. A missing or failing wrapper stops the job. Only HTTP(S) URLs with public DNS names, default ports and no embedded credentials are admitted in this mode. The bot revalidates the discovered source before downloading. Ordinary CLI ingestion retains its own yt-dlp configuration.
 
@@ -296,7 +445,7 @@ Send the episode URL again to regenerate and deliver it if its full ASR response
 
 When TTS stops because there are more speaker labels than available voices, use `/resume --random-reuse URL` to share voices while keeping each speaker’s assignment consistent, or `/resume --single-voice URL` to use one voice for everyone. The choice applies to that job. Both commands require a complete ASR cache and skip confirmed attachments.
 
-`/resend URL` explicitly requests another delivery and reuses recorded Telegram file IDs for matching parts. A crash or lost reply between Telegram accepting a message and the local receipt being saved can duplicate that message. If a duplicate completion message does not accept `/swapvoices`, reply to the translated audio. Confirmed parts are skipped on resume. The client retries a rate-limited request once when Telegram asks it to wait up to five seconds. Longer delays return an error so episode locks can be released. If the server rejects the first audio part as oversized, the adapter retries preparation from the source with `retry_upload_bytes` (default 80% of the budget). For an oversized Markdown document, increase the upload budget or switch to a local server. A later audio part rejection stops the job; lower the configured budget and explicitly resend to restart the set in order.
+`/resend URL` explicitly requests another delivery and reuses recorded Telegram file IDs for matching parts. For an earlier delivery, this also resends the localized metadata from its cache. With the ASR and edition caches intact, it uses the existing transcription and audio. A crash or lost reply between Telegram accepting a message and the local receipt being saved can duplicate that message. If a duplicate completion message does not accept `/swapvoices`, reply to the translated audio. Confirmed parts are skipped on resume. The client retries a rate-limited request once when Telegram asks it to wait up to five seconds. Longer delays return an error so episode locks can be released. If the server rejects the first audio part as oversized, the adapter retries preparation from the source with `retry_upload_bytes` (default 80% of the budget). For an oversized Markdown document, increase the upload budget or switch to a local server. A later audio part rejection stops the job; lower the configured budget and explicitly resend to restart the set in order.
 
 `max_queued` bounds pending jobs (default 8). `max_jobs` also bounds retained history (default 128). With the worker stopped, archive completed job records outside its jobs directory to accept new episodes once history fills. Archiving removes the corresponding delivery deduplication record. `max_data_bytes` defaults to 20,000,000,000 bytes across the data directory. It gates admission and stage transitions, limits the requested download size, and bounds publication of delivery derivatives. External encoders, provider checkpoints and temporary downloads can consume additional space during a stage. Use a dedicated quota-limited volume for a hard filesystem ceiling. Preserve ASR checkpoints when reclaiming space.
 
