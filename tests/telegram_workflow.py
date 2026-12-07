@@ -1588,6 +1588,18 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertNotIn("sendChatAction", [m for m, _ in self.wire[wire_start:]])
         self.assertEqual(len(self.paid()), 1)
 
+    def test_help_shows_default_edge_in_the_original_topic(self):
+        self.groups()
+        self.poll(group(1, "/help", topic=73), update(2, "/help", user=42, chat=42))
+        replies = [fields for method, fields in self.wire if method == "sendMessage"]
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(replies[0]["chat_id"], GROUP)
+        self.assertEqual(replies[0]["message_thread_id"], 73)
+        self.assertIn("Free Microsoft Edge preset voices are the default.", replies[0]["text"])
+        self.assertIn("/dub", replies[0]["text"])
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(self.calls(), [])
+
     def test_fresh_status_and_native_upload_action_in_forum_topic(self):
         self.groups()
         topic = 73

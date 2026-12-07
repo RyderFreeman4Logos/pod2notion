@@ -79,8 +79,17 @@ pub struct Edition {
     /// Translate the transcript with hymt into this language
     #[arg(long, value_enum)]
     pub translate: Option<Language>,
-    /// Synthesize the translation with md2audio
-    #[arg(long, requires = "translate")]
+    /// Synthesize the translation with md2audio (default voice backend is free Microsoft Edge)
+    #[arg(
+        long,
+        requires = "translate",
+        long_help = concat!(
+            "Synthesize the translation with md2audio. Free Microsoft Edge preset voices are the default. ",
+            "As of December 2026, we lack reliable evidence that another service consistently reads ",
+            "long-form Mandarin more faithfully. Edge can still make speech errors. ",
+            "Use the dub subcommand to request voice cloning."
+        )
+    )]
     audio: bool,
     /// Use this Edge voice instead of the defaults; repeat for distinct speakers in order
     #[arg(long,requires="audio",value_parser=parse_voice_name)]

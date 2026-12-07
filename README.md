@@ -250,6 +250,8 @@ pod2notion second-pass "$episode" --local-cli /path/to/adapter --local-model mod
 
 ## 中英互译与译文音频
 
+CLI 和 Telegram 默认用免费的 Microsoft Edge TTS 预设音色。我们优先保证朗读忠实于译文。截至 2026 年 12 月，我们缺少足够可靠的证据表明有其他服务能持续提高长篇普通话的朗读忠实度。Edge 也可能读错、漏读或重复文字，普通音频没有经过独立语音复核。保留原声音色的译配需要单独请求。Edge 合成失败时，可以重试或继续使用译文。[研究数据和适用范围](https://github.com/RyderFreeman4Logos/md2audio/issues/30)
+
 ```sh
 url='https://x.com/miriberkeley/status/2122788506519134377'
 pod2notion "$url" --translate zh --no-notion -o ./output
@@ -404,6 +406,8 @@ language = "zh"
 ```
 
 Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
+
+Use `/help` for the audio defaults and recovery commands. The bot uses free Microsoft Edge preset voices by default. Use `/dub` for a separate, approved voice-cloned edition.
 
 The bot posts silent progress as fresh messages through download, transcription, translation, speech synthesis and delivery. Progress includes elapsed time and part or passage counts when available. Completion and failure also arrive as fresh messages. After a new status arrives, the bot removes the preceding status when Telegram allows it. Original attachments use the source title. Translated Markdown and audio use the cached translated title and a label in the target language. The translated audio player title starts with the edition label. The bot sends the full title and description in messages before the translated attachments. During file uploads the bot refreshes Telegram's native upload indicator in the destination chat or topic. The bot allows copying and forwarding messages and files subject to the chat's own settings.
 

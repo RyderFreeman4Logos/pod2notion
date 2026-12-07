@@ -144,6 +144,21 @@ impl Worker<'_> {
         }
         let cfg = &self.cfg.telegram;
         let owner = cfg.owner_user_id == Some(user);
+        if cmd == "/help" {
+            self.bot.send_text(
+                chat,
+                concat!(
+                    "Send audio, a voice message, or /pod URL. ",
+                    "Use /resume URL to continue a failed job or /resend URL for another copy.\n\n",
+                    "Free Microsoft Edge preset voices are the default. As of December 2026, we lack reliable ",
+                    "evidence that another service consistently reads long-form Mandarin more faithfully. ",
+                    "Edge can still make speech errors. Use /dub for a separate, approved voice-cloned edition."
+                ),
+                reply,
+                message_topic(msg),
+            )?;
+            return Ok(());
+        }
         if matches!(cmd, "/dub" | "/resend_dub") {
             return self.accept_dubbing(msg, id, epoch, raw, cmd == "/resend_dub");
         }
