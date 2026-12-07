@@ -105,9 +105,10 @@ pod2notion render "$episode" --format vtt --stdout -o ./output
 
 ### 保留原声特征的译配
 
-预设语音不足时，`--random-reuse` 按原文发言字符总量排序。默认
-`--random-reuse-policy ranked` 为前 N−1 个标签保留独立音色，其余标签
-统一使用最后一个音色。`threshold` 为排名前两位与达到发言比例阈值的
+预设语音不足时，CLI 和 Telegram 默认按原文发言字符总量排序。
+`--random-reuse-policy ranked` 为前 N−1 位说话人保留独立音色，按排名分配首选音色，
+其余说话人统一使用最后一个音色。发言量相同按首次出现顺序排序。
+`threshold` 为排名前两位与达到发言比例阈值的
 标签保留音色，始终留出至少一个供其他标签共享。可用
 `--principal-speaker-min-share` 设置阈值，默认 0.10，在 ranked 模式下
 不参与分配。CLI 配置放在 `[casting]`，Telegram 默认值放在
@@ -255,19 +256,19 @@ CLI 和 Telegram 默认用免费的 Microsoft Edge TTS 预设音色。我们优�
 ```sh
 url='https://x.com/miriberkeley/status/2122788506519134377'
 pod2notion "$url" --translate zh --no-notion -o ./output
-pod2notion "$url" --translate zh --audio --random-reuse --no-notion -o ./output
+pod2notion "$url" --translate zh --audio --no-notion -o ./output
 pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 ```
 
 `--translate` 指定目标语言，`--language` 是源音频的 ASR 语言提示。普通转录与 Notion 发布不会启动 hymt 或 md2audio，未安装这两个工具也可正常运行。只翻译需要 hymt；`--audio` 另外需要 md2audio 和 ffprobe。pod2notion 遵循本机已配置的 hymt / md2audio 后端，本机调用 CLI 并不保证推理完全离线（例如 md2audio 默认使用的 Edge TTS 会联网发送待朗读文本，hymt 亦取决于其自身配置）；当所请求的 hymt 或 md2audio 不可用或执行失败时直接报错退出，保留已完成的上游产物，绝不回退到通用文本 LLM。翻译阶段读取并校验已保存的规范原语言 Markdown（`rN/transcript.original.md`），仅把去转义后的正文段落送给 hymt（来源信息、`## Chapters`、时间戳、段号与结束标记均不参与翻译），输出经过校验的无说话人译文 Markdown（`Schema: translated-v1`，保存为 `rN/translations/<lang>/tN/transcript.md`，同时导出含目标语言和版本标识的 Markdown），保留与原文一致的定位头（`**HH:MM:SS | S00001–S00012**` / `**HH:MM:SS | S00001**`）、双指纹来源信息及文末 `END OF TRANSCRIPT` 校验行。加 `--audio` 后同目录还有对应的 MP3。Notion 继续同步原语言页面；上例的 `--no-notion` 将本次操作限定在本地导出。
 
-`--audio` 读取并校验已保存的译文 Markdown（`tN/transcript.md`），确定性地剥离来源信息、时间戳、段号与结束标记，并过滤原文或译文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`、`（掌声）`）的纯事件段落（这些段落仍完整保留在译文 Markdown 中，但不会被朗读，也不占用音色名额）。默认多音色模式通过当前版本经过指纹校验的内部匿名 `rN/segments.json` 按段号范围查找原生说话人 ID，为每位说话人分配一个独占音色；同一 ID 的所有发言和断点续跑都沿用这个音色，且说话人 ID 不会写入译文或朗读正文。按说话人首次出现的顺序，中文前两位使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英文首位使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。每个翻译版本的默认候选顺序保存在 `default-voices.json`。
+`--audio` 读取并校验已保存的译文 Markdown（`tN/transcript.md`），确定性地剥离来源信息、时间戳、段号与结束标记，并过滤原文或译文仅包含 ASR 音频事件标签（如 `[laughing]`、`[indistinct background chatter]`、`(applause)`、`（掌声）`）的纯事件段落（这些段落仍完整保留在译文 Markdown 中，但不会被朗读，也不占用音色名额）。多音色模式通过经过指纹校验的内部匿名 `rN/segments.json` 按段号范围查找原生说话人 ID。同一说话人的所有发言和断点续跑都沿用已分配的音色，说话人 ID 不会写入译文或朗读正文。程序自带 [8 个普通话音色](voices/zh.txt)和 [40 个英语音色](voices/en.txt)。普通话优先使用 `zh-CN-YunyangNeural` 和 `zh-TW-HsiaoChenNeural`，英语优先使用 `en-US-JennyNeural`。其余候选按节目 ID 打乱。每个翻译版本的默认候选顺序保存在 `default-voices.json`。
 
-说话人多于候选音色时，程序保存译文，在启动 md2audio 前报错退出。即使已有旧版共享音色的 MP3，也会先检查本次分配。可以重复传入 `--voice` 指定一组足够大的候选音色，或选用以下一种方式。
+候选音色足够时，按首次出现顺序给每位说话人分配独立音色。候选音色不足时，按发言量分配优先音色，排名前 N−1 位各用一个音色，其余人共用最后一个。可以按偏好顺序重复传入 `--voice` 提供自选音色。
 
 | 参数 | 分配方式 |
 | --- | --- |
-| `--random-reuse` | 按顺序为前几位分配不同音色，音色用完后为每位新增说话人从候选中随机选一次。重跑同一节目可复现分配。 |
+| `--random-reuse` | 兼容旧命令。默认已启用稳定的音色共享。 |
 | `--single-voice` | 全员使用目标语言的首选音色（或一个 `--voice`），直接以纯朗读文本 `speech.md` 调用 `md2audio synth --no-strip --voice`，无需说话人映射，也不读取 `segments.json`。 |
 
 例如，让整期节目都用台湾音色朗读。
@@ -358,7 +359,7 @@ cargo test --locked --no-default-features
 python3 benchmarks/fidelity.py benchmarks/synthetic-v1.json
 ```
 
-MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。本期按当前默认分配会在合成前提示音色不足。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
+MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。当前默认策略会给发言量最高的 7 位说话人分配独立音色，其余人共用第 8 个音色。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
 
 节目导出和 Telegram 附件使用 yt-dlp 模板 `%(title).70s_%(id)s.%(ext)s`，例如 `节目标题_视频ID.md`、`.srt` 和 `.vtt`。译文另带目标语言、hymt 和稳定的译文标识，例如 `节目标题_视频ID.zh.hymt-r1-t2-<id>.md`。译文音频另带合成标识，交换音色的版本带有 `.swapped`。当保存的生成记录能确认 hymt CLI 版本时，标签会显示如 `hymt-v0.1.0`。推理模型、量化和推理力度需要提供方的实际运行证据。旧缓存按原记录离线重放。分卷音频带有 `.part001-of-003` 这样的序号。缓存和 `render`、`status` 仍以稳定的节目 ID 定位；已有节目可从保存的标题和平台 ID 离线生成新文件名。
 
@@ -465,7 +466,7 @@ The preview includes removed audio seconds and estimated savings. An accepted jo
 
 By default the bot accepts public HTTPS YouTube video and X status links and passes reconstructed platform URLs to yt-dlp. To support other public yt-dlp sites, set `telegram.restricted_downloader` to an absolute executable path. This operator-managed wrapper must accept the yt-dlp argument vector, enforce public-only egress for its process **and all descendants** (DNS changes, redirects, manifests and media requests included), deny access to local/internal resources, and return the usual discovery/download JSON. Use a restricted network namespace or an enforcing egress proxy with direct network access disabled. Merely forwarding to yt-dlp provides no network isolation. Both discovery and download, including source recovery, invoke this same executable. A missing or failing wrapper stops the job. Only HTTP(S) URLs with public DNS names, default ports and no embedded credentials are admitted in this mode. The bot revalidates the discovered source before downloading. Ordinary CLI ingestion retains its own yt-dlp configuration.
 
-Use `telegram.voices`, `single_voice` and `language` for casting. By default, TTS stops if the voice pool is smaller than the speaker count. Set `telegram.random_reuse = true` to let additional speakers share voices with a fixed assignment per speaker and episode. This setting is mutually exclusive with `single_voice`, including local TTS. For md2audio's local backend set `single_voice = true`, `local_tts = true` and optionally `volume = "1.50"` and one numeric voice ID (default 0). The ordinary CLI also accepts `--single-voice --local-tts --volume 1.50` with `--translate LANG --audio`. Local and Edge syntheses have separate caches. To publish the original transcript after delivery, set `telegram.notion_parent` to an authorized private page or data source. Set it to `"workspace"` for private top-level pages if the Notion connection supports them. The initial publication records the destination, and later runs synchronize the same page and send its verified URL.
+Use `telegram.voices`, `single_voice` and `language` for casting. Ranked sharing is on by default when the voice pool runs out. Set `telegram.random_reuse = false` to require a distinct voice per speaker. Explicit `random_reuse = true` is available for multi-voice audio. For md2audio's local backend set `single_voice = true`, `local_tts = true` and optionally `volume = "1.50"` and one numeric voice ID (default 0). The ordinary CLI also accepts `--single-voice --local-tts --volume 1.50` with `--translate LANG --audio`. Local and Edge syntheses have separate caches. To publish the original transcript after delivery, set `telegram.notion_parent` to an authorized private page or data source. Set it to `"workspace"` for private top-level pages if the Notion connection supports them. The initial publication records the destination, and later runs synchronize the same page and send its verified URL.
 
 One worker holds a per-bot lock and uses the CLI's episode locks, ASR request records, translation checkpoints and TTS checksums. Keep the data directory private. The bot stores its polling offset and per-chat job/send receipts under `DATA/telegram/bots/BOT_ID`. It acknowledges an update after saving its job.
 
@@ -473,7 +474,7 @@ After more than 24 hours without updates, the next poll starts at the earliest u
 
 Send the episode URL again to regenerate and deliver it if its full ASR response is cached. The bot uses the current renderer, skips ElevenLabs, and synchronizes the existing Notion page when publication is enabled. An authorized repeat with `/pod URL` works the same way. Canonical URL variants refer to the same episode. After a crash, restart the poller. After a reported failure, fix the indicated stage and send `/resume URL`. For unknown ASR outcomes use the ordinary CLI's `resume EPISODE --recover-id ID --recover-only --no-notion` with the known provider ID before resuming delivery. The bot never sets the paid retry or retranscription flags. A discarded original is fetched again and must match its saved hash. `retain_audio = false` removes the source after successful processing and delivery.
 
-When TTS stops because there are more speaker labels than available voices, use `/resume --random-reuse URL` to share voices while keeping each speaker’s assignment consistent, or `/resume --single-voice URL` to use one voice for everyone. The choice applies to that job. Both commands require a complete ASR cache and skip confirmed attachments.
+If you configured `random_reuse = false` and TTS stops because the voice pool ran out, use `/resume --random-reuse URL` to share voices or `/resume --single-voice URL` to use one voice for that job. Both commands require a complete ASR cache and skip confirmed attachments.
 
 `/resend URL` explicitly requests another delivery and reuses recorded Telegram file IDs for parts with the same filename. Legacy translated attachments receive their new names on resend. For an earlier delivery, this also resends the localized metadata from its cache. With the ASR and edition caches intact, it uses the existing transcription and audio. A crash or lost reply between Telegram accepting a message and the local receipt being saved can duplicate that message. If a duplicate completion message does not accept `/swapvoices`, reply to the translated audio. Confirmed parts are skipped on resume. The client retries a rate-limited request once when Telegram asks it to wait up to five seconds. Longer delays return an error so episode locks can be released. If the server rejects the first audio part as oversized, the adapter retries preparation from the source with `retry_upload_bytes` (default 80% of the budget). For an oversized Markdown document, increase the upload budget or switch to a local server. A later audio part rejection stops the job; lower the configured budget and explicitly resend to restart the set in order.
 

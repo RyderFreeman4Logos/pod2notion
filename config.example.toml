@@ -22,11 +22,11 @@ model = "scribe_v3"
 # limit = 20
 # glossary = ["/absolute/path/to/asr-glossary.txt"]
 
-# Only used by the explicit telegram command. Inject POD2NOTION_TELEGRAM_TOKEN separately.
-# # [casting]
+# [casting]
 # random_reuse_policy = "ranked"
 # principal_speaker_min_share = 0.10
 
+# Only used by the explicit telegram command. Inject POD2NOTION_TELEGRAM_TOKEN separately.
 [telegram]
 # random_reuse_policy = "ranked"
 # principal_speaker_min_share = 0.10
@@ -47,7 +47,7 @@ model = "scribe_v3"
 # max_pending_per_user = 2
 # language = "zh"               # or "en"
 # voices = ["zh-TW-HsiaoChenNeural"]
-# random_reuse = false         # allow fixed sharing when voices run out; conflicts with single_voice
+# random_reuse = false         # require a distinct voice per speaker. Default allows ranked sharing.
 # single_voice = false
 # local_tts = false             # true requires single_voice and a numeric voice, default 0
 # volume = "1.50"               # local_tts only

@@ -524,8 +524,10 @@ impl Worker<'_> {
     fn preset_edition(&self, job: &Job) -> Result<Edition> {
         let cfg = &self.cfg.telegram;
         let (random_reuse, single_voice, voices) = match job.voice_mode {
-            Some(VoiceMode::RandomReuse) => (true, false, cfg.voices.as_slice()),
-            Some(VoiceMode::SingleVoice) => (false, true, &cfg.voices[..cfg.voices.len().min(1)]),
+            Some(VoiceMode::RandomReuse) => (Some(true), false, cfg.voices.as_slice()),
+            Some(VoiceMode::SingleVoice) => {
+                (Some(false), true, &cfg.voices[..cfg.voices.len().min(1)])
+            }
             None => (cfg.random_reuse, cfg.single_voice, cfg.voices.as_slice()),
         };
         Edition::delivery(

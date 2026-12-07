@@ -46,7 +46,7 @@ pub(crate) enum ReusePolicy {
 #[derive(Args, Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CastingPreference {
-    /// Speaker overflow policy for --random-reuse.
+    /// Speaker overflow policy (default: ranked).
     #[arg(long)]
     pub(crate) random_reuse_policy: Option<ReusePolicy>,
     /// Minimum original speech share for additional exclusive voices under threshold.
@@ -95,9 +95,12 @@ pub struct Edition {
     /// Use this Edge voice instead of the defaults; repeat for distinct speakers in order
     #[arg(long,requires="audio",value_parser=parse_voice_name)]
     voice: Vec<String>,
-    /// Allow extra speakers to share a stable voice assignment
+    /// Allow speaker voice sharing (the default for CLI synthesis)
     #[arg(long, requires = "audio", conflicts_with = "single_voice")]
     random_reuse: bool,
+    #[arg(skip)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    distinct_voices: bool,
     #[command(flatten)]
     pub(crate) reuse: CastingPreference,
     #[arg(skip)]
@@ -562,7 +565,7 @@ impl Edition {
     pub(crate) fn delivery(
         lang: Language,
         voices: &[String],
-        random_reuse: bool,
+        random_reuse: Option<bool>,
         single_voice: bool,
         local_tts: bool,
         volume: Option<String>,
@@ -576,7 +579,8 @@ impl Edition {
             audio: true,
             telegram_delivery: true,
             voice,
-            random_reuse,
+            random_reuse: random_reuse == Some(true),
+            distinct_voices: random_reuse == Some(false) && !single_voice,
             single_voice,
             local_tts,
             volume,
@@ -695,6 +699,7 @@ impl Edition {
         Ok(pool.into_iter().next().unwrap())
     }
 
+    #[cfg(test)]
     fn cast(&self, dir: &Path, episode: &str, lang: Language, speech: &[usize]) -> Result<String> {
         let pool = self.resolve_voice_pool(dir, episode, lang)?;
         let order = self.cast_order(dir, episode, lang, speech, &pool)?;
@@ -709,10 +714,11 @@ impl Edition {
         speech: &[usize],
         pool: &[String],
     ) -> Result<Vec<usize>> {
+        ensure!(!pool.is_empty(), "empty speaker voice pool");
         if speech.len() <= pool.len() {
             return Ok((0..speech.len()).collect());
         }
-        if !self.random_reuse {
+        if self.distinct_voices {
             return Err(VoiceShortage {
                 speakers: speech.len(),
                 voices: pool.len(),
@@ -791,11 +797,23 @@ impl Edition {
                     .count()
             }
         };
+        let mut pool_order: Vec<_> = (0..pool.len()).collect();
+        // Overflow jobs from older versions explicitly enabled reuse with this saved pool order.
+        if self.voice.is_empty() && !self.random_reuse {
+            let (catalog, preferred) = lang.voice_catalog();
+            pool_order.sort_by_key(|&index| {
+                catalog
+                    .lines()
+                    .take(preferred)
+                    .position(|name| pool[index].eq_ignore_ascii_case(name))
+                    .unwrap_or(preferred)
+            });
+        }
         let mut mapping = vec![0; speech.len()];
         for (index, &label) in ranked[..exclusive].iter().enumerate() {
-            mapping[label] = index;
+            mapping[label] = pool_order[index];
         }
-        let mut shared: Vec<_> = (exclusive..pool.len()).collect();
+        let shared = &mut pool_order[exclusive..];
         shared.sort_by_cached_key(|&index| hash(format!("{episode}\0{}", pool[index]).as_bytes()));
         for (i, &label) in ranked[exclusive..].iter().enumerate() {
             mapping[label] = shared[i % shared.len()];
@@ -1049,7 +1067,7 @@ fn multi_dialogue(
     rev: &Path,
     spoken_entries: &[(&render::ParsedEntry, String)],
     fingerprint: &str,
-    rank_speakers: bool,
+    rank_above: usize,
 ) -> Result<(String, Vec<usize>, bool)> {
     let segs_path = rev.join("segments.json");
     let segs: Vec<render::Segment> = read(&segs_path).with_context(|| {
@@ -1106,7 +1124,7 @@ fn multi_dialogue(
     let count = speaker_map.len();
     let mut speech = vec![0; count];
     let plan = rev.join("plan.json");
-    if !rank_speakers {
+    if count <= rank_above {
         return Ok((
             dialogue,
             speech,
@@ -1166,26 +1184,35 @@ fn build_audio_plan(
         }
         return Ok(AudioPlan::SingleVoice { speech, voice });
     }
-    let (dialogue, speech, swap_eligible) = multi_dialogue(
-        rev,
-        &entries,
-        &translated_doc.segments_fingerprint,
-        opt.random_reuse,
-    )?;
     let provider = match &opt.provider_pin {
         Some(pin) => Some(pin.clone()),
         None => opt.selection.pin()?,
     };
-    let config = if let Some(pin) = &provider {
-        let voices = pin.pool(dir)?;
-        let pool: Vec<_> = voices
+    let voices = provider.as_ref().map(|pin| pin.pool(dir)).transpose()?;
+    let pool = match &voices {
+        Some(voices) => voices
             .iter()
             .map(|voice| format!("{}:{}", voice.provider, voice.voice))
-            .collect();
-        let order = opt.cast_order(dir, &translated_doc.episode, lang, &speech, &pool)?;
-        provider::voice_config(order.into_iter().map(|index| voices[index].clone()))?
+            .collect(),
+        None => opt.resolve_voice_pool(dir, &translated_doc.episode, lang)?,
+    };
+    let rank_above = if opt.distinct_voices {
+        usize::MAX
     } else {
-        opt.cast(dir, &translated_doc.episode, lang, &speech)?
+        pool.len()
+    };
+    let (dialogue, speech, swap_eligible) = multi_dialogue(
+        rev,
+        &entries,
+        &translated_doc.segments_fingerprint,
+        rank_above,
+    )?;
+    let order = opt.cast_order(dir, &translated_doc.episode, lang, &speech, &pool)?;
+    let config = match voices {
+        Some(voices) => {
+            provider::voice_config(order.into_iter().map(|index| voices[index].clone()))?
+        }
+        None => voice_config(order.into_iter().map(|index| pool[index].as_str()))?,
     };
     Ok(AudioPlan::MultiVoice {
         dialogue,
@@ -1320,7 +1347,7 @@ pub(crate) fn swap_saved(
         &rev,
         &spoken_entries(&canonical, &doc)?,
         &doc.segments_fingerprint,
-        false,
+        usize::MAX,
     )?;
     ensure!(
         eligible,
@@ -1660,18 +1687,10 @@ mod tests {
             assert!(distinct.iter().all(|v| names.contains(&v.as_str())));
             assert_ne!(distinct, cast("two", count, Edition::default())?);
             let overflow = count + 8;
-            let error = cast("one", overflow, Edition::default())
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains(&format!("{overflow} speakers, {count} distinct voices")));
-            let random = || Edition {
-                random_reuse: true,
-                ..Default::default()
-            };
-            let shared = cast("one", overflow, random())?;
+            let shared = cast("one", overflow, Edition::default())?;
             assert_eq!(shared[..count], distinct);
             assert!(shared[count..].iter().all(|v| v == &distinct[count - 1]));
-            assert_eq!(shared, cast("one", overflow, random())?);
+            assert_eq!(shared, cast("one", overflow, Edition::default())?);
             let single = Edition {
                 single_voice: true,
                 ..Default::default()
@@ -1710,7 +1729,6 @@ mod tests {
         let voices = (1..=8).map(|i| format!("voice-{i}")).collect::<Vec<_>>();
         let mut settings = Edition {
             voice: voices.clone(),
-            random_reuse: true,
             ..Default::default()
         };
         let mut counts = [100; 20];
@@ -1761,23 +1779,20 @@ mod tests {
     fn cli_overflow_resumes_the_established_mapping_after_config_changes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let counts = [100; 20];
-        let explicit = Edition {
-            random_reuse: true,
-            ..Default::default()
-        };
+        let edition = Edition::default();
         let updated = CastingPreference {
             random_reuse_policy: Some(ReusePolicy::Threshold),
             principal_speaker_min_share: Some(1.),
         };
-        let first = explicit.cast(dir.path(), "panel", Language::Zh, &counts)?;
-        let reloaded = explicit.with_casting_preference(updated)?;
+        let first = edition.cast(dir.path(), "panel", Language::Zh, &counts)?;
+        let reloaded = edition.with_casting_preference(updated)?;
         assert_eq!(
             first,
             reloaded.cast(dir.path(), "panel", Language::Zh, &counts)?
         );
         let recast = Edition {
             reuse: updated,
-            ..explicit
+            ..edition
         };
         assert_ne!(
             first,
@@ -1808,6 +1823,41 @@ mod tests {
         assert_eq!(
             config,
             opts.cast(dir.path(), "episode", Language::Zh, &[1; 8])?
+        );
+        let mut counts = [1; 9];
+        counts[6] = 3;
+        counts[7] = 2;
+        for telegram_delivery in [false, true] {
+            let legacy: Edition = serde_json::from_value(serde_json::json!({
+                "random_reuse": true,
+                "telegram_delivery": telegram_delivery
+            }))?;
+            let legacy_dir = tempfile::tempdir()?;
+            save(&legacy_dir.path().join("default-voices.json"), &names)?;
+            let previous: toml::Table = toml::from_str(&legacy.cast(
+                legacy_dir.path(),
+                "episode",
+                Language::Zh,
+                &counts,
+            )?)?;
+            assert_eq!(
+                previous["speakers"]["Voice7"]["voice"].as_str(),
+                Some(names[0])
+            );
+            assert_eq!(
+                previous["speakers"]["Voice8"]["voice"].as_str(),
+                Some(names[1])
+            );
+        }
+        let ranked: toml::Table =
+            toml::from_str(&opts.cast(dir.path(), "episode", Language::Zh, &counts)?)?;
+        assert_eq!(
+            ranked["speakers"]["Voice7"]["voice"].as_str(),
+            Some(names[1])
+        );
+        assert_eq!(
+            ranked["speakers"]["Voice8"]["voice"].as_str(),
+            Some(names[0])
         );
         Ok(())
     }
