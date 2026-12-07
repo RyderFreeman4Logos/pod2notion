@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::Path;
 
+pub(super) const METADATA_RECOVERY: &str = "If the metadata message arrived, reply to it in this topic with the original audio attachment. Otherwise send the same audio with /resend in its caption for a fresh delivery from the cache.";
+
 #[derive(Debug)]
 pub(super) struct DownloadLimit(pub(super) u64);
 

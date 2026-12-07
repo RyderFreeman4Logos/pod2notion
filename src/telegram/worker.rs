@@ -896,6 +896,8 @@ impl Worker<'_> {
                             "Check the operator log, then repost the document with the same caption to retry.".into()
                         } else if let Some(limit) = e.downcast_ref::<uploads::DownloadLimit>() {
                             limit.to_string().into()
+                        } else if job.upload.is_some() && metadata::pending(&job) {
+                            uploads::METADATA_RECOVERY.into()
                         } else if job.upload.is_some() {
                             "Check the operator log, then repost the original audio in this topic to retry.".into()
                         } else if job.swap.is_some() {

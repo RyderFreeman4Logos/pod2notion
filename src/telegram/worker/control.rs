@@ -346,16 +346,38 @@ impl Worker<'_> {
                 j.cached_asr_only = true;
             }
             if let Some(upload) = upload {
-                if !matches!(j.status, Status::Done | Status::Failed) {
+                if !matches!(j.status, Status::Done | Status::Failed)
+                    || j.chat != chat
+                    || j.user != user
+                    || j.topic != topic
+                    || j.upload.as_ref().context("audio job input missing")?.key(
+                        user,
+                        topic,
+                        asr_preview,
+                    )? != key
+                {
                     return Ok(());
                 }
-                let saved = j.upload.as_mut().context("audio job input missing")?;
-                saved.renew(upload);
                 if j.status == Status::Done || cmd == "/resend" {
                     j.start_delivery();
                     j.cached_asr_only = !asr_preview;
                     j.progress_id = None;
+                } else if metadata::pending(&j) {
+                    if !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id) {
+                        self.bot.send_text(
+                            chat,
+                            super::uploads::METADATA_RECOVERY,
+                            reply,
+                            topic,
+                        )?;
+                        return Ok(());
+                    }
+                    j.cached_asr_only |= j.translated_metadata.is_some();
                 }
+                j.upload
+                    .as_mut()
+                    .context("audio job input missing")?
+                    .renew(upload);
             } else {
                 match (cmd, j.status) {
                 (_, Status::Failed) if document.is_some() => { j.document = document; }
@@ -398,7 +420,13 @@ impl Worker<'_> {
             j
         } else {
             if !matches!(cmd, "" | "/pod") {
-                return self.bot.message(chat, "Send the episode URL first.", reply);
+                let hint = if upload.is_some() {
+                    "Send the original audio in this topic first."
+                } else {
+                    "Send the episode URL first."
+                };
+                self.bot.send_text(chat, hint, reply, topic)?;
+                return Ok(());
             }
             if jobs.len() >= cfg.max_jobs {
                 return self.bot.message(

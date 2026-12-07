@@ -327,6 +327,9 @@ Send `/pod --vad`, `/pod --no-vad`, or `/pod --asr-preview` in the caption.
 For a URL, put the flags before the link. A preview shows duration and estimated
 ASR cost without submitting audio to ASR. The bot pins the selected VAD default
 when it queues a job. Repost an audio attachment in the original topic to retry.
+If the bot says a metadata delivery is uncertain, reply to that metadata message
+with the same audio. If the message did not arrive, send the same audio with
+`/resend` in the caption for fresh delivery from the verified cache.
 
 Hosted Telegram supports audio downloads up to 20 MB. Use the local Bot API
 transport for larger files. Set `telegram.local_audio_file_root` to the absolute

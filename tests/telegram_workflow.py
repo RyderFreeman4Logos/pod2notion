@@ -453,6 +453,72 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.file_gets, seen)
         self.assertEqual(len(self.paid()), 1)
 
+    def test_uploaded_audio_recovers_only_from_authentic_metadata_reply(self):
+        self.groups("max_audio_input_bytes=100000\n")
+        self.cap = 100_000
+        topic = 92
+        source = (self.root / "input.m4a").read_bytes()
+        (self.root / "file-limit").write_text("100000")
+        (self.root / "metadata-fixture.json").write_text(json.dumps({"description": "Uploaded description"}))
+
+        def attach(n, caption="", user=23, thread=topic, unique="original-file", reply=None):
+            item = group(n, caption, user=user, topic=thread, reply=reply)
+            fid = f"attachment_{n}"
+            path = f"audio/{fid}.m4a"
+            attrs = {"file_id": fid, "file_unique_id": unique, "file_size": len(source)}
+            self.files[fid] = {**attrs, "file_path": path}
+            self.file_bodies[path] = source
+            del item["message"]["text"]
+            item["message"]["audio"] = {**attrs, "file_name": "Archive.m4a"}
+            item["message"]["caption"] = caption
+            return item
+
+        self.interrupt = "Translated episode description ("
+        self.poll(attach(1), expected=-signal.SIGKILL)
+        quote, = [msg for msg in self.text_messages.values()
+                  if msg["text"].startswith("Translated episode description")]
+        self.assertIsNone(self.job()["translated_metadata"]["receipts"][-1]["message_id"])
+        self.assertEqual([row[0] for row in self.media], ["audio", "document"])
+        self.poll()
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertIn("reply to it in this topic with the original audio attachment", " ".join(self.messages))
+        self.assertEqual(len(self.paid()), 1)
+        requests = list(self.file_gets)
+        metadata = self.translated_metadata_messages()
+        self.assertEqual(len(metadata), 2)
+
+        self.poll(attach(2), attach(3, "/resume", user=24, reply=quote),
+                  attach(4, "/resume", thread=topic+1, reply=quote),
+                  attach(5, "/resume", unique="different-file", reply=quote),
+                  attach(6, reply={**quote, "forward_origin": {}}),
+                  attach(7, reply={**quote, "chat": {**quote["chat"], "id": GROUP-1}}))
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertIsNone(self.job()["translated_metadata"]["receipts"][-1]["message_id"])
+        self.assertEqual(self.file_gets, requests)
+        self.assertEqual(self.translated_metadata_messages(), metadata)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(len(self.media), 2)
+
+        self.poll(attach(8, reply=quote))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.job()["translated_metadata"]["receipts"][-1]["message_id"],
+                         quote["message_id"])
+        self.assertEqual(self.translated_metadata_messages(), metadata)
+        self.assertEqual([row[0] for row in self.media], ["audio", "document", "document", "audio"])
+        self.assertEqual(self.file_gets, requests)
+        self.assertEqual(len(self.paid()), 1)
+
+        self.drop_response = "Translated episode description ("
+        self.poll(attach(9, "/resend"))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertIsNone(self.job()["translated_metadata"]["receipts"][-1]["message_id"])
+        self.poll(attach(10, "/resend"))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.translated_metadata_messages()), 6)
+        self.assertEqual(self.file_gets, requests)
+        self.assertEqual(len(self.paid()), 1)
+
     def test_multichannel_approval_and_ledger_use_both_tracks(self):
         self.groups('confirm_over_secs=1\nasr_usd_per_hour=3600\ndaily_budget_usd=20\n')
         self.top = "[asr]\nmulti_channel=2\n"
