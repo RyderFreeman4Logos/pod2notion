@@ -4,11 +4,12 @@ use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, SystemTime},
 };
 
 #[derive(Clone, Copy, Default, Serialize, ValueEnum)]
@@ -22,8 +23,8 @@ enum Mode {
 #[derive(Args)]
 pub(crate) struct Options {
     /// Target language supported by the reference-conditioned plan.
-    #[arg(long, value_enum)]
-    target: edition::Language,
+    #[arg(long, value_enum, required = true)]
+    target: Option<edition::Language>,
     /// A non-secret record of authorization to use these voice references.
     #[arg(long)]
     authorization_ref: String,
@@ -38,6 +39,19 @@ pub(crate) struct Options {
     /// Optionally run md2audio using an operator-managed provider configuration.
     #[arg(long, requires = "approve_review")]
     provider_config: Option<PathBuf>,
+}
+
+impl Options {
+    pub(crate) fn speaker_export(authorization_ref: String) -> Self {
+        Self {
+            target: None,
+            authorization_ref,
+            mode: Mode::Xvector,
+            icl_chunk: Vec::new(),
+            approve_review: None,
+            provider_config: None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -88,7 +102,8 @@ struct Evidence<'a> {
     asr_fingerprint: &'a str,
     segments_fingerprint: &'a str,
     authorization_ref: &'a str,
-    target_language: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_language: Option<&'a str>,
     default_mode: Mode,
     icl_chunks: &'a BTreeSet<String>,
     sample_rate: u32,
@@ -96,6 +111,85 @@ struct Evidence<'a> {
     sample_format: &'a str,
     channel_layout: Option<&'a str>,
     chunks: &'a [Chunk],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speakers: Option<Vec<SpeakerReferences>>,
+}
+
+#[derive(Serialize)]
+struct SpeakerReferences {
+    voice: String,
+    anonymous_id: Option<String>,
+    source_words: usize,
+    candidate_chunks: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<&'static str>,
+}
+
+fn native_anonymous_id(value: &str) -> bool {
+    let label = match value.split_once('-') {
+        Some((scope, label))
+            if scope
+                .strip_prefix("part")
+                .is_some_and(|part| part.parse::<usize>().is_ok_and(|part| part > 0)) =>
+        {
+            label
+        }
+        Some(_) => return false,
+        None => value,
+    };
+    ["speaker_", "channel_"].into_iter().any(|prefix| {
+        label
+            .strip_prefix(prefix)
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|c| c.is_ascii_digit()))
+    })
+}
+
+fn speaker_references(
+    chunks: &mut Vec<Chunk>,
+    segments: &[render::Segment],
+) -> Vec<SpeakerReferences> {
+    let mut lookup = BTreeMap::new();
+    let mut speakers = Vec::<SpeakerReferences>::new();
+    let speaker = |word: &Word| &segments[word.segment - 1].speaker;
+    for chunk in chunks.iter() {
+        for word in &chunk.words {
+            let id = speaker(word);
+            let index = *lookup.entry(id.clone()).or_insert_with(|| {
+                let index = speakers.len();
+                speakers.push(SpeakerReferences {
+                    voice: format!("Voice{}", index + 1),
+                    anonymous_id: id.as_ref().filter(|id| native_anonymous_id(id)).cloned(),
+                    source_words: 0,
+                    candidate_chunks: vec![],
+                    warning: None,
+                });
+                index
+            });
+            speakers[index].source_words += 1;
+        }
+    }
+    chunks.retain(|chunk| {
+        let label = speaker(&chunk.words[0]);
+        if !label.as_deref().is_some_and(native_anonymous_id)
+            || !chunk.words.iter().all(|word| speaker(word) == label)
+            || chunk.warnings.iter().any(|warning| {
+                warning.contains("overlap") || warning.contains("multiple source channels")
+            })
+        {
+            return false;
+        }
+        speakers[lookup[label]]
+            .candidate_chunks
+            .push(chunk.id.clone());
+        true
+    });
+    for voice in &mut speakers {
+        if voice.candidate_chunks.is_empty() {
+            voice.warning =
+                Some("no verified contiguous candidate; inspect source and diarization");
+        }
+    }
+    speakers
 }
 
 #[derive(Serialize)]
@@ -195,6 +289,12 @@ fn map_word(part: &media::PartSamples, start: f64, end: f64) -> Result<(usize, u
     anyhow::bail!("word crosses a removed interval or extends past its ASR part")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkPurpose {
+    Dubbing,
+    SpeakerReferences,
+}
+
 fn boundary(
     words: &[Word],
     end: u64,
@@ -202,6 +302,7 @@ fn boundary(
     rate: u64,
     had_event: bool,
     quiet: &[[u64; 2]],
+    purpose: ChunkPurpose,
 ) -> bool {
     let previous = words.last().unwrap();
     if had_event || next.part != previous.part || next.run != previous.run {
@@ -218,9 +319,13 @@ fn boundary(
     let duration = last_end - words[0].start_sample;
     let sentence = ['.', '!', '?', '。', '！', '？'];
     let sentence = previous.text.ends_with(sentence) || previous.punctuation.ends_with(sentence);
+    let (normal, long) = match purpose {
+        ChunkPurpose::Dubbing => (3, 12),
+        ChunkPurpose::SpeakerReferences => (20, 45),
+    };
     gap >= rate * 5 / 4
-        || duration >= rate * 3 && (gap >= rate / 2 || sentence && gap >= rate / 4)
-        || duration >= rate * 12 && gap >= rate / 5
+        || duration >= rate * normal && (gap >= rate / 2 || sentence && gap >= rate / 4)
+        || duration >= rate * long && gap >= rate / 5
 }
 
 fn chunk_words(
@@ -228,6 +333,7 @@ fn chunk_words(
     maps: &[media::PartSamples],
     rate: u32,
     quiet: &[[u64; 2]],
+    purpose: ChunkPurpose,
 ) -> Result<(Vec<Chunk>, Vec<render::Segment>)> {
     let mut groups: Vec<Vec<Word>> = Vec::new();
     let mut events = Vec::new();
@@ -292,10 +398,9 @@ fn chunk_words(
                     .as_ref()
                     .and_then(serde_json::Value::as_u64),
             };
-            if groups
-                .last()
-                .is_none_or(|group| boundary(group, group_end, &next, rate, had_event, quiet))
-            {
+            if groups.last().is_none_or(|group| {
+                boundary(group, group_end, &next, rate, had_event, quiet, purpose)
+            }) {
                 groups.push(Vec::new());
                 group_end = 0;
             }
@@ -343,12 +448,14 @@ fn chunk_words(
         {
             warnings.push("multiple source channels");
         }
-        let duration = end_sample - start_sample;
-        if duration < rate * 3 {
-            warnings.push("reference shorter than 3 seconds");
-        }
-        if duration > rate * 15 {
-            warnings.push("reference longer than 15 seconds");
+        if purpose == ChunkPurpose::Dubbing {
+            let duration = end_sample - start_sample;
+            if duration < rate * 3 {
+                warnings.push("reference shorter than 3 seconds");
+            }
+            if duration > rate * 15 {
+                warnings.push("reference longer than 15 seconds");
+            }
         }
         let id = format!("c{:06}", i + 1);
         let audio_path = format!("references/{id}.wav");
@@ -528,9 +635,9 @@ fn verified_digest(bundle: &Path, relative: &str, digest: &str) -> Result<()> {
 fn prepare(
     bundle: &Path,
     source: &Path,
-    audio: &media::Audio,
+    source_hash: &str,
     format: &media::Stream,
-    samples: u64,
+    (samples, prepare_wire): (u64, bool),
     chunks: &mut [Chunk],
     manifest: &Path,
 ) -> Result<()> {
@@ -544,12 +651,13 @@ fn prepare(
         .try_exists()?
         .then(|| store::read(manifest))
         .transpose()?;
-    let mut spool = if saved.is_none() {
+    let mut spool = if saved.is_none() && !chunks.is_empty() {
         Some(NativePcm::decode(bundle, source, format, samples)?)
     } else {
         None
     };
-    let wire_supported = (8_000..=48_000).contains(&format.rate)
+    let wire_supported = prepare_wire
+        && (8_000..=48_000).contains(&format.rate)
         && (1..=2).contains(&format.channels)
         && format.channel_layout.as_deref().is_none_or(|layout| {
             layout
@@ -640,7 +748,7 @@ fn prepare(
     }
     fs::File::open(&references)?.sync_all()?;
     ensure!(
-        store::digest(source)? == audio.hash,
+        store::digest(source)? == source_hash,
         "original source changed during reference preparation"
     );
     Ok(())
@@ -754,27 +862,90 @@ fn translation(
     Ok(receipts)
 }
 
-pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -> Result<PathBuf> {
+const SPEAKER_REFERENCE_DIR: &str = "speaker-references";
+
+pub(crate) fn validate_authorization_ref(authorization_ref: &str) -> Result<()> {
     ensure!(
-        !opt.authorization_ref.is_empty()
-            && opt.authorization_ref.len() <= 128
-            && opt
-                .authorization_ref
+        !authorization_ref.is_empty()
+            && authorization_ref.len() <= 128
+            && authorization_ref
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.:/".contains(&b)),
         "provide a non-secret authorization record identifier"
     );
+    Ok(())
+}
+
+pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -> Result<PathBuf> {
     let ep = crate::episode(root, id)?;
     let _lock = store::lock(&ep)?;
     let number = match revision {
         Some(number) => number,
         None => crate::revision(&ep)?,
     };
+    run_locked(&ep, id, number, opt)
+}
+
+pub(crate) fn prune_speaker_references(
+    root: &Path,
+    id: &str,
+    revision: Option<u32>,
+    retain_days: u32,
+) -> Result<usize> {
+    let ep = crate::episode(root, id)?;
+    let _lock = store::lock(&ep)?;
+    let number = match revision {
+        Some(number) => number,
+        None => crate::revision(&ep)?,
+    };
+    let expected = ep
+        .canonicalize()?
+        .join(format!("r{number}"))
+        .join(SPEAKER_REFERENCE_DIR);
+    let dir = ep.join(format!("r{number}")).join(SPEAKER_REFERENCE_DIR);
+    if !dir.try_exists()? {
+        return Ok(0);
+    }
+    ensure!(
+        dir.canonicalize()? == expected && fs::symlink_metadata(&dir)?.is_dir(),
+        "speaker reference directory is outside the selected source revision"
+    );
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(u64::from(retain_days) * 86_400);
+    let mut removed = 0;
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !entry.file_type()?.is_dir()
+            || !name.to_str().is_some_and(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || b"abcdef".contains(&b))
+            })
+        {
+            continue;
+        }
+        let modified = entry.metadata()?.modified()?;
+        if now.duration_since(modified).is_ok_and(|age| age >= max_age) {
+            fs::remove_dir_all(entry.path())?;
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        fs::File::open(&dir)?.sync_all()?;
+    }
+    Ok(removed)
+}
+
+/// The caller holds the episode lock so extraction can precede the source cleanup.
+pub(crate) fn run_locked(ep: &Path, id: &str, number: u32, opt: &Options) -> Result<PathBuf> {
+    validate_authorization_ref(&opt.authorization_ref)?;
     let rev_name = format!("r{number}");
     let rev = ep.join(&rev_name);
     let audio: media::Audio =
         store::read(&ep.join("audio.json")).context("original audio receipt is missing")?;
-    let source = audio.path(&ep, true)?;
+    let source = audio.path(ep, true)?;
     ensure!(
         source.is_file(),
         "cached original audio is missing; restore its verified bytes"
@@ -795,11 +966,29 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
         .iter()
         .map(|(_, p)| source_ranges(p, samples, format.rate, full_input))
         .collect::<Result<Vec<_>>>()?;
-    let (mut chunks, segments) = chunk_words(&parts, &maps, format.rate, &quiet)?;
+    let purpose = if opt.target.is_some() {
+        ChunkPurpose::Dubbing
+    } else {
+        ChunkPurpose::SpeakerReferences
+    };
+    let (mut chunks, segments) = chunk_words(&parts, &maps, format.rate, &quiet, purpose)?;
+    let speakers = opt
+        .target
+        .is_none()
+        .then(|| speaker_references(&mut chunks, &segments));
     let segments_fingerprint = render::fingerprint(&segments)?;
-    let settings = ("source-pause-v2", &asr_fingerprint, &opt.authorization_ref);
+    let algorithm = if speakers.is_some() {
+        "speaker-references-v1"
+    } else {
+        "source-pause-v2"
+    };
+    let settings = (algorithm, &asr_fingerprint, &opt.authorization_ref);
     let key = store::hash(&serde_json::to_vec(&settings)?);
-    let bundle = rev.join("dubbing").join(&key);
+    let private_dir = match purpose {
+        ChunkPurpose::Dubbing => "dubbing",
+        ChunkPurpose::SpeakerReferences => SPEAKER_REFERENCE_DIR,
+    };
+    let bundle = rev.join(private_dir).join(&key);
     let _bundle_lock = store::lock(&bundle)?;
     ensure!(
         bundle.canonicalize()?.starts_with(rev.canonicalize()?),
@@ -812,15 +1001,15 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
             .all(|id| chunks.iter().any(|c| &c.id == id)),
         "unknown ICL chunk ID"
     );
-    let target = opt.target.code();
+    let target = opt.target.map(edition::Language::code);
     let review_variant = store::hash(&serde_json::to_vec(&(target, opt.mode, &icl_chunks))?);
     let manifest = bundle.join(format!("source-evidence-{review_variant}.json"));
     prepare(
         &bundle,
         &source,
-        &audio,
+        &audio.hash,
         &format,
-        samples,
+        (samples, target.is_some()),
         &mut chunks,
         &manifest,
     )?;
@@ -840,6 +1029,7 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
         sample_format: &format.sample_format,
         channel_layout: format.channel_layout.as_deref(),
         chunks: &chunks,
+        speakers,
     };
     let bytes = serde_json::to_vec_pretty(&evidence)?;
     if manifest.try_exists()? {
@@ -850,6 +1040,10 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
     } else {
         store::atomic(&manifest, &bytes)?;
     }
+    let Some(language) = opt.target else {
+        return Ok(manifest);
+    };
+    let target = language.code();
     let review = sha256(&manifest)?;
     let Some(expected) = opt.approve_review.as_ref() else {
         eprintln!("Review SHA-256 {review}");
@@ -921,7 +1115,7 @@ pub(crate) fn run(root: &Path, id: &str, revision: Option<u32>, opt: &Options) -
     } else {
         let translations = translation(
             &rev,
-            opt.target,
+            language,
             &evidence,
             &mut records,
             &bundle.join("translations").join(target),
@@ -1066,6 +1260,182 @@ mod tests {
     }
 
     #[test]
+    fn speaker_export_keeps_coverage_and_rejects_mixed_candidates() -> Result<()> {
+        let raw = json!({
+            "text": "One Two Two again Unknown Extra",
+            "words": [
+                {"text":"One", "start":0.5, "end":3.5, "speaker_id":"speaker_3"},
+                {"text":" "},
+                {"text":"Two", "start":3.5, "end":7., "speaker_id":"speaker_1"},
+                {"text":" "},
+                {"text":"Two again", "start":10., "end":14., "speaker_id":"speaker_1"},
+                {"text":" "},
+                {"text":"Unknown", "start":17., "end":17.2},
+                {"text":" "},
+                {"text":"Extra", "start":19.0, "end":19.7, "speaker_id":"unrecognized-label"}
+            ]
+        });
+        let part = media::Part {
+            start: 0.,
+            end: 20.,
+            kept: vec![],
+            samples: None,
+        };
+        let map = media::PartSamples {
+            rate: 1000,
+            source_frames: 20_000,
+            ranges: vec![[0, 20_000]],
+        };
+        let (mut chunks, segments) = chunk_words(
+            &[(serde_json::from_value(raw)?, part)],
+            &[map],
+            1000,
+            &[[7200, 9800], [14_800, 16_400], [17_400, 18_800]],
+            ChunkPurpose::SpeakerReferences,
+        )?;
+        let speakers = speaker_references(&mut chunks, &segments);
+        assert_eq!(speakers.len(), 4);
+        assert_eq!(speakers[0].voice, "Voice1");
+        assert_eq!(speakers[0].anonymous_id.as_deref(), Some("speaker_3"));
+        assert_eq!(speakers[0].source_words, 1);
+        assert!(speakers[0].candidate_chunks.is_empty() && speakers[0].warning.is_some());
+        assert_eq!(speakers[1].voice, "Voice2");
+        assert_eq!(speakers[1].source_words, 2);
+        assert_eq!(speakers[1].candidate_chunks, ["c000002"]);
+        assert!(speakers[2].anonymous_id.is_none() && speakers[2].warning.is_some());
+        assert!(speakers[3].anonymous_id.is_none() && speakers[3].warning.is_some());
+        assert_eq!(speakers[3].voice, "Voice4");
+        assert!(native_anonymous_id("part2-speaker_10"));
+        assert!(native_anonymous_id("channel_1"));
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "Two again");
+        Ok(())
+    }
+
+    #[test]
+    fn speaker_export_preserves_long_passages_across_short_breaths() -> Result<()> {
+        let mut words = Vec::new();
+        for index in 0..24 {
+            let start = 0.5 + f64::from(index) * 2.5;
+            if index > 0 {
+                words.push(json!({"text":" "}));
+            }
+            words.push(json!({
+                "text":"Sentence.",
+                "start":start,
+                "end":start + 2.2,
+                "speaker_id":"speaker_0",
+            }));
+        }
+        let part = media::Part {
+            start: 0.,
+            end: 62.,
+            kept: vec![],
+            samples: None,
+        };
+        let map = media::PartSamples {
+            rate: 1000,
+            source_frames: 62_000,
+            ranges: vec![[0, 62_000]],
+        };
+        let quiet: Vec<_> = (0..23)
+            .map(|index| [2730 + index * 2500, 2950 + index * 2500])
+            .collect();
+        let parts = [(
+            serde_json::from_value(json!({
+                "text": vec!["Sentence."; 24].join(" "),
+                "words": words,
+            }))?,
+            part,
+        )];
+        let (dub, _) = chunk_words(
+            &parts,
+            std::slice::from_ref(&map),
+            1000,
+            &quiet,
+            ChunkPurpose::Dubbing,
+        )?;
+        assert!(
+            dub.iter()
+                .all(|chunk| chunk.end_sample - chunk.start_sample < 15_000)
+        );
+        let (mut candidates, segments) = chunk_words(
+            &parts,
+            &[map],
+            1000,
+            &quiet,
+            ChunkPurpose::SpeakerReferences,
+        )?;
+        let speakers = speaker_references(&mut candidates, &segments);
+        assert_eq!(speakers[0].source_words, 24);
+        assert_eq!(speakers[0].candidate_chunks.len(), 3);
+        assert_eq!(candidates[0].start_sample, 500);
+        assert_eq!(candidates[0].end_sample, 22_700);
+        assert_eq!(candidates[0].words.len(), 9);
+        assert_eq!(
+            candidates[0].warnings,
+            ["speaker purity requires listening review"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_gap_handoff_requires_review_and_word_overlap_adds_a_warning() -> Result<()> {
+        let part = media::Part {
+            start: 0.,
+            end: 8.,
+            kept: vec![],
+            samples: None,
+        };
+        let map = media::PartSamples {
+            rate: 1000,
+            source_frames: 8000,
+            ranges: vec![[0, 8000]],
+        };
+        let make = |second_start: f64, second_label: &str| -> Result<Vec<Chunk>> {
+            let raw = json!({
+                "text": "First. Second.",
+                "words": [
+                    {"text":"First.", "start":0.5, "end":3.5, "speaker_id":"speaker_0"},
+                    {"text":" "},
+                    {"text":"Second.", "start":second_start, "end":7., "speaker_id":second_label}
+                ]
+            });
+            Ok(chunk_words(
+                &[(serde_json::from_value(raw)?, part.clone())],
+                std::slice::from_ref(&map),
+                map.rate,
+                &[],
+                ChunkPurpose::Dubbing,
+            )?
+            .0)
+        };
+        for label in ["speaker_0", "speaker_1"] {
+            let chunks = make(3.5, label)?;
+            let [chunk] = chunks.as_slice() else {
+                panic!("handoff must not invent a pause")
+            };
+            assert_eq!([chunk.start_sample, chunk.end_sample], [500, 7000]);
+            assert_eq!(chunk.text, "First. Second.");
+            assert_eq!(
+                chunk.words.iter().map(|w| w.index).collect::<Vec<_>>(),
+                [0, 2]
+            );
+            assert_eq!(chunk.warnings, ["speaker purity requires listening review"]);
+        }
+        let overlap = make(3.25, "speaker_0")?;
+        assert_eq!(overlap.len(), 1);
+        assert_eq!(
+            overlap[0].warnings,
+            [
+                "speaker purity requires listening review",
+                "overlapping ASR timing"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn chunking_needs_acoustic_quiet_and_flags_ambiguous_or_short_turns() -> Result<()> {
         let mut response = json!({
             "text":"One Two [music] نعم Yes.",
@@ -1098,6 +1468,7 @@ mod tests {
                 std::slice::from_ref(&map),
                 map.rate,
                 quiet,
+                ChunkPurpose::Dubbing,
             )
         };
         let (without_quiet, _) = make(response.clone(), &[[12_000, 14_000]])?;

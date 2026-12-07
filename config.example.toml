@@ -5,6 +5,7 @@ model = "scribe_v3"
 # parent = "page:YOUR_PRIVATE_PARENT_UUID"
 # data_dir = "/absolute/path/to/pod2notion-data"
 # retain_audio = false   # Remove source audio after successful export/publication
+# speaker_reference_retention_days = 14 # Used by explicit speaker-references --prune
 
 # Optional Scribe settings for new CLI and Telegram revisions.
 # [asr]

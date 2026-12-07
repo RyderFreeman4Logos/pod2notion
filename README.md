@@ -142,6 +142,22 @@ pod2notion dub EPISODE --target zh --authorization-ref APPROVAL_ID --approve-rev
 混音。输入已经是 PCM16 时复用原精度参考。其他采样率或声道布局可保留
 原精度参考供本地评审。准备阶段使用临时 PCM 文件按采样位置提取参考。
 
+如果需要按匿名说话人查看候选，可离线运行
+`pod2notion speaker-references EPISODE --revision N --authorization-ref APPROVAL_ID`。
+清单为每个有发言的标签给出 VoiceN、原始词数和连续的参考候选。
+独立的说话人候选尽量保留较长的连续发言和短呼吸停顿，优先在约 20–45 秒后的自然停顿处切分。
+混合标签、未知标签或有明确重叠的区间会排除出候选，仍会记录未取得候选的
+标签。ASR 标签本身无法证明说话人身份。该命令不调用 ASR、hymt 或 md2audio。
+候选单独保存在对应版次的 `speaker-references/` 目录中。
+如果设置了 `retain_audio = false`，请在 `ingest` 时显式传入
+`--speaker-reference-authorization-ref APPROVAL_ID`，在移除源音频缓存前导出候选。
+普通导入不会创建候选。源录音文件及原始 ASR 响应仍按各自的既有规则保存。
+
+配置 `speaker_reference_retention_days = 14` 后，可离线运行
+`pod2notion speaker-references EPISODE --revision N --prune`。
+命令按照候选目录的修改时间清理该版次已到期的本地候选。未设置期限时保留候选。
+设为 `0` 可用同一命令清理该版次的候选。清理需要显式执行。
+
 参考目录位于相应版次的 `dubbing/` 下，不会自动发布。手动清理该目录前先
 确认其中保存的审批记录、方案和合成结果是否仍需保留。缺少原片时请恢复匹配
 的缓存文件。旧版裁剪版次若缺少精确采样区间，无法生成可验证的来源映射。

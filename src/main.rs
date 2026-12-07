@@ -104,6 +104,18 @@ enum Action {
         #[command(flatten)]
         options: dubbing::Options,
     },
+    /// Prepare local lossless reference candidates grouped by anonymous source label
+    SpeakerReferences {
+        episode: String,
+        #[arg(long)]
+        revision: Option<u32>,
+        /// Non-secret authorization record for local reference use
+        #[arg(long, required_unless_present = "prune")]
+        authorization_ref: Option<String>,
+        /// Remove private bundles past the configured age in this revision only
+        #[arg(long, conflicts_with = "authorization_ref")]
+        prune: bool,
+    },
     Status {
         episode: String,
     },
@@ -161,6 +173,9 @@ struct Run {
     /// Recover the first uncertain part from its known ElevenLabs transcription ID
     #[arg(long)]
     recover_id: Option<String>,
+    /// Export private speaker references after ASR and before source cleanup
+    #[arg(long, conflicts_with_all = ["asr_preview", "recover_id", "swap_voices"])]
+    speaker_reference_authorization_ref: Option<String>,
     /// Require publication and synchronize the existing episode page
     #[arg(long, conflicts_with = "no_notion")]
     republish: bool,
@@ -195,6 +210,7 @@ struct Config {
     #[serde(default)]
     asr: asr::Native,
     retain_audio: Option<bool>,
+    speaker_reference_retention_days: Option<u32>,
     vad: Option<bool>,
     #[serde(default)]
     casting: edition::CastingPreference,
@@ -459,6 +475,9 @@ fn process_stages(
 ) -> Result<String> {
     let edition = r.edition.with_casting_preference(cfg.casting)?;
     edition.validate_backend()?;
+    if let Some(authorization) = &r.speaker_reference_authorization_ref {
+        dubbing::validate_authorization_ref(authorization)?;
+    }
     let ep = episode(root, id)?;
     let _lock = lock(&ep)?;
     eprintln!("Episode {id}");
@@ -689,6 +708,11 @@ fn process_stages(
     }
     if complete {
         ensure!(r.recover_id.is_none(), "no outstanding ASR request");
+    }
+    if let Some(authorization) = &r.speaker_reference_authorization_ref {
+        let options = dubbing::Options::speaker_export(authorization.clone());
+        let bundle = dubbing::run_locked(&ep, id, number, &options)?;
+        eprintln!("Speaker references: {}", bundle.display());
     }
     let mut result;
     let document;
@@ -950,6 +974,27 @@ fn run() -> Result<()> {
             revision,
             options,
         } => {
+            let path = dubbing::run(&root, &episode, revision, &options)?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        Action::SpeakerReferences {
+            episode,
+            revision,
+            authorization_ref,
+            prune,
+        } => {
+            if prune {
+                let days = cfg
+                    .speaker_reference_retention_days
+                    .context("set speaker_reference_retention_days before pruning")?;
+                let removed = dubbing::prune_speaker_references(&root, &episode, revision, days)?;
+                println!("Removed {removed} expired speaker reference bundles.");
+                return Ok(());
+            }
+            let options = dubbing::Options::speaker_export(
+                authorization_ref.context("speaker reference authorization is required")?,
+            );
             let path = dubbing::run(&root, &episode, revision, &options)?;
             println!("{}", path.display());
             Ok(())
