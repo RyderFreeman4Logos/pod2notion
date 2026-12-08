@@ -417,7 +417,10 @@ pub fn run(
     fs::create_dir_all(output_dir)?;
     let mut deliver = |kind, blob: &Cached, label: Option<&str>, ext: &str| -> Result<()> {
         let name = match label {
-            Some(label) => crate::filename::translated(&stem, &format!(".{label}.{ext}")),
+            Some(label) => {
+                let suffix = crate::filename::translation_suffix(label, "", &format!(".{ext}"));
+                crate::filename::translated(&stem, &suffix)
+            }
             None => format!("{stem}.original.{ext}"),
         };
         let dest = output_dir.join(name);

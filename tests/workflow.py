@@ -530,7 +530,7 @@ class Workflow(unittest.TestCase):
         args = ["--translate", "zh", "--audio", "--no-notion"]
         old = ["--voice", "zh-TW-HsiaoChenNeural", "--voice", "zh-CN-YunyangNeural"]
         original = self.root / self.call(URL, *args, *old).stdout.strip()
-        self.assertRegex(original.name, r"\.zh\.hymt-v0\.1\.0-r1-t1-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.mp3$")
+        self.assertRegex(original.name, r"\.zh\.r1-t1-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.hymt-v0\.1\.0\.mp3$")
         mp3 = original.read_bytes()
         episode = self.episode
         next(episode.glob("download/*.m4a")).unlink()
@@ -539,7 +539,7 @@ class Workflow(unittest.TestCase):
         out = self.call(URL, *args, "--swap-voices")
         swapped = self.root / out.stdout.strip()
         self.assertEqual(swapped.name.split(".audio-")[0], original.name.split(".audio-")[0])
-        self.assertRegex(swapped.name, r"\.audio-[a-f0-9]{12}\.swapped\.mp3$")
+        self.assertRegex(swapped.name, r"\.audio-[a-f0-9]{12}\.swapped\.hymt-v0\.1\.0\.mp3$")
         self.assertEqual(original.read_bytes(), mp3)
         self.assertEqual(swapped.read_bytes(), mp3)
         calls = [json.loads(line) for line in (self.root/"calls").read_text().splitlines()]
@@ -828,7 +828,7 @@ else:
         self.assertEqual(len(calls("hymt")),2)
         version.write_text("0.2.0")
         md=Path(self.call(*zh).stdout.strip())
-        self.assertIn(".zh.hymt-r1-t1-", md.name)
+        self.assertRegex(md.name, r"\.zh\.r1-t1-[a-f0-9]{12}\.hymt\.md$")
         self.assertEqual(len(calls("hymt")),4)
         self.assertEqual(calls("md2audio"),[])
         self.assertEqual(self.call("--translate","zh",URL,"--no-notion","--stdout").stdout,(self.root/md).read_text())
@@ -872,14 +872,14 @@ else:
         self.assertEqual(configs[0].parent.name,"a2")
         self.assertEqual((self.root/"audio-cache").read_text(),str(configs[0].parent/"cache"))
         next_md = self.root / self.call(*zh, "--retranslate").stdout.strip()
-        self.assertIn(".zh.hymt-v0.2.0-r1-t2-", next_md.name)
+        self.assertRegex(next_md.name, r"\.zh\.r1-t2-[a-f0-9]{12}\.hymt-v0\.2\.0\.md$")
         self.assertNotEqual(next_md, self.root / md)
         self.assertTrue((self.root / md).is_file())
         self.assertEqual(len(calls("hymt")),7)
         self.assertTrue(all("--no-cache" in row for row in calls("hymt")[-3:]))
         en=[URL,"--translate","en","--audio","--single-voice","--voice","EN_en-US-JennyNeural.mp3","--no-notion"]
         english = self.root / self.call(*en).stdout.strip()
-        self.assertIn(".en.hymt-v0.2.0-r1-t1-", english.name)
+        self.assertRegex(english.name, r"\.en\.r1-t1-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.hymt-v0\.2\.0\.mp3$")
         audio=calls("md2audio")[-1]
         self.assertNotIn("--multi-speaker",audio)
         self.assertNotIn("--speaker-config",audio)
@@ -1330,7 +1330,7 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.assertEqual(mp3.read_bytes(), b"fake mp3")
         ep = self.episode
 
-        translated, = self.root.glob(f"{EXPORT_STEM}.zh.hymt-*.md")
+        translated, = self.root.glob(f"{EXPORT_STEM}.zh.*.hymt.md")
         zh_md = translated.read_text()
         for marker in [
             "Schema: translated-v2",
@@ -1481,7 +1481,7 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
             self.assertNotIn(leaked, all_notion_text)
 
         # Translated Markdown is speaker-free; TTS uses 4 anonymous Voice slots with zero leaked metadata.
-        translated, = self.root.glob(f"{EXPORT_STEM}.zh.hymt-*.md")
+        translated, = self.root.glob(f"{EXPORT_STEM}.zh.*.hymt.md")
         zh_md = translated.read_text()
         self.assertIn("Schema: translated-v2", zh_md)
         self.assertIn("**S00001**", zh_md)
@@ -1938,7 +1938,7 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
             "--voice", "zh-TW-HsiaoChenNeural", "--no-notion",
         ).stdout.strip()
         self.assertTrue((ep / "r1/translations/zh/t1/transcript.md").read_text().startswith(r"# Renamed Title \<v2\>"))
-        translated = self.root / (multi_path.name.split(".audio-")[0] + ".md")
+        translated = self.root / (multi_path.name.split(".audio-")[0] + ".hymt.md")
         self.assertTrue(translated.read_text().startswith(r"# Renamed Title \<v2\>"))
         self.assertEqual(self.count_asr(), 1)
         self.assertEqual(len(calls("hymt")), 3)
@@ -2062,7 +2062,7 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.assertIn("hymt", missing_hymt.stderr)
         self.assertEqual(delta, [])
         self.assertEqual(tools, set())
-        self.assertFalse(list((self.root / "scope-no-hymt").glob(f"{EXPORT_STEM}.zh.hymt-*.md")))
+        self.assertFalse(list((self.root / "scope-no-hymt").glob(f"{EXPORT_STEM}.zh.*.hymt*.md")))
         self.assertEqual(self.count_asr(), 2)
 
         # 5. --translate zh --no-notion with hymt and md2audio present:
@@ -2090,7 +2090,7 @@ print(json.dumps({{"text":"BERT changed", "words":[{{"text":"BERT","start":0,"en
         self.assertEqual(tools, set())
         self.assertEqual(t1_md_path.read_text(), saved_zh_md)
         self.assertEqual((self.root / "scope-no-tts" / zh_md_path.name).read_text(), saved_zh_md)
-        self.assertFalse(list((self.root / "scope-no-tts").glob(f"{EXPORT_STEM}.zh.hymt-*.mp3")))
+        self.assertFalse(list((self.root / "scope-no-tts").glob(f"{EXPORT_STEM}.zh.*.hymt*.mp3")))
         self.assertEqual(self.count_asr(), 2)
 
         # 7. --translate zh --audio --no-notion with md2audio restored:

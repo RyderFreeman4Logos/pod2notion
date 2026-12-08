@@ -696,7 +696,10 @@ impl Worker<'_> {
                     .rsplit_once(' ')
                     .map_or(label, |(_, revision)| revision);
                 let stem = match translation {
-                    Some(label) => crate::filename::translated(&job.filename, &format!(".{label}")),
+                    Some(label) => {
+                        let suffix = crate::filename::translation_suffix(label, "", "");
+                        crate::filename::translated(&job.filename, &suffix)
+                    }
                     None => crate::filename::component(&format!(
                         "{}.{revision}-original",
                         job.filename,
@@ -781,26 +784,27 @@ impl Worker<'_> {
                 } else {
                     String::new()
                 };
-                let filename = match translation {
-                    Some(label) => crate::filename::translated(
-                        &job.filename,
-                        &format!(".{label}{number}.{ext}"),
-                    ),
-                    None => format!("{}{number}.{ext}", job.filename),
-                };
-                let track_title = translation.filter(|_| is_audio).map(|label| {
+                let extension = format!(".{ext}");
+                let (filename, track_title) = if let Some(label) = translation {
+                    let suffix = crate::filename::translation_suffix(label, &number, &extension);
+                    let filename = crate::filename::translated(&job.filename, &suffix);
                     let title = if title.is_empty() {
                         &job.filename
                     } else {
                         title
                     };
-                    let title: String = title
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(128)
-                        .collect();
-                    format!("[{label}{number}] {title}")
-                });
+                    let track_title = is_audio.then(|| {
+                        let title: String = title
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(128)
+                            .collect();
+                        format!("{title}{suffix}")
+                    });
+                    (filename, track_title)
+                } else {
+                    (format!("{}{number}{extension}", job.filename), None)
+                };
                 // A reused Telegram file_id keeps its server-side download name.
                 let reuse = stored.as_deref().filter(|s| s.filename == filename);
                 let id = self.bot.upload(

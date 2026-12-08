@@ -278,7 +278,7 @@ pod2notion "$url" --translate zh --audio --swap-voices \
   --voice zh-CN-YunyangNeural --voice zh-TW-HsiaoChenNeural
 ```
 
-交换要求已有经过校验的译文、音频缓存和明确的双人分配，生成独立的 `.swapped.mp3` 版次；保留原版及已确定的音色分配，重试或恢复时复用对应缓存，不重新翻译或调用收费 ASR。其他音色仍可自由选择。Telegram 用法见下方 [Telegram transport](#telegram-transport)。
+交换要求已有经过校验的译文、音频缓存和明确的双人分配，生成独立的 `.swapped` 音频版次；保留原版及已确定的音色分配，重试或恢复时复用对应缓存，不重新翻译或调用收费 ASR。其他音色仍可自由选择。Telegram 用法见下方 [Telegram transport](#telegram-transport)。
 
 | 参数 | 分配方式 |
 | --- | --- |
@@ -375,14 +375,14 @@ python3 benchmarks/fidelity.py benchmarks/synthetic-v1.json
 
 MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟，生成 288 段，模型给出 15 个说话人 ID。真实 Notion 页面共 290 块，发布端逐块比对通过，另一读取端也取得连续的 288 个段号。字幕保留原时间轴。中文译文覆盖全部 288 个原始段号。此前生成的共享音色版中，15 个说话人 ID 使用了 8 种普通话音色，57 个音频片段按顺序拼接后的字节与最终 MP3 完全一致，时长约 27 分 51 秒。当前默认策略会给发言量最高的 7 位说话人分配独立音色，其余人共用第 8 个音色。另以双人中文短样本验证了英译稿与 Jenny 朗读。尚未在 ARM64 实机验收。批量接口目前支持单文件 5 GB、标准模式 15 小时；超过单请求预算时本工具按音频尺寸和时长切分。[ElevenLabs 输入限制](https://elevenlabs.io/docs/overview/capabilities/speech-to-text)
 
-节目导出和 Telegram 附件使用 yt-dlp 模板 `%(title).70s_%(id)s.%(ext)s`，例如 `节目标题_视频ID.md`、`.srt` 和 `.vtt`。译文另带目标语言、hymt 和稳定的译文标识，例如 `节目标题_视频ID.zh.hymt-r1-t2-<id>.md`。译文音频另带合成标识，交换音色的版本带有 `.swapped`。当保存的生成记录能确认 hymt CLI 版本时，标签会显示如 `hymt-v0.1.0`。推理模型、量化和推理力度需要提供方的实际运行证据。旧缓存按原记录离线重放。分卷音频带有 `.part001-of-003` 这样的序号。缓存和 `render`、`status` 仍以稳定的节目 ID 定位；已有节目可从保存的标题和平台 ID 离线生成新文件名。
+节目导出和 Telegram 附件使用 yt-dlp 模板 `%(title).70s_%(id)s.%(ext)s`，例如 `节目标题_视频ID.md`、`.srt` 和 `.vtt`。译文另带目标语言和稳定的译文标识，hymt 标签紧贴扩展名，例如 `节目标题_视频ID.zh.r1-t2-<id>.hymt-v0.1.0.md`。只在保存的生成记录能确认 hymt CLI 版本时显示版本。译文音频另带合成标识，交换音色的版本带有 `.swapped`，分卷音频带有 `.part001-of-003` 这样的序号。推理模型、量化和推理力度需要提供方的实际运行证据。旧缓存按原记录离线重放。缓存和 `render`、`status` 仍以稳定的节目 ID 定位；已有节目可从保存的标题和平台 ID 离线生成新文件名。
 
 ## 文档翻译与朗读
 
 `pod2notion doc` 直接读取 UTF-8 Markdown 和 TXT。默认把中文译为英文、英文译为中文，在当前目录生成译文 Markdown 和译文 MP3。语言判断跳过 YAML frontmatter 和围栏代码块；可用 `--to zh` 或 `--to en` 指定目标语言。
 
 ```sh
-pod2notion doc notes.md                         # 文件名以 notes.zh.hymt- 开头（英文原稿）
+pod2notion doc notes.md                         # 英文原稿的译文示例 notes.zh.<id>.hymt.md
 pod2notion doc notes.md --translate -o exports  # 只生成译文
 pod2notion doc notes.txt --orig-audio           # 只朗读原文
 pod2notion doc talk.docx --all --to en          # 原文音频、英文译文、英文音频
@@ -394,7 +394,7 @@ Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。扫描
 
 在已授权的 Telegram 私聊或群里发送文档即可使用同一流程。空说明默认交付译文和译文音频；说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。文档与节目共用一条队列，文档不计 ASR 费用。发送失败后重发同一文档并使用同一说明，可接着交付剩余附件。托管 Bot API 的输入文件默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
 
-Run `pod2notion "$url" --translate zh --audio --swap-voices` to export a `.swapped.mp3` with the target language and edition in its name. When selecting among earlier castings, specify the two original `--voice` values in their original order. The command requires two distinct anonymous speakers with a verified audio cache. It works after the source audio has been cleaned up.
+Run `pod2notion "$url" --translate zh --audio --swap-voices` to export an MP3 with `.swapped` before the translator tag. When selecting among earlier castings, specify the two original `--voice` values in their original order. The command requires two distinct anonymous speakers with a verified audio cache. It works after the source audio has been cleaned up.
 
 ## Telegram transport
 
@@ -461,7 +461,7 @@ same audio in the same topic with `/resume --verify-edge` in its caption.
 After completion, `/resend --verify-edge URL` sends another copy of the
 verified audio. Keep the report and checkpoint private.
 
-The bot posts silent progress as fresh messages through download, transcription, translation, speech synthesis and delivery. Progress includes elapsed time and part or passage counts when available. Completion and failure also arrive as fresh messages. After a new status arrives, the bot removes the preceding status when Telegram allows it. Original attachments use the source title. Translated Markdown and audio use the cached translated title and a label in the target language. The translated audio player title starts with the edition label. The bot sends the full title and description in messages before the translated attachments. During file uploads the bot refreshes Telegram's native upload indicator in the destination chat or topic. The bot allows copying and forwarding messages and files subject to the chat's own settings.
+The bot posts silent progress as fresh messages through download, transcription, translation, speech synthesis and delivery. Progress includes elapsed time and part or passage counts when available. Completion and failure also arrive as fresh messages. After a new status arrives, the bot removes the preceding status when Telegram allows it. Original attachments use the source title. Translated Markdown and audio use the cached translated title and a label in the target language. The translated audio player shows the translated title followed by the same suffix as the download filename. The bot sends the full title and description in messages before the translated attachments. During file uploads the bot refreshes Telegram's native upload indicator in the destination chat or topic. The bot allows copying and forwarding messages and files subject to the chat's own settings.
 
 The bot also accepts audio attachments, audio sent as a file, and voice notes.
 Send `/pod --vad`, `/pod --no-vad`, or `/pod --asr-preview` in the caption.
