@@ -8,6 +8,8 @@ Notion synchronization replaces edited transcript blocks and removes page blocks
 
 Follow the installed version's Telegram commands in the [repository README](https://github.com/RyderFreeman4Logos/pod2notion/blob/main/README.md#telegram-transport). Use a plain episode URL or `/pod URL` where permitted. For a reported failure, use `/resume URL` to continue with saved receipts. If an unconfirmed metadata message already arrived, reply to that specific message in its original topic using `/resume URL`. Use `/resend URL` for a separate delivery. The bot checks send receipts and reuses matching Telegram file IDs when available.
 
+For a Chinese two-person translated podcast, the optional recommended listening arrangement is `zh-TW-HsiaoChenNeural` for the host/interviewer and `zh-CN-YunyangNeural` for the guest/interviewee. The operator can select the pair via `telegram.voices`; its order does not establish speaker roles. If listening confirms that the two distinct voices are reversed, reply to the bot's original translated audio (including a split part) or verified completion message with `/swapvoices` (`/swapvoices@YourBot` in groups). This delivers only the alternate audio using the saved casting and translation. Retry by replying to the same original message; do not submit a new paid ASR request or change the existing edition.
+
 The bot uses one queue and can ask for confirmation when a new ASR submission is needed. A missing Notion link can reflect an unconfigured parent, group publishing being off or a publication failure. Check the bot's final status instead of rerunning the paid stage.
 
 ## ASR recovery

@@ -266,6 +266,20 @@ pod2notion '中文节目URL' --translate en --audio --no-notion -o ./output
 
 候选音色足够时，按首次出现顺序给每位说话人分配独立音色。候选音色不足时，按发言量分配优先音色，排名前 N−1 位各用一个音色，其余人共用最后一个。可以按偏好顺序重复传入 `--voice` 提供自选音色。
 
+**维护者推荐的中文双人播客收听配置**（[#67](https://github.com/RyderFreeman4Logos/pod2notion/issues/67)）：主持人／采访者使用台湾普通话女声 `zh-TW-HsiaoChenNeural`（晓臻），嘉宾／受访者使用大陆普通话男声 `zh-CN-YunyangNeural`（云扬）。即使原节目两人都是男性，不同音色也有助于区分对话。这是可选的收听偏好，不是强制默认值，不会改变已有音频版次。
+
+现有默认优先音色组合并不代表主持人与嘉宾的对应关系。即使来源提供可靠的姓名或角色，也只有在使用的工具支持显式说话人映射时才按该信息映射；pod2notion 的 `--voice` 顺序和音色别名本身不是角色映射。不要根据 ASR 匿名标签、首次出现顺序或发言量推断角色、身份或性别。先试听确认主持人对应的音色，若恰好两位有效说话人且两种音色分配相反，使用已有的音色交换功能：
+
+```sh
+pod2notion "$url" --translate zh --audio --no-notion \
+  --voice zh-CN-YunyangNeural --voice zh-TW-HsiaoChenNeural
+# 如需交换上述已生成版次的两种音色，保持原始 --voice 顺序：
+pod2notion "$url" --translate zh --audio --swap-voices \
+  --voice zh-CN-YunyangNeural --voice zh-TW-HsiaoChenNeural
+```
+
+交换要求已有经过校验的译文、音频缓存和明确的双人分配，生成独立的 `.swapped.mp3` 版次；保留原版及已确定的音色分配，重试或恢复时复用对应缓存，不重新翻译或调用收费 ASR。其他音色仍可自由选择。Telegram 用法见下方 [Telegram transport](#telegram-transport)。
+
 | 参数 | 分配方式 |
 | --- | --- |
 | `--random-reuse` | 兼容旧命令。默认已启用稳定的音色共享。 |
@@ -385,6 +399,17 @@ Run `pod2notion "$url" --translate zh --audio --swap-voices` to export a `.swapp
 ## Telegram transport
 
 For an episode with two verified anonymous speakers and distinct voices, reply to a translated audio attachment, any of its parts, or the bot's completion message with `/swapvoices`. In groups you can address `/swapvoices@YourBot`. The bot uses the voices assigned to that delivery and sends only the alternate audio. Reply again to the original attachment to continue a failed send. Audio sent before casting receipts were introduced can be swapped from the CLI, or after a new Telegram delivery.
+
+For Chinese two-person translated podcasts, the maintainer recommends Taiwanese Mandarin female `zh-TW-HsiaoChenNeural` for the host/interviewer and mainland Mandarin male `zh-CN-YunyangNeural` for the guest/interviewee. Operators may select this pair using the existing configuration (optional; not a new default):
+
+```toml
+[telegram]
+language = "zh"
+voices = ["zh-CN-YunyangNeural", "zh-TW-HsiaoChenNeural"]
+single_voice = false
+```
+
+The pool order does not identify either role. Listen to the delivered edition and use `/swapvoices` as described above if the two assigned voices are reversed. The alternate reuses the delivered casting and cached translation, preserves the original edition, and never requests paid ASR. Retrying the same swap resumes the same alternate, rather than toggling the voices again.
 
 After admission and any required cost confirmation, the bot sends the full cached title and description before the episode attachments. Long metadata arrives in numbered text messages in the request's topic. If Telegram would rewrite a character, the bot labels the affected field and uses reversible `\u{...}` escapes and `\\` for a literal backslash. Confirmed metadata is skipped on `/resume URL`. If the response was lost and the text arrived, reply to that metadata message with `/resume URL` to record the delivery. The bot sends the translated title and description before the translated transcript, using the configured translation language. These messages use the same delivery receipts.
 
