@@ -110,9 +110,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("zh", self.calls[0])
         self.assertIn("zh-CN-YunyangNeural", self.calls[1])
         md, mp3 = self.exports
-        self.assertRegex(md.name, r"^notes\.zh\.hymt-[a-f0-9]{12}\.md$")
-        self.assertRegex(mp3.name, r"^notes\.zh\.hymt-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.mp3$")
-        self.assertEqual(mp3.name.split(".audio-")[0], md.stem)
+        self.assertRegex(md.name, r"^notes\.zh\.[a-f0-9]{12}\.hymt\.md$")
+        self.assertRegex(mp3.name, r"^notes\.zh\.[a-f0-9]{12}\.audio-[a-f0-9]{12}\.hymt\.mp3$")
+        self.assertEqual(mp3.name.split(".audio-")[0] + ".hymt", md.stem)
         self.assertCountEqual(self.out.iterdir(), self.exports)
 
         expected = [
@@ -216,8 +216,8 @@ class Workflow(unittest.TestCase):
 
         previous = outputs()
         first_md, first_mp3 = self.exports[1:]
-        self.assertIn(".hymt-v0.1.0-", first_md.name)
-        self.assertIn(".hymt-v0.1.0-", first_mp3.name)
+        self.assertTrue(first_md.name.endswith(".hymt-v0.1.0.md"))
+        self.assertTrue(first_mp3.name.endswith(".hymt-v0.1.0.mp3"))
         receipt, = (cache / "translation").rglob("current.json")
         sum_ = json.loads(receipt.read_text())
         self.assertIsInstance(sum_, str)
@@ -242,7 +242,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("--no-cache", self.calls[0])
         self.assertEqual(outputs()["report.original.mp3"], previous["report.original.mp3"])
         _, second_md, second_mp3 = self.exports
-        self.assertIn(".hymt-v0.2.0-", second_md.name)
+        self.assertTrue(second_md.name.endswith(".hymt-v0.2.0.md"))
         self.assertNotEqual(second_md, first_md)
         self.assertNotEqual(second_mp3, first_mp3)
         self.assertEqual(first_mp3.read_bytes(), previous[first_mp3.name])
@@ -273,7 +273,7 @@ class Workflow(unittest.TestCase):
         self.invoke("--translated-audio", ok=False)
         self.assertEqual(self.tools(), ["anydoc", "hymt", "md2audio"])
         only_md, = self.out.iterdir()
-        self.assertRegex(only_md.name, r"^slides\.zh\.hymt-[a-f0-9]{12}\.md$")
+        self.assertRegex(only_md.name, r"^slides\.zh\.[a-f0-9]{12}\.hymt\.md$")
         del self.env["FAIL_STAGE"]
         self.invoke("--translated-audio")
         self.assertEqual(self.tools(), ["md2audio"])

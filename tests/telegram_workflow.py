@@ -600,9 +600,10 @@ class Delivery(TelegramFixture):
         self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech", "DubbedSpeech"])
         self.assertIn("zh ", self.media[-1][1])
         self.assertIn("中文 AI 合成配音", self.media[-1][1])
-        self.assertTrue(any("synthetic-dub" in name for name in self.upload_names))
+        self.assertTrue(any(re.search(r"\.zh\.synthetic-dub-[a-f0-9]{12}\.hymt\.mp3$", name)
+                            for name in self.upload_names))
         dub_title = [f for m, f in self.wire if m == "sendAudio"][-1]["title"].decode()
-        self.assertRegex(dub_title, r"^\[zh\.hymt-synthetic-dub-[a-f0-9]{12}\]")
+        self.assertRegex(dub_title, r"^zh .+\.zh\.synthetic-dub-[a-f0-9]{12}\.hymt\.mp3$")
         self.assertEqual(self.calls(), before)
         self.assertEqual(len(list((self.state / "jobs").glob("*.json"))), 2)
         self.poll(request(5, "dub", completion))
@@ -739,6 +740,7 @@ class Delivery(TelegramFixture):
         title = "Original bilingual title 🎧 " + "🎵" * 650
         description = "Source description " + "文字" * 2100
         (self.root / "metadata-fixture.json").write_text(json.dumps({"title":title, "description":description}))
+        (self.root / "hymt-version").write_text("0.1.0")
         self.poll(update(1))
         self.assertEqual(len(self.paid()), 1)
         for kind, caption, _, _ in self.media:
@@ -770,8 +772,8 @@ class Delivery(TelegramFixture):
         self.assertEqual([type(row[2]) for row in self.media[before:]], [str, str, bytes, bytes])
         self.assertTrue(all("zh Original bilingual title" in row[1] for row in self.media[-2:]))
         md, audio = self.upload_names[uploads:]
-        self.assertRegex(md, r"\.zh\.hymt-r1-t1-[a-f0-9]{12}\.md$")
-        self.assertRegex(audio, r"\.zh\.hymt-r1-t1-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.mp3$")
+        self.assertRegex(md, r"\.zh\.r1-t1-[a-f0-9]{12}\.hymt-v0\.1\.0\.md$")
+        self.assertRegex(audio, r"\.zh\.r1-t1-[a-f0-9]{12}\.audio-[a-f0-9]{12}\.hymt-v0\.1\.0\.mp3$")
         self.assertTrue(all(len(name.encode()) <= 240 for name in (md, audio)))
         sends = [f for m, f in self.wire if m == "sendAudio"]
         self.assertNotIn("title", sends[-2])
@@ -780,7 +782,7 @@ class Delivery(TelegramFixture):
         self.assertEqual(current_original["filename"], original["filename"])
         self.assertNotIn("translation", current_original)
         track_title = sends[-1]["title"].decode()
-        self.assertTrue(track_title.startswith("[zh." + audio.rsplit(".zh.", 1)[1].removesuffix(".mp3") + "]"))
+        self.assertEqual(track_title, ("zh " + title)[:128] + ".zh." + audio.rsplit(".zh.", 1)[1])
         audio_id = next(s["file_id"] for s in self.job()["sent"] if s["filename"] == audio)
         self.poll(update(3, "/resend " + URL))
         latest = [f for m, f in self.wire if m == "sendAudio"][-1]
@@ -886,10 +888,11 @@ class Delivery(TelegramFixture):
         audio = json.loads((ep / "audio.json").read_text())
         self.assertEqual((ep / audio["file"]).read_bytes(), raw)
         self.assertFalse(any(row[0] == "yt-dlp" for row in self.calls()))
-        self.assertTrue(any(".zh.hymt-r1-t1-" in name and name.endswith(".md") for name in self.upload_names))
+        self.assertTrue(any(re.search(r"\.zh\.r1-t1-[a-f0-9]{12}\.hymt\.md$", name)
+                            for name in self.upload_names))
         titles = [f.get("title") for m, f in self.wire if m == "sendAudio"]
         self.assertIsNone(titles[0])
-        self.assertIn(b"[zh.hymt-r1-t1-", titles[-1])
+        self.assertTrue(titles[-1].endswith(b".hymt.mp3"))
 
         seen = list(self.file_gets)
         self.poll(attach(5, "document", "/pod"))
@@ -1116,7 +1119,7 @@ class Delivery(TelegramFixture):
         sent = [m["caption"] for m in self.audio_messages.values() if any(label in m["caption"] for label in ("Swapped voices", "已交换音色"))]
         self.assertEqual(len(sent), len(set(sent)))
         self.assertEqual(len(sent), len(set(files)))
-        self.assertTrue(all(".zh.hymt-" in name and ".swapped.part" in name for name in files))
+        self.assertTrue(all(re.search(r"\.swapped\.part\d+-of-\d+\.hymt\.mp3$", name) for name in files))
         swapped_titles = [f["title"].decode() for m, f in self.wire
                           if m == "sendAudio" and ".swapped" in f.get("title", b"").decode()]
         self.assertTrue(all(".swapped.part" in title for title in swapped_titles))
@@ -1540,7 +1543,7 @@ class Delivery(TelegramFixture):
         self.assertTrue(all(n.startswith("YouTube Episode_5iSl7R6DtaE") for n in self.upload_names))
         self.assertTrue(any(".part001-of-" in n for n in self.upload_names))
         self.assertIn("YouTube Episode_5iSl7R6DtaE.md", self.upload_names)
-        self.assertTrue(any(re.fullmatch(r"YouTube Episode_5iSl7R6DtaE\.zh\.hymt-r1-t1-[a-f0-9]{12}\.md", n)
+        self.assertTrue(any(re.fullmatch(r"YouTube Episode_5iSl7R6DtaE\.zh\.r1-t1-[a-f0-9]{12}\.hymt\.md", n)
                             for n in self.upload_names))
         for i, (_, caption, file, calls) in enumerate(audio):
             self.assertIn(f"({i+1}/{len(audio)})", caption)
@@ -2459,9 +2462,10 @@ class Documents(TelegramFixture):
         self.assertCountEqual([row[0] for row in self.media], ["document", "audio"])
         doc = next(row[2] for row in self.media if row[0] == "document")
         self.assertIn(b"Translation (en)", doc)
-        self.assertTrue(any(".en.hymt-v0.1.0-" in name and name.endswith(".md") for name in self.upload_names))
+        self.assertTrue(any(re.search(r"\.en\.[a-f0-9]{12}\.hymt-v0\.1\.0\.md$", name)
+                            for name in self.upload_names))
         track, = [f["title"] for m, f in self.wire[start:] if m == "sendAudio"]
-        self.assertRegex(track.decode(), r"^\[en\.hymt-v0\.1\.0-[a-f0-9]{12}\.audio-[a-f0-9]{12}\]")
+        self.assertRegex(track.decode(), r"^.+\.en\.[a-f0-9]{12}\.audio-[a-f0-9]{12}\.hymt-v0\.1\.0\.mp3$")
         self.assertEqual(self.file_gets, ["documents/file_4.md"])
         for method, fields in self.wire[start:]:
             if method in ("sendAudio", "sendDocument", "sendMessage"):

@@ -553,10 +553,8 @@ impl Request {
             self.input.translation,
             &edition[..12]
         );
-        let path = dest.join(crate::filename::translated(
-            &self.input.filename,
-            &format!(".{label}.mp3"),
-        ));
+        let suffix = crate::filename::translation_suffix(&label, "", ".mp3");
+        let path = dest.join(crate::filename::translated(&self.input.filename, &suffix));
         if !path.try_exists()? {
             let mut tmp = tempfile::NamedTempFile::new_in(dest)?;
             std::io::copy(&mut fs::File::open(&mp3)?, tmp.as_file_mut())?;

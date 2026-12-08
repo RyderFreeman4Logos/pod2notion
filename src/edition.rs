@@ -934,7 +934,8 @@ fn audio(
         &sum,
     ))?);
     let label = format!("{translation}.audio-{}{variant}", &identity[..12]);
-    let output = dest.join(crate::filename::translated(stem, &format!(".{label}.mp3")));
+    let suffix = crate::filename::translation_suffix(&label, "", ".mp3");
+    let output = dest.join(crate::filename::translated(stem, &suffix));
     if output.is_file() && digest(&output)? == sum {
         return Ok((output, label));
     }
@@ -1549,10 +1550,8 @@ pub fn generate(
         &translation_digest,
         version.as_deref(),
     );
-    let path = dest.join(crate::filename::translated(
-        source.filename,
-        &format!(".{translation}.md"),
-    ));
+    let suffix = crate::filename::translation_suffix(&translation, "", ".md");
+    let path = dest.join(crate::filename::translated(source.filename, &suffix));
     atomic(&path, markdown.as_bytes())?;
     stages.ready(
         source.episode,
