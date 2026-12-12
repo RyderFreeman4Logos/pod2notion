@@ -211,6 +211,22 @@ impl std::fmt::Display for Rejected {
 }
 impl std::error::Error for Rejected {}
 
+#[derive(Debug)]
+enum EditRejected {
+    Unchanged,
+    Unavailable,
+}
+
+impl std::fmt::Display for EditRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unchanged => "Telegram message already has the requested text",
+            Self::Unavailable => "Telegram message is missing or cannot be edited",
+        })
+    }
+}
+impl std::error::Error for EditRejected {}
+
 struct Bot {
     local: bool,
     endpoint: Url,
@@ -277,6 +293,19 @@ impl Bot {
             } else {
                 status
             };
+            if method == "editMessageText" && rejection == 400 {
+                let description = reply["description"].as_str().unwrap_or_default();
+                if description.starts_with("Bad Request: message is not modified") {
+                    return Err(EditRejected::Unchanged.into());
+                }
+                if matches!(
+                    description,
+                    "Bad Request: message to edit not found"
+                        | "Bad Request: message can't be edited"
+                ) {
+                    return Err(EditRejected::Unavailable.into());
+                }
+            }
             if matches!(rejection, 400 | 403) {
                 return Err(Rejected(rejection).into());
             }

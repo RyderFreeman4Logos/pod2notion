@@ -197,7 +197,7 @@ impl Worker<'_> {
                 if !job.waiting() || job.ticket.is_empty() {
                     continue;
                 }
-                // An authentic prompt can arrive even when its send response is lost.
+                // An authentic prompt can arrive even when Telegram's response is lost.
                 let by_reply = own_reply
                     && chat == job.chat
                     && job.status == Status::AwaitingConfirm
