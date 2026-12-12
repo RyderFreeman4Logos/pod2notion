@@ -79,6 +79,7 @@ class TelegramFixture(unittest.TestCase):
         self.wire = []
         self.member = lambda chat: "creator"
         self.delivery_status = lambda method, fields: 200
+        self.close_edit_response = lambda fields, status: False
         self.description = TOKEN
         self.retry_after = lambda method: 0 if method == "getUpdates" else 1
         self.chats = {ME}
@@ -172,22 +173,29 @@ class TelegramFixture(unittest.TestCase):
                         if method == "sendChatAction":
                             case.assertEqual(fields["action"], "upload_document")
                             result = True
-                        elif method == "deleteMessage":
-                            if status == 200:
-                                # A resumed job may retry after Telegram already deleted its progress card.
-                                if case.text_messages.pop((chat, fields["message_id"]), None) is None:
-                                    status = 400
-                                    description = "Bad Request: message to delete not found"
-                            result = status == 200
-                        elif method == "sendMessage":
+                        elif method in ("sendMessage", "editMessageText"):
                             result = None
                             if status == 200:
-                                ident = case.next_id(chat)
-                                result = {"message_id": ident, "text": fields["text"],
-                                          "chat": {"id": chat, "type": "supergroup" if chat < 0 else "private"},
-                                          "from": {"id": 42, "is_bot": True, "username": BOT}}
-                                if "message_thread_id" in fields:
-                                    result.update(message_thread_id=fields["message_thread_id"], is_topic_message=True)
+                                if method == "editMessageText":
+                                    case.assertEqual(set(fields), {"chat_id", "message_id", "text"})
+                                    ident = fields["message_id"]
+                                    existing = case.text_messages.get((chat, ident))
+                                    if existing is None:
+                                        status = 400
+                                        description = "Bad Request: message to edit not found"
+                                    elif existing["text"] == fields["text"]:
+                                        status = 400
+                                        description = "Bad Request: message is not modified"
+                                    else:
+                                        result = dict(existing, text=fields["text"])
+                                else:
+                                    ident = case.next_id(chat)
+                                    result = {"message_id": ident, "text": fields["text"],
+                                              "chat": {"id": chat, "type": "supergroup" if chat < 0 else "private"},
+                                              "from": {"id": 42, "is_bot": True, "username": BOT}}
+                                    if "message_thread_id" in fields:
+                                        result.update(message_thread_id=fields["message_thread_id"], is_topic_message=True)
+                            if result is not None:
                                 case.text_messages[chat, ident] = result
                                 case.messages.append(fields["text"])
                                 if fields["text"].startswith(case.drop_response or "\0"):
@@ -197,6 +205,15 @@ class TelegramFixture(unittest.TestCase):
                                 if fields["text"].startswith(case.interrupt or "\0"):
                                     case.interrupt = None
                                     os.kill(case.process.pid, signal.SIGKILL)
+                            if method == "editMessageText" and case.close_edit_response(fields, status):
+                                self.close_connection = True
+                                return
+                        elif method == "deleteMessage":
+                            case.assertEqual(set(fields), {"chat_id", "message_id"})
+                            if status == 200 and case.text_messages.pop((chat, fields["message_id"]), None) is None:
+                                status = 400
+                                description = "Bad Request: message to delete not found"
+                            result = status == 200
                         else:
                             key = {"sendAudio":"audio", "sendDocument":"document"}[method]
                             file = fields[key]
@@ -284,9 +301,7 @@ else:
     pairs = dict(zip(opts[::2], opts[1::2], strict=True))
     assert len(opts) == 14
     method = data.splitlines()[0].rsplit('/', 1)[1].rstrip(chr(34))
-    short = method in ("sendChatAction", "deleteMessage") or (
-        method == "sendMessage" and "disable_notification" in data
-    )
+    short = method in ("sendChatAction", "editMessageText", "deleteMessage")
     assert pairs.pop("--max-time") == ("900" if '\\nform = ' in data else "3" if short else "60")
     assert pairs == {{"--proto":"=http,https", "--connect-timeout":"10",
                      "--max-filesize":"4194304", "--write-out":r"\\n%{{http_code}}",
@@ -1106,13 +1121,17 @@ class Delivery(TelegramFixture):
             return 200
 
         self.delivery_status = reject_second
+        start = len(self.wire)
         self.poll(group(5, "/swapvoices@FixtureBot", topic=topic, reply=replies[-1]))
         self.assertCountEqual([j["status"] for j in self.jobs()], ["Done", "Failed"])
+        swap_card = next(j["progress_id"] for j in self.jobs() if j.get("swap"))
         self.assertEqual(len(preserved), 1)
         self.assertEqual(preserved[0].read_bytes(), source.read_bytes())
         self.delivery_status = lambda *_: 200
         self.poll(group(6, "/swapvoices", topic=topic, reply=replies[0]))
         self.assertTrue(all(j["status"] == "Done" for j in self.jobs()))
+        self.assertEqual([f["text"] for m, f in self.wire[start:] if m == "sendMessage"], ["Queued."])
+        self.assertEqual({f["message_id"] for m, f in self.wire[start:] if m == "editMessageText"}, {swap_card})
         files = [name for name in self.upload_names if ".swapped." in name]
         self.assertGreater(len(files), 1)
         self.assertEqual(len(set(files)), len(files) - 1)  # The rejected second part was retried once.
@@ -1613,19 +1632,25 @@ class Delivery(TelegramFixture):
         self.top = "retain_audio=false\n"
         self.extra = f'notion_parent="page:{"1"*32}"\nmax_queued=1\nmax_jobs=1\n'
         (self.root/"pages").write_text(json.dumps({"1"*32: {"id":"1"*32}}))
-        progress_replaced = threading.Event()
+        progress_edited = threading.Event()
 
         def wait_for_progress(method, fields):
-            if method == "deleteMessage":
-                progress_replaced.set()
+            if method == "editMessageText" and " · Elapsed " in fields["text"]:
+                progress_edited.set()
             if method == "sendDocument" and b" Transcript " in fields.get("caption", b""):
-                self.assertTrue(progress_replaced.wait(35))
+                self.assertTrue(progress_edited.wait(35))
+                deadline = time.monotonic() + 7
+                while list((self.state/"jobs").glob("*.progress-edit")):
+                    self.assertLess(time.monotonic(), deadline, "progress edit did not settle")
+                    time.sleep(0.02)
             return 200
 
         self.delivery_status = wait_for_progress
         self.interrupt = "Transcript"
         self.poll(update(1), expected=-signal.SIGKILL)
         self.assertEqual(self.job()["status"], "Pending")
+        progress_id = self.job()["progress_id"]
+        self.assertIn(" · Elapsed ", self.text_messages[ME, progress_id]["text"])
         self.assertEqual([m[0] for m in self.media], ["OriginalAudio", "Transcript"])
         self.assertEqual(len(self.paid()), 1)
         self.delivery_status = lambda method, fields: 200
@@ -1641,7 +1666,7 @@ class Delivery(TelegramFixture):
         attempts = []
         allow_terminal_send = False
         def publication(method, fields):
-            if method == "sendMessage" and "https://notion.so/" in fields["text"]:
+            if method == "editMessageText" and "https://notion.so/" in fields["text"]:
                 self.assertTrue(source.is_file())
                 job = self.job()
                 self.assertEqual(job["status"], "Done")
@@ -1659,11 +1684,8 @@ class Delivery(TelegramFixture):
         self.poll()
         self.assertFalse(source.exists())
         self.assertIsNone(self.job().get("notice"))
-        # A hard crash can leave the last timed progress card visible.
-        elapsed = re.compile(r" · Elapsed \d+m \d{2}s$")
-        messages = list(self.status_messages())
-        self.assertTrue(any(elapsed.search(m["text"]) for m in messages))
-        (status,) = (m for m in messages if not elapsed.search(m["text"]))
+        (status,) = self.status_messages()
+        self.assertEqual(status["message_id"], progress_id)
         self.assertEqual(set(attempts), {status["text"]})
         self.assertEqual(status["message_id"], self.job()["progress_id"])
         self.assertRegex(status["text"], r"^Completed\.\nhttps://notion\.so/\S+$")
@@ -1795,7 +1817,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.jobs(), [])
         self.assertEqual(self.calls(), [])
 
-    def test_fresh_status_and_native_upload_action_in_forum_topic(self):
+    def test_status_edits_and_native_upload_action_in_forum_topic(self):
         self.groups()
         topic = 73
         title = "An episode title that is longer than the maximum filename title prefix. This is its ending."
@@ -1840,30 +1862,31 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         (status,) = self.status_messages()
         self.assertEqual(status["chat"]["id"], GROUP)
         posts = [(i, f) for i, (m, f) in enumerate(self.wire) if m == "sendMessage"]
-        progress = [(i, f) for i, f in posts if f.get("disable_notification")]
+        edits = [(i, f) for i, (m, f) in enumerate(self.wire) if m == "editMessageText"]
         media = [i for i, (m, _) in enumerate(self.wire) if m in ("sendAudio", "sendDocument")]
-        self.assertTrue(any(media[0] < i < media[-1] and "OriginalAudio" in f["text"] for i, f in progress))
+        self.assertTrue(any(media[0] < i < media[-1] and "OriginalAudio" in f["text"] for i, f in edits))
         self.assertTrue(all(f["message_thread_id"] == topic for _, f in posts))
         self.assertTrue(all(f["reply_parameters"]["message_id"] == 1001 for _, f in posts))
-        self.assertGreater(posts[-1][0], media[-1])
+        self.assertEqual([f["text"] for _, f in posts if not f["text"].startswith((
+            "Episode title (", "Episode description (", "Translated episode title (", "Translated episode description ("
+        ))], ["Queued."])
+        self.assertGreater(edits[-1][0], media[-1])
         self.assertEqual(status["text"], "Completed.")
         self.assertEqual(status["message_id"], self.job()["progress_id"])
-        deletes = [(i, f["message_id"]) for i, (m, f) in enumerate(self.wire) if m == "deleteMessage"]
-        self.assertEqual(deletes[0][1], 20001)
-        self.assertGreater(deletes[0][0], progress[0][0])
-        self.assertGreater(deletes[-1][0], posts[-1][0])
+        self.assertEqual({(f["chat_id"], f["message_id"]) for _, f in edits}, {(GROUP, 20001)})
+        self.assertNotIn("deleteMessage", self.requests)
         for kind, caption, _, _ in self.media:
             expected_title = f"zh {title}" if kind in ("Translation", "Speech") else title
             self.assertTrue(caption.startswith(expected_title + " · "), (kind, caption))
         self.assertTrue(all("This is its ending" not in name for name in self.upload_names))
         self.assertEqual(len(self.paid()), 1)
 
-    def test_progress_send_errors_do_not_interrupt_delivery(self):
+    def test_progress_edit_errors_do_not_interrupt_delivery(self):
         denied = []
         def refuse_progress(method, fields):
             if method == "sendAudio" and not self.media:
                 time.sleep(4)
-            if method == "sendMessage" and fields.get("disable_notification"):
+            if method == "editMessageText" and " · Elapsed " in fields["text"]:
                 self.assertFalse(any(m == "deleteMessage" for m, _ in self.wire))
                 denied.append(fields["text"])
                 return 403
@@ -1876,6 +1899,98 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertTrue(denied)
         self.assertEqual(status["text"], "Completed.")
         self.assertEqual(len(self.paid()), 1)
+
+    def test_deleted_progress_card_is_replaced_once_at_completion(self):
+        self.groups()
+        topic = 73
+        tick = threading.Event()
+        removed = []
+
+        def delete_during_upload(method, fields):
+            if method == "sendAudio" and not removed:
+                ident = self.job()["progress_id"]
+                self.text_messages.pop((GROUP, ident))
+                removed.append((ident, len(self.wire)))
+                self.assertTrue(tick.wait(30))
+            if removed and method == "editMessageText" and " · Elapsed " in fields["text"]:
+                tick.set()
+            return 200
+
+        self.delivery_status = delete_during_upload
+        self.poll(group(1, topic=topic))
+        self.assertEqual(self.job()["status"], "Done")
+        (status,) = self.status_messages()
+        self.assertEqual(status["text"], "Completed.")
+        self.assertEqual(status["message_thread_id"], topic)
+        ((ident, start),) = removed
+        self.assertNotEqual(status["message_id"], ident)
+        self.assertEqual(self.job()["progress_id"], status["message_id"])
+        self.assertEqual([f["message_id"] for m, f in self.wire[start:] if m == "editMessageText"], [ident, ident])
+        self.assertFalse(any(m == "sendMessage" and " · Elapsed " in f["text"] for m, f in self.wire))
+
+    def test_late_progress_edit_cannot_overwrite_completion(self):
+        self.late_progress_edit(kill_worker=False)
+
+    def test_late_progress_edit_cannot_overwrite_completion_after_restart(self):
+        self.late_progress_edit(kill_worker=True)
+
+    def late_progress_edit(self, *, kill_worker):
+        self.groups()
+        topic = 73
+        started = threading.Event()
+        release = threading.Event()
+        settled = threading.Event()
+        late_results = []
+
+        def delay_progress(method, fields):
+            if method == "sendAudio" and not self.media:
+                self.assertTrue(started.wait(12))
+            if method == "editMessageText" and " · Elapsed " in fields["text"]:
+                started.set()
+                self.assertTrue(release.wait(30))
+            return 200
+
+        def close_late_response(fields, status):
+            if " · Elapsed " not in fields["text"]:
+                return False
+            late_results.append((fields["message_id"], status))
+            settled.set()
+            return True  # The client already timed out while the server held the edit.
+
+        self.delivery_status = delay_progress
+        self.close_edit_response = close_late_response
+        try:
+            if kill_worker:
+                self.interrupt = "OriginalAudio"
+                self.poll(group(1, topic=topic), expected=-signal.SIGKILL)
+                self.assertEqual(self.job()["status"], "Pending")
+            self.poll(group(1, topic=topic))
+        finally:
+            release.set()
+        self.assertTrue(settled.wait(5))
+        self.assertEqual(late_results, [(20001, 400)])
+        (status,) = self.status_messages()
+        self.assertEqual(status["text"], "Completed.")
+        self.assertEqual(status["message_thread_id"], topic)
+        self.assertNotEqual(status["message_id"], 20001)
+        self.assertEqual(self.job()["progress_id"], status["message_id"])
+        self.assertEqual([f["message_id"] for m, f in self.wire if m == "deleteMessage"], [20001])
+        self.assertFalse(any(m == "sendMessage" and " · Elapsed " in f["text"] for m, f in self.wire))
+
+    def test_uneditable_progress_card_is_deleted_after_replacement(self):
+        self.groups()
+        topic = 73
+        self.description = "Bad Request: message can't be edited"
+        self.delivery_status = lambda m, f: 400 if m == "editMessageText" and f["text"] == "Completed." else 200
+        self.poll(group(1, topic=topic))
+        (status,) = self.status_messages()
+        self.assertEqual(status["text"], "Completed.")
+        self.assertEqual(status["message_thread_id"], topic)
+        self.assertEqual(self.job()["progress_id"], status["message_id"])
+        self.assertNotEqual(status["message_id"], 20001)
+        self.assertEqual([(m, f.get("message_id")) for m, f in self.wire
+                          if f.get("text") == "Completed." or m == "deleteMessage"],
+                         [("editMessageText", 20001), ("sendMessage", None), ("deleteMessage", 20001)])
 
     def test_owner_groups_can_be_disabled_and_require_an_owner(self):
         self.extra = f"owner_user_id={OWNER}\nallow_owner_groups=false\n"
@@ -1995,12 +2110,15 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         (old,) = self.text_messages.values()
         self.assertIn("/confirm " + self.job()["ticket"], old["text"])
         self.poll(group(2, "/cancel " + self.job()["ticket"]))
+        resumed = len(self.wire)
         self.poll(group(3, "/resume " + URL))
         (prompt,) = self.text_messages.values()
         current = self.job()["ticket"]
         self.assertIn("/confirm " + current, prompt["text"])
         self.assertNotIn(current, old["text"])
-        self.assertLess(old["message_id"], prompt["message_id"])
+        self.assertEqual(old["message_id"], prompt["message_id"])
+        self.assertFalse(any(m in ("sendMessage", "editMessageText") and f["text"] == "Queued."
+                             for m, f in self.wire[resumed:]))
         self.poll(group(4, "/confirm"), group(5, "/confirm", reply=prompt, user=24),
                   group(6, "/confirm", reply=old),
                   group(7, "/confirm", topic=91, reply=prompt),
@@ -2016,7 +2134,7 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(len(self.paid()), 1)
 
-    def test_confirm_reply_recovers_an_accepted_prompt_with_a_lost_response(self):
+    def test_confirm_reply_recovers_an_accepted_prompt_edit_with_a_lost_response(self):
         self.groups()
         topic = 73
         (self.root/"metadata-duration").write_text("10801")
@@ -2025,10 +2143,55 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         job = self.job()
         self.assertEqual(job["status"], "AwaitingConfirm")
         (prompt,) = [m for m in self.status_messages() if m["text"] == job["notice"]]
-        self.assertNotEqual(prompt["message_id"], job["progress_id"])
+        self.assertEqual(prompt["message_id"], job["progress_id"])
         self.assertFalse(self.paid())
-        self.poll(group(2, "/confirm", topic=topic, reply=prompt))
-        self.assertEqual(self.job()["status"], "Done")
+        self.poll()
+        self.assertIsNone(self.job().get("notice"))
+        self.assertEqual(list(self.status_messages()), [prompt])
+        self.assertEqual([f["message_id"] for m, f in self.wire
+                          if m == "editMessageText" and f["text"] == prompt["text"]], [prompt["message_id"]] * 2)
+
+    def test_late_approval_edit_cannot_overwrite_completion(self):
+        self.groups()
+        topic = 73
+        (self.root/"metadata-duration").write_text("10801")
+        release = threading.Event()
+        settled = threading.Event()
+        delayed = []
+        late_results = []
+
+        def delay_first_prompt(method, fields):
+            if method == "editMessageText" and "/confirm " in fields["text"] and not delayed:
+                delayed.append(fields)
+                self.assertTrue(release.wait(30))
+            return 200
+
+        def close_late_response(fields, status):
+            if delayed and fields is delayed[0]:
+                late_results.append(status)
+                settled.set()
+                return True
+            return False
+
+        self.delivery_status = delay_first_prompt
+        self.close_edit_response = close_late_response
+        try:
+            self.poll(group(1, topic=topic))
+            self.assertEqual(self.job()["status"], "AwaitingConfirm")
+            self.assertTrue(delayed)
+            self.poll()
+            (prompt,) = self.status_messages()
+            self.assertIn("/confirm " + self.job()["ticket"], prompt["text"])
+            self.assertEqual(prompt["message_id"], delayed[0]["message_id"])
+            self.poll(group(2, "/confirm", topic=topic, reply=prompt))
+        finally:
+            release.set()
+        self.assertTrue(settled.wait(5))
+        self.assertEqual(late_results, [400])
+        (completed,) = self.status_messages()
+        self.assertEqual(completed["text"], "Completed.")
+        self.assertNotEqual(completed["message_id"], prompt["message_id"])
+        self.assertEqual(completed["message_id"], self.job()["progress_id"])
         self.assertEqual(len(self.paid()), 1)
 
     def test_legacy_confirm_reply_requires_authentic_prompt_and_matching_ticket(self):
@@ -2346,7 +2509,7 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
         (self.root/"lose-audio").touch()
         rejected = []
         def unavailable(method, fields):
-            if method == "sendMessage" and "/resume" in fields["text"]:
+            if method == "editMessageText" and "/resume" in fields["text"]:
                 rejected.append(fields["text"])
                 return 503
             return 200
@@ -2360,15 +2523,21 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
         self.assertEqual(len(list(self.status_messages())), 2)
         self.assertEqual(len(self.paid()), 2)
         self.delivery_status = lambda *_: 200
+        self.drop_response = failed["notice"]
+        start = len(self.wire)
         self.poll()
         self.assertEqual(self.messages.count(failed["notice"]), 1)
         updated = next(j for j in self.jobs() if j["status"] == "Failed")
         self.assertEqual(set(rejected), {failed["notice"]})
-        self.assertNotIn((ME, failed["progress_id"]), self.text_messages)
+        self.assertEqual(updated["progress_id"], failed["progress_id"])
         self.assertEqual(self.text_messages[ME, updated["progress_id"]]["text"], failed["notice"])
         before = list(self.messages)
         self.poll()
         self.assertEqual(self.messages, before)
+        self.assertIsNone(next(j for j in self.jobs() if j["status"] == "Failed").get("notice"))
+        self.assertEqual([(m, f.get("message_id")) for m, f in self.wire[start:]
+                          if f.get("text") == failed["notice"]], [("editMessageText", failed["progress_id"])] * 2)
+        self.assertEqual(len(list(self.status_messages())), 2)
         self.assertEqual(len(self.paid()), 2)
 
     def test_consecutive_429_returns_without_final_sleep(self):

@@ -1083,7 +1083,10 @@ impl Worker<'_> {
         Ok(())
     }
     fn announce(&self, path: &Path, job: &mut Job) -> Result<()> {
-        match self.bot.card(job, "Queued.") {
+        if job.progress_id.is_some() {
+            return Ok(());
+        }
+        match self.bot.card(path, job, "Queued.") {
             Ok(()) => store::save(path, job),
             Err(err) => {
                 eprintln!("Telegram progress unavailable: {err:#}");
@@ -1103,7 +1106,7 @@ impl Worker<'_> {
             } else {
                 &msg
             };
-            match self.bot.card(job, text) {
+            match self.bot.card(path, job, text) {
                 Ok(()) => {
                     job.notice = None;
                     store::save(path, job)?;
@@ -1183,13 +1186,12 @@ impl Worker<'_> {
                 } else {
                     "Downloading episode"
                 });
-                let (result, latest) = self.progress.watch(
+                let result = self.progress.watch(
                     self.bot,
-                    (job.chat, job.reply(), job.topic),
-                    job.progress_id,
+                    &path,
+                    (job.chat, job.topic, job.progress_id),
                     || self.process(&path, &mut job),
                 );
-                job.progress_id = latest;
                 match result {
                     Ok(()) => {
                         job.status = Status::Done;
