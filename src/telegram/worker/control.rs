@@ -495,6 +495,7 @@ impl Worker<'_> {
                 if j.status == Status::Done || cmd == "/resend" {
                     if cmd == "/resend" && self.before_uploaded_asr(&j)? {
                         metadata::retry_original(&mut j);
+                        j.enable_auto_swap();
                     } else {
                         j.start_delivery();
                         j.cached_asr_only = !asr_preview;
@@ -573,7 +574,7 @@ impl Worker<'_> {
                     reply,
                 );
             }
-            Job {
+            let mut job = Job {
                 chat,
                 user,
                 url,
@@ -599,7 +600,9 @@ impl Worker<'_> {
                     .take(80)
                     .collect(),
                 ..Job::default()
-            }
+            };
+            job.enable_auto_swap();
+            job
         };
         if !can_queue(cfg, &jobs, job.user, owner) {
             let hint = if job.upload.is_some() {
@@ -736,6 +739,10 @@ impl Delivery<'_, '_> {
 }
 impl StageEvents for Delivery<'_, '_> {
     fn casting(&mut self, baseline: Option<crate::edition::Baseline>) -> Result<()> {
+        let pin = baseline.as_ref().filter(|_| self.job.auto_swap_enabled);
+        if self.job.auto_swap.as_ref().map(|swap| &swap.baseline) != pin {
+            self.job.auto_swap = pin.cloned().map(super::swap::AutoSwap::new);
+        }
         self.job.casting = baseline;
         store::save(self.path, self.job)
     }
@@ -821,7 +828,12 @@ impl StageEvents for Delivery<'_, '_> {
             &self.worker.root.join("episodes").join(ep),
             (&format!("{ep} {rev}"), Some(&title)),
             (kind, file, translation),
-        )
+        )?;
+        if kind == Artifact::Speech && !self.job.verify_edge {
+            self.worker
+                .deliver_auto_swap(self.path, self.job, self.episode_dir)?;
+        }
+        Ok(())
     }
     fn preflight(&mut self, ep: &str, rev: &str, duration: f64, remaining_secs: f64) -> Result<()> {
         self.duration = duration;

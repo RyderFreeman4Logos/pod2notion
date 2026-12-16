@@ -328,7 +328,8 @@ if tool == "elevenlabs":
         reply(dict(words=words, text="".join(w["text"] for w in words)))
     if (root / "short").exists():
         lines = ["first line", "second line", "third line"]
-        words = [dict(text=line, start=i*4,end=i*4+3,speaker_id=f"speaker_{i%2}")
+        count = 1 if (root / "short-one-speaker").exists() else 2
+        words = [dict(text=line, start=i*4,end=i*4+3,speaker_id=f"speaker_{i%count}")
                  for i,line in enumerate(lines)]
         reply(dict(text="".join(lines),words=words))
     if (root / "audio-events").exists():

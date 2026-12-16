@@ -103,6 +103,7 @@ class TelegramFixture(unittest.TestCase):
         if MODE == "local":
             self.env.update(NO_PROXY="", no_proxy="", http_proxy="http://127.0.0.1:1")
         (self.root/"short").touch()
+        (self.root/"short-one-speaker").touch()
         for ext, rate in [("input.m4a", "128k"), ("tts.mp3", "48k")]:
             subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
                             "anoisesrc=sample_rate=44100:duration=4:seed=9",
@@ -587,7 +588,8 @@ class Delivery(TelegramFixture):
         self.poll(update(1, message_id=1001))
         original = self.job()
         self.assertEqual(original["status"], "Done")
-        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        preset = ["OriginalAudio", "Transcript", "Translation", "Speech", "Speech"]
+        self.assertEqual([row[0] for row in self.media], preset)
         completion = self.text_messages[ME, original["progress_id"]]
         ep, = (self.data / "episodes").iterdir()
         scoped = self.dubbing_scope(ME)
@@ -607,12 +609,12 @@ class Delivery(TelegramFixture):
         wrong_chat = re.search(r"Telegram dubbing approval ([0-9a-f]{64})", other.stderr)[1]
         before = self.calls()
         self.poll(request(2, "dub", {**completion, "forward_origin": {"type": "user"}}))
-        self.assertEqual(len(self.media), 4)
+        self.assertEqual(len(self.media), len(preset))
         self.poll(request(3, "dub", completion, wrong_chat))
-        self.assertEqual(len(self.media), 4)
+        self.assertEqual(len(self.media), len(preset))
         self.assertIn("No matching dubbing approval", self.messages[-1])
         self.poll(request(4, "dub", completion))
-        self.assertEqual([row[0] for row in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech", "DubbedSpeech"])
+        self.assertEqual([row[0] for row in self.media], preset + ["DubbedSpeech"])
         self.assertIn("zh ", self.media[-1][1])
         self.assertIn("中文 AI 合成配音", self.media[-1][1])
         self.assertTrue(any(re.search(r"\.zh\.synthetic-dub-[a-f0-9]{12}\.hymt\.mp3$", name)
@@ -622,10 +624,10 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.calls(), before)
         self.assertEqual(len(list((self.state / "jobs").glob("*.json"))), 2)
         self.poll(request(5, "dub", completion))
-        self.assertEqual(len(self.media), 5)
+        self.assertEqual(len(self.media), len(preset) + 1)
         self.poll(request(6, "resend_dub", completion))
         self.assertEqual(self.media[-1][0], "DubbedSpeech")
-        self.assertEqual(len(self.media), 6)
+        self.assertEqual(len(self.media), len(preset) + 2)
         self.assertIsInstance(self.media[-1][2], str)
         self.assertEqual([f for m, f in self.wire if m == "sendAudio"][-1]["title"], dub_title)
         self.assertEqual(self.calls(), before)
@@ -1010,6 +1012,7 @@ class Delivery(TelegramFixture):
         return topic, attach
 
     def test_uploaded_audio_resend_before_asr_uses_normal_cost_gates(self):
+        (self.root/"short-one-speaker").unlink()
         topic, attach = self.original_audio_fixture()
         self.drop_response = "Episode description ("
         self.poll(attach(1))
@@ -1024,6 +1027,11 @@ class Delivery(TelegramFixture):
         self.assertFalse(self.ledger())
         self.assertFalse(self.media)
         gets = list(self.file_gets)
+        # Reopen a job saved before automatic voice swapping existed.
+        legacy = self.job()
+        legacy.pop("auto_swap_enabled", None)
+        (path,) = (self.state/"jobs").glob("*.json")
+        path.write_text(json.dumps(legacy))
 
         self.extra += "confirm_over_secs=1\n"
         self.poll(attach(2, "/resend"))
@@ -1044,7 +1052,8 @@ class Delivery(TelegramFixture):
         self.assertEqual(len(self.paid()), 1)
         self.assertEqual(sum(map(len, self.ledger().values())), 1)
         self.assertEqual([kind for kind, *_ in self.media],
-                         ["audio", "document", "document", "audio"])
+                         ["audio", "document", "document", "audio", "audio"])
+        self.assertIn("已交换音色", self.media[-1][1])
 
     def test_uploaded_audio_resend_preserves_unknown_asr_request(self):
         _, attach = self.original_audio_fixture()
@@ -1062,6 +1071,39 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.ledger(), ledger)
         self.assertEqual(len(self.paid()), 1)
         self.assertEqual([kind for kind, *_ in self.media], ["audio"])
+
+    def test_two_speaker_upload_can_resume_and_resend_both_versions(self):
+        (self.root/"short-one-speaker").unlink()
+        topic, attach = self.original_audio_fixture()
+        self.delivery_status = lambda method, fields: (
+            403 if method == "sendAudio" and "已交换音色" in fields["caption"].decode() else 200
+        )
+        self.poll(attach(1))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.job()["stage"], "swapped audio upload")
+        self.assertIn("Repost the original audio with /resume", self.messages[-1])
+        self.assertEqual([row[0] for row in self.media], ["audio", "document", "document", "audio"])
+        original = next(m for m in self.audio_messages.values() if " 中文配音 " in m["caption"])
+        self.poll(group(2, "/swapvoices", topic=topic, reply=original))
+        self.assertIn("Repost the original audio with /resume", self.messages[-1])
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(len(self.media), 4)
+        gets = list(self.file_gets)
+        before = self.calls()
+        self.delivery_status = lambda *_: 200
+        self.poll(attach(3, "/resume"))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.file_gets, gets)
+        self.assertEqual([row[0] for row in self.media],
+                         ["audio", "document", "document", "audio", "audio"])
+        self.assertIn("已交换音色", self.media[-1][1])
+        self.assertTrue(all(m["message_thread_id"] == topic for m in self.audio_messages.values()))
+        self.poll(attach(4, "/resend"))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(len(self.media), 10)
+        self.assertTrue(all(isinstance(row[2], str) for row in self.media[5:]))
+        self.assertFalse(any(row[0] in ("elevenlabs", "hymt", "md2audio")
+                             for row in self.calls()[len(before):]))
 
     def test_multichannel_approval_and_ledger_use_both_tracks(self):
         self.groups('confirm_over_secs=1\nasr_usd_per_hour=3600\ndaily_budget_usd=20\n')
@@ -1083,77 +1125,213 @@ class Delivery(TelegramFixture):
         self.assertAlmostEqual(sum(sum(day.values()) for day in self.ledger().values()),
                                waiting["quoted_usd"], places=5)
 
-    def test_swap_uses_pinned_casting_for_split_replies_after_source_cleanup(self):
+    def test_auto_swap_resumes_split_uploads_with_the_original_casting(self):
+        (self.root/"short-one-speaker").unlink()
         self.groups('voices=["zh-CN-YunyangNeural","TW_zh-TW-HsiaoChenNeural"]\n')
         self.top = "retain_audio=false\n"
         self.cap = 14000
         topic = 97
-        self.poll(group(1, topic=topic))
-        self.assertEqual(self.job()["status"], "Done")
-        self.assertFalse(list((self.data/"episodes").glob("*/download/*.m4a")))
-        replies = [m for m in self.audio_messages.values() if any(label in m["caption"] for label in (" Speech ", " 中文配音 "))]
-        self.assertGreater(len(replies), 1)
-        self.assertEqual(len(self.job()["cast_messages"]), len(replies))
-        tts = [row for row in self.calls() if row[0] == "md2audio"]
-        (baseline,) = tts
         source = self.root/"tts.mp3"
         alternate = self.root/"alternate.mp3"
         subprocess.run(["ffmpeg", "-v", "error", "-i", source, "-af", "volume=0.6",
                         "-c:a", "libmp3lame", "-b:a", "48k", alternate], check=True)
-        alternate.replace(source)
-        self.groups('language="en"\nsingle_voice=true\n')
-        self.poll(group(2, "/swapvoices@FixtureBot", user=99, topic=topic, reply=replies[0]),
-                  group(3, "/swapvoices", topic=topic+1, reply=replies[0]),
-                  group(4, "/swapvoices", topic=topic, reply=dict(replies[0], forward_origin={})))
-        self.assertEqual(len(self.jobs()), 1)
-        before = self.calls()
         cache = self.root / ".cache/pod2notion/telegram/unsplit"
         preserved = []
+        rejected_oversize = []
 
         def reject_second(method, fields):
             if method == "sendAudio":
                 caption = fields["caption"].decode()
-                if "Swapped voices" in caption or "已交换音色" in caption:
+                if "已交换音色" in caption:
+                    if not rejected_oversize:
+                        rejected_oversize.append(caption)
+                        return 413
                     if " (1/" in caption:
                         preserved.extend(cache.glob("*/*swapped*.mp3"))
                     if " (2/" in caption:
                         return 403
+                elif " 中文配音 " in caption and alternate.exists():
+                    alternate.replace(source)
             return 200
 
         self.delivery_status = reject_second
-        start = len(self.wire)
-        self.poll(group(5, "/swapvoices@FixtureBot", topic=topic, reply=replies[-1]))
-        self.assertCountEqual([j["status"] for j in self.jobs()], ["Done", "Failed"])
-        swap_card = next(j["progress_id"] for j in self.jobs() if j.get("swap"))
+        self.poll(group(1, topic=topic))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.job()["stage"], "swapped audio upload")
+        self.assertTrue(self.job()["auto_swap"]["smaller"])
+        self.assertNotIn("Speech", self.job()["smaller"])
+        swap_card = self.job()["progress_id"]
+        self.assertIn("/resume URL", self.text_messages[GROUP, swap_card]["text"])
         self.assertEqual(len(preserved), 1)
         self.assertEqual(preserved[0].read_bytes(), source.read_bytes())
+
+        def original_parts():
+            return [m for m in self.audio_messages.values()
+                    if " 中文配音 " in m["caption"] and "已交换音色" not in m["caption"]]
+
+        replies = original_parts()
+        self.assertGreater(len(replies), 1)
+        self.assertEqual(len(self.job()["cast_messages"]), len(replies))
+        self.groups('language="en"\nsingle_voice=true\n')
+        before = len(self.wire)
+        self.poll(group(2, "/swapvoices@FixtureBot", user=99, topic=topic, reply=replies[0]),
+                  group(3, "/swapvoices", topic=topic+1, reply=replies[0]),
+                  group(4, "/swapvoices", topic=topic, reply=dict(replies[0], forward_origin={})))
+        self.assertFalse(any(m == "sendMessage" for m, _ in self.wire[before:]))
+        self.poll(group(5, "/swapvoices", topic=topic, reply=replies[-1]))
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.messages[-1], "Send /resume URL to continue the alternate audio.")
+
         self.delivery_status = lambda *_: 200
-        self.poll(group(6, "/swapvoices", topic=topic, reply=replies[0]))
-        self.assertTrue(all(j["status"] == "Done" for j in self.jobs()))
-        self.assertEqual([f["text"] for m, f in self.wire[start:] if m == "sendMessage"], ["Queued."])
-        self.assertEqual({f["message_id"] for m, f in self.wire[start:] if m == "editMessageText"}, {swap_card})
+        self.poll(group(6, "/resume " + URL, topic=topic))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(original_parts(), replies)
+        self.assertFalse(list((self.data/"episodes").glob("*/download/*.m4a")))
+        self.assertEqual([f["text"] for m, f in self.wire if m == "sendMessage" and f["text"] == "Queued."], ["Queued."])
+        self.assertEqual({f["message_id"] for m, f in self.wire if m == "editMessageText"}, {swap_card})
         files = [name for name in self.upload_names if ".swapped." in name]
         self.assertGreater(len(files), 1)
-        self.assertEqual(len(set(files)), len(files) - 1)  # The rejected second part was retried once.
         sent = [m["caption"] for m in self.audio_messages.values() if any(label in m["caption"] for label in ("Swapped voices", "已交换音色"))]
         self.assertEqual(len(sent), len(set(sent)))
-        self.assertEqual(len(sent), len(set(files)))
+        self.assertEqual(len(files), len(sent) + 2)  # The 413 and failed second part are the only extra attempts.
         self.assertTrue(all(re.search(r"\.swapped\.part\d+-of-\d+\.hymt\.mp3$", name) for name in files))
         swapped_titles = [f["title"].decode() for m, f in self.wire
                           if m == "sendAudio" and ".swapped" in f.get("title", b"").decode()]
         self.assertTrue(all(".swapped.part" in title for title in swapped_titles))
         self.assertEqual(len(swapped_titles), len(files))
-        swaps = [row for row in self.calls()[len(before):] if row[0] != "ffprobe"]
-        (synthesis,) = swaps
-        self.assertEqual(synthesis[0], "md2audio")
+        baseline, synthesis = [row for row in self.calls() if row[0] == "md2audio"]
         voices = Path(synthesis[synthesis.index("--speaker-config") + 1]).read_text()
         self.assertIn('[speakers.Voice1]\nvoice = "zh-TW-HsiaoChenNeural"', voices)
         self.assertIn('[speakers.Voice2]\nvoice = "zh-CN-YunyangNeural"', voices)
         self.assertEqual(Path(baseline[-1]).read_bytes(), Path(synthesis[-1]).read_bytes())
         completion = next(m for m in self.status_messages() if m["text"] == "Completed.")
         self.poll(group(7, "/swapvoices", topic=topic, reply=completion))
-        self.assertEqual(len(self.jobs()), 2)
+        self.assertEqual(len(self.jobs()), 1)
         self.assertTrue(any("already been delivered" in m for m in self.messages))
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_two_speakers_get_both_versions_before_notion_publication(self):
+        (self.root/"short-one-speaker").unlink()
+        self.extra = f'notion_parent="page:{"1"*32}"\n'
+        (self.root/"pages").write_text(json.dumps({"1"*32: {"id":"1"*32}}))
+        publisher = self.bin/"ntn"
+        target = publisher.readlink()
+        publisher.unlink()
+        self.poll(update(1))
+        self.assertEqual(self.job()["stage"], "publication")
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual([row[0] for row in self.media],
+                         ["OriginalAudio", "Transcript", "Translation", "Speech", "Speech"])
+        self.assertTrue(self.media[-1][1].endswith("已交换音色"))
+        publisher.symlink_to(target)
+        before = list(self.media)
+        self.poll(update(2, "/resume " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.media, before)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(sum(row[0] == "md2audio" for row in self.calls()), 2)
+
+    def test_manual_request_waits_for_the_original_audio_delivery(self):
+        (self.root/"short-one-speaker").unlink()
+        self.groups()
+        self.cap = 14000
+        topic = 97
+        self.delivery_status = lambda method, fields: (
+            403 if method == "sendAudio" and " 中文配音 (2/" in fields["caption"].decode() else 200
+        )
+        self.poll(group(1, topic=topic))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.job()["stage"], "Speech upload")
+        self.assertFalse(any("已交换音色" in row[1] for row in self.media))
+        reply = next(m for m in self.audio_messages.values() if " 中文配音 (1/" in m["caption"])
+        self.poll(group(2, "/swapvoices", topic=topic, reply=reply))
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.messages[-1], "Send /resume URL to continue the alternate audio.")
+        self.assertFalse(any("已交换音色" in row[1] for row in self.media))
+
+        self.delivery_status = lambda *_: 200
+        self.poll(group(3, "/resume " + URL, topic=topic))
+        self.assertEqual(self.job()["status"], "Done")
+        versions = [row[1] for row in self.media if " 中文配音 " in row[1]]
+        first_swap = next(i for i, line in enumerate(versions) if "已交换音色" in line)
+        self.assertGreater(first_swap, 1)
+        self.assertTrue(all("已交换音色" in line for line in versions[first_swap:]))
+        self.assertEqual(len(versions), len(set(versions)))
+        self.assertEqual(sum(row[0] == "md2audio" for row in self.calls()), 2)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_original_topic_already_has_the_alternate_after_a_resend_elsewhere(self):
+        (self.root/"short-one-speaker").unlink()
+        self.groups()
+        topic = 97
+        self.poll(group(1, topic=topic))
+        old = next(m for m in self.audio_messages.values()
+                   if " 中文配音 " in m["caption"] and "已交换音色" not in m["caption"])
+        self.poll(group(2, "/resend " + URL, topic=topic+1))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.job()["topic"], topic+1)
+        before = list(self.media)
+        self.poll(group(3, "/swapvoices", topic=topic, reply=old))
+        self.assertEqual(len(self.jobs()), 1)
+        self.assertEqual(self.media, before)
+        self.assertEqual(self.messages[-1], "Swapped audio has already been delivered in this topic.")
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_manual_swap_can_still_deliver_audio_for_an_older_job(self):
+        (self.root/"short-one-speaker").unlink()
+        self.groups('voices=["zh-CN-YunyangNeural","TW_zh-TW-HsiaoChenNeural"]\n')
+        self.top = "retain_audio=false\n"
+        self.cap = 14000
+        topic = 97
+        self.poll(group(1, topic=topic))
+        job = self.job()
+        self.assertEqual(job["status"], "Done")
+        self.assertFalse(list((self.data/"episodes").glob("*/download/*.m4a")))
+        # Model a pre-automation deployment with its original receipts and no synthesized alternate.
+        (episode,) = (self.data/"episodes").iterdir()
+        (swapped_cache,) = episode.glob("r*/translations/*/t*/swapped")
+        shutil.rmtree(swapped_cache)
+        shutil.rmtree(episode/"delivery/swapped")
+        del job["auto_swap"]
+        job.pop("auto_swap_enabled", None)
+        job.update(status="Failed", stage="publication")
+        job["sent"] = [receipt for receipt in job["sent"] if ".swapped." not in receipt["filename"]]
+        for receipt in job["cast_messages"]:
+            receipt.pop("alternate_delivered", None)
+        (path,) = (self.state/"jobs").glob("*.json")
+        path.write_text(json.dumps(job))
+        reply = next(m for m in self.audio_messages.values()
+                     if " 中文配音 " in m["caption"] and "已交换音色" not in m["caption"])
+        before = len(self.media)
+        calls = self.calls()
+        self.groups('language="en"\nsingle_voice=true\n')
+        self.delivery_status = lambda method, fields: (
+            403 if method == "sendAudio" and " (2/" in fields["caption"].decode() else 200
+        )
+        self.poll(group(2, "/swapvoices", topic=topic, reply=reply))
+        self.assertEqual([j["status"] for j in self.jobs()], ["Failed", "Failed"])
+        self.assertEqual(len(self.media), before + 1)
+        synthesis, = [row for row in self.calls()[len(calls):] if row[0] == "md2audio"]
+        voices = Path(synthesis[synthesis.index("--speaker-config") + 1]).read_text()
+        self.assertIn('[speakers.Voice1]\nvoice = "zh-TW-HsiaoChenNeural"', voices)
+        self.assertIn('[speakers.Voice2]\nvoice = "zh-CN-YunyangNeural"', voices)
+        after_synthesis = self.calls()
+        self.delivery_status = lambda *_: 200
+        self.poll(group(3, "/swapvoices", topic=topic, reply=reply))
+        self.assertCountEqual([j["status"] for j in self.jobs()], ["Failed", "Done"])
+        captions = [row[1] for row in self.media[before:]]
+        self.assertGreater(len(captions), 1)
+        self.assertTrue(all("已交换音色" in caption for caption in captions))
+        self.assertEqual(len(captions), len(set(captions)))
+        self.assertFalse(any(row[0] in ("elevenlabs", "hymt", "md2audio")
+                             for row in self.calls()[len(after_synthesis):]))
+        after_manual = list(self.media)
+        self.poll(group(4, "/resume " + URL, topic=topic))
+        self.assertTrue(all(j["status"] == "Done" for j in self.jobs()))
+        self.assertEqual(self.media, after_manual)
+        self.poll(group(5, "/resend " + URL, topic=topic))
+        self.assertTrue(all(j["status"] == "Done" for j in self.jobs()))
+        self.assertTrue(any("已交换音色" in row[1] for row in self.media[len(after_manual):]))
         self.assertEqual(len(self.paid()), 1)
 
     def test_episode_metadata_receipts_recover_and_resend_full_text(self):
@@ -1483,6 +1661,7 @@ class Delivery(TelegramFixture):
     def test_provider_pool_is_validated_and_pinned_across_resumes_and_swap(self):
         import tomllib
 
+        (self.root/"short-one-speaker").unlink()
         provider = self.root / "provider.toml"
         preset = ("schema_version=2\n[providers.hq]\nprofile='preset'\n"
                   "base_url='http://127.0.0.1:1'\nmodel='synthetic-model'\nmodel_revision='fixture-v1'\n")
@@ -1520,12 +1699,13 @@ class Delivery(TelegramFixture):
         self.poll(update(4, "/resume " + URL, message_id=1004))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(len(self.paid()), 1)
-        self.assertEqual(len(synths()), 2)
+        self.assertEqual(len(synths()), 3)
         self.assertEqual(self.job()["casting"]["qualified"]["bindings"][1]["voice"], "local-guest")
         reply = next(m for m in self.audio_messages.values() if " 中文配音 " in m["caption"])
         request = update(5, "/swapvoices", message_id=1005)
         request["message"]["reply_to_message"] = reply
         self.poll(request)
+        self.assertEqual(len(synths()), 3)
         swapped = synths()[-1]
         swapped_config = tomllib.loads(Path(swapped[swapped.index("--speaker-config") + 1]).read_text())
         self.assertEqual(swapped_config["speakers"]["Voice1"], first["speakers"]["Voice2"])

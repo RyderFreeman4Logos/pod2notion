@@ -398,7 +398,9 @@ Run `pod2notion "$url" --translate zh --audio --swap-voices` to export an MP3 wi
 
 ## Telegram transport
 
-For an episode with two verified anonymous speakers and distinct voices, reply to a translated audio attachment, any of its parts, or the bot's completion message with `/swapvoices`. In groups you can address `/swapvoices@YourBot`. The bot uses the voices assigned to that delivery and sends only the alternate audio. Reply again to the original attachment to continue a failed send. Audio sent before casting receipts were introduced can be swapped from the CLI, or after a new Telegram delivery.
+When a Telegram episode has exactly two verified anonymous speakers with distinct preset voices, the bot sends the translated audio in both assignments. It sends the initial assignment first and labels the second as “Swapped voices” or “已交换音色”. Both share the same job status and translated transcript. The alternate reuses the verified translation and saved casting. If it fails, use `/resume URL` or repost the original upload with `/resume` to continue the same delivery.
+
+For an older eligible delivery, reply to the translated audio, any of its parts, or the bot's completion message with `/swapvoices`. In groups you can address `/swapvoices@YourBot`. The bot sends the alternate audio using the voices pinned to that delivery. Reply again to resume a failed manual swap. A job created before automatic swapping keeps its original delivery behavior on `/resume`. A fresh delivery with `/resend` uses automatic swapping. Audio sent before casting receipts were introduced can be swapped from the CLI, or after a new Telegram delivery.
 
 For Chinese two-person translated podcasts, the maintainer recommends Taiwanese Mandarin female `zh-TW-HsiaoChenNeural` for the host/interviewer and mainland Mandarin male `zh-CN-YunyangNeural` for the guest/interviewee. Operators may select this pair using the existing configuration (optional; not a new default):
 
@@ -409,7 +411,7 @@ voices = ["zh-CN-YunyangNeural", "zh-TW-HsiaoChenNeural"]
 single_voice = false
 ```
 
-The pool order does not identify either role. Listen to the delivered edition and use `/swapvoices` as described above if the two assigned voices are reversed. The alternate reuses the delivered casting and cached translation, preserves the original edition, and never requests paid ASR. Retrying the same swap resumes the same alternate, rather than toggling the voices again.
+Listen to either version to choose which voice assignment fits the host and guest. Both versions use the same transcription and translation.
 
 After admission and any required cost confirmation, the bot sends the full cached title and description before the episode attachments. Long metadata arrives in numbered text messages in the request's topic. If Telegram would rewrite a character, the bot labels the affected field and uses reversible `\u{...}` escapes and `\\` for a literal backslash. Confirmed metadata is skipped on `/resume URL`. If the response was lost and the text arrived, reply to that metadata message with `/resume URL` to record the delivery. The bot sends the translated title and description before the translated transcript, using the configured translation language. These messages use the same delivery receipts.
 
