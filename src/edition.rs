@@ -1301,9 +1301,20 @@ pub(crate) fn swap_saved(
 ) -> Result<(PathBuf, String)> {
     let ep = crate::episode(root, id)?;
     let _lock = lock(&ep)?;
+    swap_saved_locked(&ep, id, lang, selected, pin, dest)
+}
+
+pub(crate) fn swap_saved_locked(
+    ep: &Path,
+    id: &str,
+    lang: Language,
+    selected: &[String],
+    pin: Option<&Baseline>,
+    dest: &Path,
+) -> Result<(PathBuf, String)> {
     let revision = match pin {
         Some(pin) => pin.revision,
-        None => crate::revision(&ep)?,
+        None => crate::revision(ep)?,
     };
     let rev_name = format!("r{revision}");
     let rev = ep.join(&rev_name);

@@ -113,6 +113,10 @@ struct Job {
     cast_messages: Vec<swap::CastMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     swap: Option<crate::edition::Baseline>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    auto_swap_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auto_swap: Option<swap::AutoSwap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dub: Option<dubbing::Delivery>,
     smaller: Vec<Artifact>,
@@ -321,11 +325,26 @@ impl Job {
 
     fn start_delivery(&mut self) {
         self.smaller.clear();
+        self.enable_auto_swap();
         self.metadata = None;
         self.translated_metadata = None;
         for part in &mut self.sent {
             part.delivered = false;
         }
+    }
+
+    fn enable_auto_swap(&mut self) {
+        self.auto_swap_enabled = self.document.is_none()
+            && self.dub.is_none()
+            && !self.no_preset
+            && !self.asr_preview
+            && !self.verify_edge;
+        self.auto_swap = self
+            .casting
+            .as_ref()
+            .filter(|_| self.auto_swap_enabled)
+            .cloned()
+            .map(swap::AutoSwap::new);
     }
 
     fn reply(&self) -> Option<i64> {
@@ -656,9 +675,14 @@ impl Worker<'_> {
         (kind, file, translation): (Artifact, &Path, Option<&str>),
     ) -> Result<()> {
         let cfg = &self.cfg.telegram;
-        job.stage = format!("{kind:?} upload");
-        self.progress
-            .set(format!("Preparing {kind:?} for delivery"));
+        let swapped = translation.is_some_and(|label| label.ends_with(".swapped"));
+        let name = if swapped {
+            "swapped audio".to_owned()
+        } else {
+            format!("{kind:?}")
+        };
+        job.stage = format!("{name} upload");
+        self.progress.set(format!("Preparing {name} for delivery"));
         store::save(path, job)?;
         check_space(self.root, cfg)?;
         let file = file.canonicalize()?;
@@ -670,14 +694,17 @@ impl Worker<'_> {
             kind,
             Artifact::OriginalAudio | Artifact::Speech | Artifact::DubbedSpeech
         );
-        let swapped = job.swap.is_some();
         let lang = match &job.dub {
             Some(pin) => self.dubbing_language(job, pin)?,
             None => job.translation_language(cfg.language),
         };
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
-            let smaller = job.smaller.contains(&kind);
+            let smaller = job
+                .auto_swap
+                .as_ref()
+                .filter(|_| swapped)
+                .map_or_else(|| job.smaller.contains(&kind), |swap| swap.smaller);
             let budget = if smaller { reduced } else { self.bot.budget };
             let parts = if is_audio {
                 audio::prepare(
@@ -774,7 +801,7 @@ impl Worker<'_> {
                     "casting receipt limit reached"
                 );
                 self.progress
-                    .set(format!("Sending {kind:?} ({}/{})", index + 1, parts.len()));
+                    .set(format!("Sending {name} ({}/{})", index + 1, parts.len()));
                 let ext = part
                     .extension()
                     .and_then(|s| s.to_str())
@@ -847,7 +874,11 @@ impl Worker<'_> {
                             && reduced > 0
                             && index == 0 =>
                     {
-                        job.smaller.push(kind);
+                        if let Some(swap) = job.auto_swap.as_mut().filter(|_| swapped) {
+                            swap.smaller = true;
+                        } else {
+                            job.smaller.push(kind);
+                        }
                         store::save(path, job)?;
                         resize = true;
                         break;
@@ -860,7 +891,7 @@ impl Worker<'_> {
             }
         }
         job.stage = match kind {
-            _ if swapped => "completion",
+            _ if job.swap.is_some() => "completion",
             _ if job.document.is_some() => "document processing",
             Artifact::OriginalAudio => "ASR",
             Artifact::Transcript => "translation",
@@ -1009,10 +1040,10 @@ impl Worker<'_> {
         if publish {
             notice.push_str(&format!("\n{out}"));
         }
-        job.notice = Some(notice);
         if self.cfg.retain_audio == Some(false) {
             job.cleanup_episode = Some(id);
         }
+        job.notice = Some(notice);
         Ok(())
     }
     fn resume_edge_verification(&self, path: &Path, job: &mut Job, saved: &Path) -> Result<()> {
@@ -1244,6 +1275,12 @@ impl Worker<'_> {
                             "Check the operator log, then repost the document with the same caption to retry.".into()
                         } else if let Some(limit) = e.downcast_ref::<uploads::DownloadLimit>() {
                             limit.to_string().into()
+                        } else if job.stage.starts_with("swapped ") && job.swap.is_none() {
+                            if job.upload.is_some() {
+                                "The original voices were delivered. Repost the original audio with /resume to retry the alternate audio.".into()
+                            } else {
+                                "The original voices were delivered. Send /resume URL to retry the alternate audio.".into()
+                            }
                         } else if job.upload.is_some() && metadata::pending(&job) {
                             uploads::METADATA_RECOVERY.into()
                         } else if job.upload.is_some() {

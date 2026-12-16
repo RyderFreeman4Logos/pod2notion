@@ -12,10 +12,29 @@ use serde_json::Value;
 use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct AutoSwap {
+    pub(super) baseline: Baseline,
+    delivered: bool,
+    pub(super) smaller: bool,
+}
+
+impl AutoSwap {
+    pub(super) fn new(baseline: Baseline) -> Self {
+        Self {
+            baseline,
+            delivered: false,
+            smaller: false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 pub(super) struct CastMessage {
     id: i64,
     topic: Option<i64>,
     baseline: Baseline,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alternate_delivered: bool,
 }
 
 impl CastMessage {
@@ -24,6 +43,7 @@ impl CastMessage {
             id,
             topic,
             baseline,
+            alternate_delivered: false,
         }
     }
 }
@@ -83,6 +103,27 @@ impl Worker<'_> {
         let Some((original, pin)) = target else {
             return Ok(());
         };
+        let current = original
+            .auto_swap
+            .as_ref()
+            .filter(|s| original.topic == thread && &s.baseline == pin);
+        let delivered = current.is_some_and(|swap| swap.delivered)
+            || original
+                .cast_messages
+                .iter()
+                .any(|r| r.topic == thread && &r.baseline == pin && r.alternate_delivered);
+        if delivered || current.is_some() {
+            let message = if delivered {
+                "Swapped audio has already been delivered in this topic."
+            } else if original.upload.is_some() {
+                "Repost the original audio with /resume to continue the alternate audio."
+            } else {
+                "Send /resume URL to continue the alternate audio."
+            };
+            self.bot
+                .send_text(chat, message, Some(request_id), thread)?;
+            return Ok(());
+        }
         let fingerprint = store::hash(&serde_json::to_vec(pin)?);
         let path = self.job_path(
             chat,
@@ -150,33 +191,68 @@ impl Worker<'_> {
     }
 
     pub(super) fn process_swap(&self, path: &Path, job: &mut Job, pin: &Baseline) -> Result<()> {
-        job.stage = "swapped TTS".into();
-        self.progress.set("Synthesizing swapped voices");
-        store::save(path, job)?;
-        check_space(self.root, &self.cfg.telegram)?;
+        self.begin_swap(path, job)?;
         let ep = crate::episode(self.root, &pin.episode)?.canonicalize()?;
         ensure!(
             ep.starts_with(self.root.join("episodes")),
             "episode outside data directory"
         );
+        let _lock = store::lock(&ep)?;
+        self.deliver_swap_locked(path, job, &ep, pin)?;
+        job.notice = Some("Swapped voices delivered.".into());
+        Ok(())
+    }
+
+    // The ordinary delivery callback already holds the episode lock.
+    pub(super) fn deliver_auto_swap(&self, path: &Path, job: &mut Job, ep: &Path) -> Result<()> {
+        let Some(swap) = job.auto_swap.as_ref().filter(|s| !s.delivered) else {
+            return Ok(());
+        };
+        let pin = swap.baseline.clone();
+        self.begin_swap(path, job)?;
+        self.deliver_swap_locked(path, job, ep, &pin)?;
+        job.auto_swap
+            .as_mut()
+            .expect("automatic swap is saved")
+            .delivered = true;
+        for receipt in &mut job.cast_messages {
+            if receipt.topic == job.topic && receipt.baseline == pin {
+                receipt.alternate_delivered = true;
+            }
+        }
+        store::save(path, job)
+    }
+
+    fn begin_swap(&self, path: &Path, job: &mut Job) -> Result<()> {
+        job.stage = "swapped TTS".into();
+        self.progress.set("Synthesizing swapped voices");
+        store::save(path, job)
+    }
+
+    fn deliver_swap_locked(
+        &self,
+        path: &Path,
+        job: &mut Job,
+        ep: &Path,
+        pin: &Baseline,
+    ) -> Result<()> {
+        check_space(self.root, &self.cfg.telegram)?;
         let dest = ep
             .join("delivery/swapped")
             .join(store::hash(&serde_json::to_vec(pin)?));
         let (result, label) =
-            edition::swap_saved(self.root, &pin.episode, pin.language, &[], Some(pin), &dest)?;
+            edition::swap_saved_locked(ep, &pin.episode, pin.language, &[], Some(pin), &dest)?;
         let meta = store::read(&ep.join("metadata.json"))?;
-        let title = self.deliver_metadata(job, path, &meta, Some((&ep, pin.language)))?;
+        let title = self.deliver_metadata(job, path, &meta, Some((ep, pin.language)))?;
         self.deliver(
             job,
             path,
-            &ep,
+            ep,
             (
                 &format!("{} r{}/t{}", pin.episode, pin.revision, pin.generation),
                 Some(&title),
             ),
             (Artifact::Speech, &result, Some(&label)),
-        )?;
-        job.notice = Some("Swapped voices delivered.".into());
-        Ok(())
+        )
     }
 }
