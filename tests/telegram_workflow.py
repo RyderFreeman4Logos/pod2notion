@@ -2897,6 +2897,114 @@ class Documents(TelegramFixture):
                 elif chat == GROUP:
                     self.assertIn(b"Translation (en)", sent[0][2])
 
+    def large_transfer(self):
+        self.cap = 50_000_000
+        helper = self.bin/"transfer"
+        helper.write_text(f"""#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+assert len(sys.argv) == 1
+assert not {{"POD2NOTION_TELEGRAM_TOKEN", "ELEVENLABS_API_KEY"}}.intersection(os.environ)
+req = json.load(sys.stdin)
+token = req.pop("bot_token")
+assert token == {TOKEN!r}
+with Path(__file__).with_suffix(".log").open("a") as log:
+    print(json.dumps(req), file=log)
+size = req["expected_size"]
+if req["action"] == "download":
+    assert size == 20_000_001
+    if req["file_unique_id"] == "short":
+        sys.stdout.buffer.write(b"short")
+    else:
+        sys.stdout.buffer.write(b"x" * size)
+        if req["file_unique_id"] == "failed":
+            sys.exit(token)  # Failure diagnostics must not reach logs or the chat.
+else:
+    assert req["action"] == "send_document"
+    assert Path(req["path"]).stat().st_size == size
+    print(json.dumps(dict(chat_id=req["chat_id"], thread_id=req["thread_id"],
+                          message_id=30001, size=size)))
+""")
+        helper.chmod(0o700)
+        self.doc_config("max_document_bytes=2000000000\n",
+                        f"large_file_transfer='{helper}'\nmax_audio_input_bytes=2000000000\n")
+        (self.root/"file-limit").write_text("2000000000")
+        (self.bin/"anydoc").symlink_to(self.doc_tools)
+        return helper.with_suffix(".log")
+
+    def test_large_transfer_requires_trusted_helper_and_cloud_mode(self):
+        log = self.large_transfer()
+        helper = self.bin/"transfer"
+        if MODE == "cloud":
+            helper.chmod(0o775)
+        failed = self.poll(expected=1)
+        self.assertIn("large_file_transfer", failed.stderr)
+        self.assertFalse(self.requests)
+        self.assertFalse(log.exists())
+        if MODE == "cloud":
+            helper.chmod(0o755)
+            self.poll()
+
+    @unittest.skipUnless(MODE == "cloud", "large-file helper is cloud-only")
+    def test_large_transfer_checks_admission_and_rejects_failed_or_short_output(self):
+        log = self.large_transfer()
+        private = self.document(1, chat=98)
+        private["message"]["document"]["file_size"] = 20_000_001
+        over = self.document(2, chat=GROUP)
+        over["message"]["document"]["file_size"] = 2_000_000_001
+        self.poll(private, over)
+        self.assertFalse(log.exists())
+        broken = self.document(3, "/tr", filename="bad.pdf")
+        broken["message"]["document"].update(file_size=20_000_001, file_unique_id="failed")
+        voice = self.document(4)
+        voice["message"]["voice"] = voice["message"].pop("document")
+        voice["message"]["voice"].update(file_size=20_000_001, file_unique_id="short")
+        self.poll(broken, voice)
+        self.assertCountEqual([json.loads(line)["file_unique_id"] for line in log.read_text().splitlines()],
+                              ["failed", "short"])
+        self.assertNotIn("getFile", self.requests)
+        self.assertNotIn(TOKEN, repr(self.wire))
+        self.assertFalse(self.calls())
+        self.assertFalse(self.media)
+        self.assertFalse(list(self.state.glob("documents/*/input/receipt.json")))
+        self.poll(self.document(5, "/tr"))
+        self.assertEqual(self.file_gets, ["documents/file_5.md"])
+        self.assertEqual(len(self.media), 1)
+        self.assertEqual(len(log.read_text().splitlines()), 2)
+
+    @unittest.skipUnless(MODE == "cloud", "large-file helper is cloud-only")
+    def test_large_transfer_group_document_round_trip(self):
+        log = self.large_transfer()
+        # Simulate a compact PDF expanding beyond the hosted upload cap.
+        translator = self.bin/"hymt"
+        translator.unlink()
+        translator.write_text("""#!/usr/bin/python3
+import sys
+if '--version' in sys.argv:
+    sys.exit(2)
+with open(sys.argv[sys.argv.index('--output')+1], 'wb') as out:
+    out.write(b'# Transcript')
+    out.truncate(50_000_001)
+""")
+        translator.chmod(0o700)
+        item = self.document(1, "/tr", chat=GROUP, filename="article.pdf")
+        item["message"]["document"]["file_size"] = 20_000_001
+        item["message"].update(is_topic_message=True, message_thread_id=44)
+        self.poll(item)
+        self.assertNotIn("getFile", self.requests)
+        self.assertNotIn("sendDocument", self.requests)
+        download, upload = map(json.loads, log.read_text().splitlines())
+        self.assertEqual(download, dict(action="download", chat_id=GROUP, message_id=1001,
+                                        sender_id=23, file_unique_id="unique_1", expected_size=20_000_001))
+        self.assertEqual((upload["chat_id"], upload["thread_id"], upload["reply_to_message_id"]),
+                         (GROUP, 44, 1001))
+        self.assertEqual(upload["expected_size"], 50_000_001)
+        job = self.job()
+        self.assertEqual(job["status"], "Done")
+        sent, = job["sent"]
+        self.assertTrue(sent["delivered"])
+        self.assertEqual(sent["filename"], upload["filename"])
+
     def test_doc_limits_before_download(self):
         self.doc_config("max_document_bytes=64\n", "max_pending_per_user=1\nmax_queued=2\nmax_jobs=2\n")
         (self.root/"file-limit").write_text("64")

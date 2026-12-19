@@ -2,6 +2,7 @@ mod audio;
 mod download;
 mod limits;
 mod runtime;
+mod transfer;
 mod worker;
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
@@ -39,6 +40,7 @@ enum Mode {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     restricted_downloader: Option<std::path::PathBuf>,
+    large_file_transfer: Option<std::path::PathBuf>,
     owner_user_id: Option<i64>,
     allow_owner_groups: Option<bool>,
     group_notion_publish: bool,
@@ -77,6 +79,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             restricted_downloader: None,
+            large_file_transfer: None,
             owner_user_id: None,
             allow_owner_groups: None,
             group_notion_publish: false,
@@ -128,15 +131,22 @@ impl Config {
         })
     }
     fn audio_input_limit(&self) -> u64 {
-        self.max_audio_input_bytes
-            .unwrap_or_else(|| self.audio_transport_limit().min(2_000_000_000))
+        self.max_audio_input_bytes.unwrap_or_else(|| {
+            if self.mode() == Mode::Local {
+                self.max_data_bytes.min(2_000_000_000)
+            } else {
+                transfer::CLOUD_DOWNLOAD
+            }
+        })
     }
 
     fn audio_transport_limit(&self) -> u64 {
         if self.mode() == Mode::Local {
             self.max_data_bytes
+        } else if self.large_file_transfer.is_some() {
+            transfer::LARGE_LIMIT
         } else {
-            20_000_000
+            transfer::CLOUD_DOWNLOAD
         }
     }
 
@@ -151,7 +161,10 @@ impl Config {
                     self.endpoint.is_none(),
                     "custom endpoint requires local mode"
                 );
-                (Url::parse("https://api.telegram.org")?, 50_000_000)
+                (
+                    Url::parse("https://api.telegram.org")?,
+                    transfer::CLOUD_UPLOAD,
+                )
             }
             Mode::Local => {
                 ensure!(
@@ -231,6 +244,7 @@ struct Bot {
     local: bool,
     endpoint: Url,
     token: String,
+    large_file_transfer: Option<std::path::PathBuf>,
     budget: u64,
 }
 
@@ -256,6 +270,7 @@ impl Bot {
             local: cfg.mode() == Mode::Local,
             endpoint,
             token,
+            large_file_transfer: cfg.large_file_transfer.clone(),
             budget,
         })
     }

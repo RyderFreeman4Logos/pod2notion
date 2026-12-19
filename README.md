@@ -396,7 +396,7 @@ Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。混合
 
 在指定群里直接发送没有说明的文档，或转发带有普通标题、链接等说明的文档，机器人会在原话题依次发送原文 Markdown、原文音频、译文 Markdown 和译文音频。中文自动译为英文，英文自动译为中文。文档与节目共用队列，跳过 ASR。两份 Markdown 和两段完整音频保存在本地，长音频按 Telegram 上传限制分卷。发送失败后，在原话题重发同一文档并沿用相同选项即可补发剩余附件。
 
-需要指定输出时，说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。指定群的 `全套` 包含原文 Markdown，其他聊天的 `全套` 仍交付原文音频、译文和译文音频。托管 Bot API 的文档输入默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
+需要指定输出时，说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。指定群的 `全套` 包含原文 Markdown，其他聊天的 `全套` 仍交付原文音频、译文和译文音频。如需接收大文件，可以使用下方的 MTProto 配置，单个附件最多 2,000,000,000 字节。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
 
 Run `pod2notion "$url" --translate zh --audio --swap-voices` to export an MP3 with `.swapped` before the translator tag. When selecting among earlier castings, specify the two original `--voice` values in their original order. The command requires two distinct anonymous speakers with a verified audio cache. It works after the source audio has been cleaned up.
 
@@ -486,12 +486,22 @@ first ASR request, the bot retries the missing metadata and checks the current
 budget and approval policy before transcription. A completed job resends
 from its verified cache.
 
-Hosted Telegram supports audio downloads up to 20 MB. Use the local Bot API
-transport for larger files. Set `telegram.local_audio_file_root` to the absolute
-directory containing locally returned Bot API file paths. The bot enforces its
-own `telegram.max_audio_input_bytes` and storage limits. Group ownership,
-topic, approval and queue checks apply to both transports.
-[Telegram Bot API](https://core.telegram.org/bots/api#getfile)
+### Large Telegram files
+
+The [hosted Bot API](https://core.telegram.org/bots/api#getfile) limits downloads to 20 MB. To keep cloud polling and use MTProto for larger documents, voice messages and audio, install the Telegram Hub skill and configure its shared Telethon runtime. The helper reads the application credentials from `skillcfg` under `telegram.api_id` and `telegram.api_hash`. Set the existing sections in the worker configuration and restart it when its queue is idle.
+
+```toml
+[telegram]
+large_file_transfer = "/absolute/path/to/telegram-hub/scripts/tg-transfer"
+max_audio_input_bytes = 2000000000
+
+[telegram.doc]
+max_document_bytes = 2000000000
+```
+
+Keep the original message available until the download completes. The helper fetches only the requested message with the same bot identity. It checks the chat, sender, message, unique document ID and declared size. The worker applies the existing access, queue and storage limits and saves only complete files. Smaller attachments still use the Bot API. With the default 50 MB upload budget, larger Markdown files use the helper and audio keeps its existing splitting policy. A lower operator upload budget is still enforced. The input limit refers to transfer size, and conversion can require additional RAM and disk.
+
+Only configure an executable you trust. The worker passes the bot token and transfer request as JSON on stdin. No extra poller is needed. For downloads the helper returns file bytes on stdout. For uploads it returns a JSON acknowledgement of the chat, topic, message and size. The helper path is fixed at startup. Local Bot API mode uses its own transport instead and accepts `telegram.local_audio_file_root` and `telegram.doc.local_file_root` for absolute paths.
 
 The preview includes removed audio seconds and estimated savings. An accepted job retains its VAD setting across configuration changes and retries.
 

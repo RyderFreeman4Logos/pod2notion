@@ -32,6 +32,9 @@ model = "scribe_v3"
 # principal_speaker_min_share = 0.10
 # mode = "cloud"
 # max_upload_bytes = 50000000
+# Optional MTProto helper for hosted bots. Set both input caps explicitly.
+# large_file_transfer = "/absolute/path/to/tg-transfer"
+# max_audio_input_bytes = 2000000000
 # For the official --local server:
 # mode = "local"
 # endpoint = "http://127.0.0.1:8081"
@@ -74,7 +77,7 @@ model = "scribe_v3"
 # full_delivery_chats = [-1001234567890]                # authorized groups only, both Markdown files and both audio tracks
 # default_outputs = ["translate", "translated_audio"]   # also accepts orig_audio
 # default_target = "auto"                              # auto, zh, en
-# max_document_bytes = 20971520                         # 20 MiB for hosted getFile
+# max_document_bytes = 20971520                         # up to 2000000000 with large_file_transfer or local mode
 # ocr_hosted = false
 # orig_voice_zh = "zh-CN-YunyangNeural"
 # orig_voice_en = "en-US-JennyNeural"
