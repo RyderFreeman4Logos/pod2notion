@@ -46,11 +46,13 @@ elif tool == "hymt":
     p.add_argument("--output", dest="o", required=True, type=Path)
     a = p.parse_args(args)
     assert a.yes and a.no_stream and a.source.suffix == ".md"
+    assert "AQIDAQID" not in a.source.read_text()
     value = f"{a.lang} {os.environ.get('EDITION', 'first')}\n" + a.source.read_text()
 elif tool == "md2audio":
     assert args.pop(0) == "synth"
     p.add_argument("--voice", required=True)
     p.add_argument("--local-tts", action="store_true")
+    p.add_argument("--no-strip", action="store_true", required=True)
     p.add_argument("--volume")
     p.add_argument("-o", required=True, type=Path)
     a = p.parse_args(args)
@@ -98,6 +100,25 @@ class Workflow(unittest.TestCase):
 
     def tools(self):
         return [call[0] for call in self.calls]
+
+    def test_all_includes_source_and_complete_audio_even_after_references(self):
+        original = ("# 标题\n\n" + "这是中文原稿。" * 40 +
+                    "\n\n![图注](data:image/png;base64," + "AQID" * 4000 + ")\n"
+                    "## References\n\n| 项目 | 值 |\n|---|---|\n| 文本 | 表格内容 |\n"
+                    "\n```\n代码内容\n```\n\n最后的文字。\n")
+        self.source.write_text(original)
+        self.invoke("--all")
+        self.assertEqual(self.tools(), ["md2audio", "hymt", "md2audio"])
+        self.assertEqual(self.calls[1][self.calls[1].index("-l") + 1], "en")
+        source, speech, translation, translated_speech = self.exports
+        self.assertEqual(source.name, "notes.original.md")
+        self.assertEqual(source.read_text(), original)
+        self.assertTrue(translation.read_text().endswith(original))
+        for path in [speech, translated_speech]:
+            text = path.read_text()
+            for word in ("标题", "图注", "References", "表格内容", "代码内容", "最后的文字"):
+                self.assertIn(word, text)
+            self.assertNotIn("AQIDAQID", text)
 
     def test_selectors_and_language_routing(self):
         (self.bin / "anydoc").unlink()
@@ -177,6 +198,26 @@ class Workflow(unittest.TestCase):
             self.assertIn("voice ID 0", self.invoke(selector, "--local-tts", flag, value, ok=False))
             self.assertEqual(self.calls, [])
 
+    def test_short_chinese_with_an_image_and_no_paid_ocr(self):
+        self.source = self.root / "mixed.pdf"
+        self.source.write_bytes(b"fixture")
+        tool = self.bin / "pdftotext"
+        tool.write_text(f"#!{sys.executable}\nimport sys, os\nfrom pathlib import Path\n"
+                        "assert sys.argv[1:3] == ['-enc', 'UTF-8']\n"
+                        "assert 'ELEVENLABS_API_KEY' not in os.environ\n"
+                        "Path(sys.argv[-1]).write_text(os.environ['LAYER'])\n")
+        tool.chmod(0o700)
+        self.env["LAYER"] = "\f \n"
+        self.assertIn("requires OCR", self.invoke("--all", ok=False))
+        self.env["LAYER"] = "中文正文。\n\f![配图](data:image/png;base64,AQID)"
+        self.invoke("--all")
+        self.assertEqual(self.exports[0].read_text(), self.env["LAYER"])
+        self.assertEqual(self.tools(), ["anydoc", "md2audio", "hymt", "md2audio"])
+        self.assertIn("en", self.calls[2])
+        self.invoke("--all", "--ocr-hosted")
+        self.assertEqual(self.tools()[0], "anydoc")
+        self.assertIn("hosted", self.calls[0])
+
     def test_missing_tools_ocr_and_utf8(self):
         self.source = self.root / "scan.PDF"
         self.source.write_bytes(b"document fixture")
@@ -215,7 +256,7 @@ class Workflow(unittest.TestCase):
             return {p.name: p.read_bytes() for p in self.out.iterdir()}
 
         previous = outputs()
-        first_md, first_mp3 = self.exports[1:]
+        first_md, first_mp3 = self.exports[2:]
         self.assertTrue(first_md.name.endswith(".hymt-v0.1.0.md"))
         self.assertTrue(first_mp3.name.endswith(".hymt-v0.1.0.mp3"))
         receipt, = (cache / "translation").rglob("current.json")
@@ -241,7 +282,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.tools(), ["hymt", "md2audio"])
         self.assertIn("--no-cache", self.calls[0])
         self.assertEqual(outputs()["report.original.mp3"], previous["report.original.mp3"])
-        _, second_md, second_mp3 = self.exports
+        _, _, second_md, second_mp3 = self.exports
         self.assertTrue(second_md.name.endswith(".hymt-v0.2.0.md"))
         self.assertNotEqual(second_md, first_md)
         self.assertNotEqual(second_mp3, first_mp3)
@@ -251,11 +292,11 @@ class Workflow(unittest.TestCase):
         self.invoke("--all", "--reconvert")
         self.assertEqual(self.tools(), ["anydoc"])
         self.env["TAKE"] = "third"
-        _, converted_md, converted_mp3 = self.exports
+        _, _, converted_md, converted_mp3 = self.exports
         converted_audio = converted_mp3.read_bytes()
         self.invoke("--all", "--resynthesize")
         self.assertEqual(self.tools(), ["md2audio", "md2audio"])
-        _, resynth_md, resynth_mp3 = self.exports
+        _, _, resynth_md, resynth_mp3 = self.exports
         self.assertNotEqual(resynth_mp3, converted_mp3)
         self.assertEqual(converted_mp3.read_bytes(), converted_audio)
         self.assertEqual(resynth_md, converted_md)
@@ -263,7 +304,7 @@ class Workflow(unittest.TestCase):
         self.out = other
         self.invoke("--all")
         self.assertEqual(self.calls, [])
-        self.assertEqual(len(list(other.iterdir())), 3)
+        self.assertEqual(len(list(other.iterdir())), 4)
         self.assertEqual(self.source.read_bytes(), b"input document")
 
     def test_failed_later_stage_resumes_and_target_switch_reuses_conversion(self):

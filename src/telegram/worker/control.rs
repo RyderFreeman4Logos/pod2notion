@@ -332,12 +332,11 @@ impl Worker<'_> {
                 None,
                 Some(upload),
             )
-        } else if let Some(attachment) = attachment {
+        } else if attachment.is_some() {
             if !cfg.doc.enabled {
                 return Ok(());
             }
-            let caption = msg["caption"].as_str().unwrap_or("");
-            let doc = match documents::Document::parse(attachment, caption, cfg, self.username) {
+            let doc = match documents::Document::parse(msg, chat, cfg, self.username) {
                 Ok(Some(doc)) => doc,
                 Ok(None) => return Ok(()),
                 Err(e) => {
@@ -451,7 +450,8 @@ impl Worker<'_> {
                 )?;
                 return Ok(());
             }
-            let can_replay = !j.verify_edge
+            let can_replay = document.is_none()
+                && !j.verify_edge
                 && matches!(
                     (cmd, j.status),
                     ("" | "/pod", Status::Done | Status::Failed)

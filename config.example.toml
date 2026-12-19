@@ -71,6 +71,7 @@ model = "scribe_v3"
 
 # [telegram.doc]
 # enabled = true
+# full_delivery_chats = [-1001234567890]                # authorized groups only, both Markdown files and both audio tracks
 # default_outputs = ["translate", "translated_audio"]   # also accepts orig_audio
 # default_target = "auto"                              # auto, zh, en
 # max_document_bytes = 20971520                         # 20 MiB for hosted getFile

@@ -385,14 +385,18 @@ MIRI 样片已在 x86-64 Linux 上完成一次整集转录。原片约 23 分钟
 pod2notion doc notes.md                         # 英文原稿的译文示例 notes.zh.<id>.hymt.md
 pod2notion doc notes.md --translate -o exports  # 只生成译文
 pod2notion doc notes.txt --orig-audio           # 只朗读原文
-pod2notion doc talk.docx --all --to en          # 原文音频、英文译文、英文音频
+pod2notion doc talk.docx --all --to en          # 原文 Markdown、原文音频、英文译文、英文音频
 ```
 
-原文音频使用源语言的音色，译文音频使用目标语言的音色。用 `--orig-voice`、`--trans-voice` 分别指定，也可在只生成一个音频时用 `--voice`。本地合成使用 `--local-tts` 和数字音色 ID，可加 `--volume`。文档流程调用本地的 hymt、md2audio 和按需使用的 anydoc，无需 ASR 账户。外部工具使用各自配置的后端。
+文档音频朗读 Markdown 中的表格、代码和参考文献，保留标题之后的正文。插图读图注，不读 Base64 编码。原文音频使用源语言的音色，译文音频使用目标语言的音色。用 `--orig-voice`、`--trans-voice` 分别指定，也可在只生成一个音频时用 `--voice`。本地合成使用 `--local-tts` 和数字音色 ID，可加 `--volume`。文档流程调用本地的 hymt、md2audio 和按需使用的 anydoc，无需 ASR 账户。外部工具使用各自配置的后端。
 
-Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。扫描 PDF 默认报错；只有显式使用 `--ocr-hosted`（Telegram 中为 `telegram.doc.ocr_hosted = true`）时才允许 anydoc 将需要 OCR 的文档提交给托管服务。归一化文本、翻译及音频按源文件 BLAKE3 保存于 `DATA/docs/`；可单独用 `--reconvert`、`--retranslate`、`--resynthesize` 重新执行对应阶段。
+Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。混合 PDF 遇到纯图片页时会尝试用本机 pdftotext 读取全文的文本层，图片里的字不会被朗读。没有文本层的扫描 PDF 默认报错；只有显式使用 `--ocr-hosted`（Telegram 中为 `telegram.doc.ocr_hosted = true`）时才允许 anydoc 将需要 OCR 的文档提交给托管服务。归一化文本、翻译及音频按源文件 BLAKE3 保存于 `DATA/docs/`；可单独用 `--reconvert`、`--retranslate`、`--resynthesize` 重新执行对应阶段。
 
-在已授权的 Telegram 私聊或群里发送文档即可使用同一流程。空说明默认交付译文和译文音频；说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。文档与节目共用一条队列，文档不计 ASR 费用。发送失败后重发同一文档并使用同一说明，可接着交付剩余附件。托管 Bot API 的输入文件默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
+在已授权的 Telegram 私聊或群里发送文档，默认交付译文和译文音频。可在 `[telegram.doc]` 中设置 `full_delivery_chats = [-1001234567890]`，把示例值换成目标群的负数 ID。此设置不授予访问权限，也不改变其他群和私聊的默认行为。
+
+在指定群里直接发送没有说明的文档，或转发带有普通标题、链接等说明的文档，机器人会在原话题依次发送原文 Markdown、原文音频、译文 Markdown 和译文音频。中文自动译为英文，英文自动译为中文。文档与节目共用队列，跳过 ASR。两份 Markdown 和两段完整音频保存在本地，长音频按 Telegram 上传限制分卷。发送失败后，在原话题重发同一文档并沿用相同选项即可补发剩余附件。
+
+需要指定输出时，说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。指定群的 `全套` 包含原文 Markdown，其他聊天的 `全套` 仍交付原文音频、译文和译文音频。托管 Bot API 的文档输入默认上限为 20 MiB。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
 
 Run `pod2notion "$url" --translate zh --audio --swap-voices` to export an MP3 with `.swapped` before the translator tag. When selecting among earlier castings, specify the two original `--voice` values in their original order. The command requires two distinct anonymous speakers with a verified audio cache. It works after the source audio has been cleaned up.
 

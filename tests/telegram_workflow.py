@@ -2840,6 +2840,63 @@ class Documents(TelegramFixture):
                     self.assertIn(f"Translation ({target})".encode(),
                                   next(row[2] for row in media if row[0] == "document"))
 
+    def test_group_document_full_delivery_resumes_after_original_transcript(self):
+        self.doc_config(f"full_delivery_chats=[{GROUP}]\ndefault_target='zh'\n")
+        body = ("# 会议\n\n" + "讨论下次会议的时间。\n" * 200 + "## 参考文献\n\n附录仍然需要朗读。\n").encode()
+        request = self.document(1, "📄 会议记录 https://example.org/notes", chat=GROUP, body=body)
+        request["message"].update(forward_origin={"type": "hidden_user", "sender_user_name": "Author",
+                                                   "date": 12345}, is_topic_message=True, message_thread_id=12)
+        request["message"]["chat"]["is_forum"] = True
+        self.reject = [("audio", 400)]
+        self.poll(request)
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual([row[2] for row in self.media], [body])
+        self.assertEqual(self.upload_names[0], "notes.original.md")
+        request["update_id"] = 2
+        request["message"]["message_id"] = 1002
+        self.assertNotIn("cached ASR", self.poll(request).stderr)
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([row[0] for row in self.media], ["document", "audio", "document", "audio"])
+        self.assertEqual(self.media[2][2], b"Translation (en)\n" + body)
+        self.assertEqual([row[0] for row in self.calls()], ["md2audio", "hymt", "md2audio"])
+        self.assertIn("zh-CN-YunyangNeural", self.calls()[0])
+        self.assertIn("en-US-JennyNeural", self.calls()[2])
+        for method, fields in self.wire:
+            if method in ("sendAudio", "sendDocument"):
+                self.assertEqual(int(fields["message_thread_id"]), 12)
+        request["update_id"] = 3
+        request["message"]["message_id"] = 1003
+        self.poll(request)
+        self.assertEqual(len(self.media), 4)
+        self.assertEqual(self.file_gets, ["documents/file_1.md"])
+
+    def test_group_document_full_delivery_is_scoped_and_keeps_selectors(self):
+        (self.bin / "anydoc").symlink_to(self.doc_tools)
+        self.doc_config(f"full_delivery_chats=[{GROUP}, {GROUP-2}]\n")
+        self.chats.add(GROUP-1)
+        self.member = lambda chat: "administrator" if chat == GROUP-2 else "creator"
+        self.poll(self.document(1, chat=GROUP-2), self.document(2, "/all@OtherBot", chat=GROUP))
+        self.assertFalse(self.file_gets)
+        for n, (chat, name, caption, kinds) in enumerate([
+                (GROUP, "notes.PDF", None, ["document", "audio", "document", "audio"]),
+                (GROUP, "talk.docx", "https://example.org/talk", ["document", "audio", "document", "audio"]),
+                (GROUP, "talk.md", f"/tr@{BOT} --to en", ["document"]),
+                (GROUP-1, "notes.md", None, ["document", "audio"]),
+                (ME, "notes.md", None, ["document", "audio"])], 3):
+            with self.subTest(chat=chat, caption=caption):
+                request = self.document(n, caption, chat=chat, filename=name)
+                request["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Author",
+                                                        "date": 12345}
+                before = len(self.media)
+                self.poll(request)
+                sent = self.media[before:]
+                self.assertEqual([row[0] for row in sent], kinds)
+                if len(kinds) == 4:
+                    self.assertIn(b"Converted fixture", sent[0][2])
+                    self.assertEqual(sent[2][2], b"Translation (zh)\n" + sent[0][2])
+                elif chat == GROUP:
+                    self.assertIn(b"Translation (en)", sent[0][2])
+
     def test_doc_limits_before_download(self):
         self.doc_config("max_document_bytes=64\n", "max_pending_per_user=1\nmax_queued=2\nmax_jobs=2\n")
         (self.root/"file-limit").write_text("64")
