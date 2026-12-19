@@ -392,9 +392,13 @@ pod2notion doc talk.docx --all --to en          # 原文 Markdown、原文音频
 
 Office、OpenDocument、PDF、RTF、EPUB 和 CSV 先由 `anydoc` 转换。混合 PDF 遇到纯图片页时会尝试用本机 pdftotext 读取全文的文本层，图片里的字不会被朗读。没有文本层的扫描 PDF 默认报错；只有显式使用 `--ocr-hosted`（Telegram 中为 `telegram.doc.ocr_hosted = true`）时才允许 anydoc 将需要 OCR 的文档提交给托管服务。归一化文本、翻译及音频按源文件 BLAKE3 保存于 `DATA/docs/`；可单独用 `--reconvert`、`--retranslate`、`--resynthesize` 重新执行对应阶段。
 
+CLI 和 Telegram 同时请求原文音频和翻译时，文档转换完成后会并行合成原文音频和翻译正文。译文音频使用完成的译文，附件仍按原顺序交付。重试时会复用已成功的步骤。
+
 在已授权的 Telegram 私聊或群里发送文档，默认交付译文和译文音频。可在 `[telegram.doc]` 中设置 `full_delivery_chats = [-1001234567890]`，把示例值换成目标群的负数 ID。此设置不授予访问权限，也不改变其他群和私聊的默认行为。
 
 在指定群里直接发送没有说明的文档，或转发带有普通标题、链接等说明的文档，机器人会在原话题依次发送原文 Markdown、原文音频、译文 Markdown 和译文音频。中文自动译为英文，英文自动译为中文。文档与节目共用队列，跳过 ASR。两份 Markdown 和两段完整音频保存在本地，长音频按 Telegram 上传限制分卷。发送失败后，在原话题重发同一文档并沿用相同选项即可补发剩余附件。
+
+已完成的文档重新发送时，机器人会重新交付，并让 HYMT 正常使用自己的缓存。源文件内容和音色、合成参数相同时直接复用原文音频。译文也按内容哈希复用音频，只有译文或合成设置发生变化时才重新合成。Telegram 重投同一条消息不会重复交付。
 
 需要指定输出时，说明可写 `原文音频`、`译文`、`译文音频`、`全套`，或 `orig-audio`、`translate`、`tr-audio`、`all`，可组合并加上 `--to en` 或 `--to zh`。指定群的 `全套` 包含原文 Markdown，其他聊天的 `全套` 仍交付原文音频、译文和译文音频。如需接收大文件，可以使用下方的 MTProto 配置，单个附件最多 2,000,000,000 字节。使用本地 Bot API 的绝对文件路径时，可在配置中指定该服务专用的文件目录。示例见 `config.example.toml`。
 

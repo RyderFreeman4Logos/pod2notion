@@ -336,7 +336,8 @@ impl Worker<'_> {
             if !cfg.doc.enabled {
                 return Ok(());
             }
-            let doc = match documents::Document::parse(msg, chat, cfg, self.username) {
+            let doc = match documents::Document::parse(msg, chat, cfg, self.username, &fingerprint)
+            {
                 Ok(Some(doc)) => doc,
                 Ok(None) => return Ok(()),
                 Err(e) => {
@@ -517,10 +518,26 @@ impl Worker<'_> {
                     .as_mut()
                     .context("audio job input missing")?
                     .renew(upload);
+            } else if let Some(mut doc) = document {
+                let previous = j.document.as_ref().context("document job input missing")?;
+                if j.chat != chat
+                    || j.user != user
+                    || j.topic != topic
+                    || previous.key(user, topic)? != key
+                {
+                    return Ok(());
+                }
+                match j.status {
+                    Status::Done => {
+                        j.start_delivery();
+                        j.progress_id = None;
+                    }
+                    Status::Failed => doc.delivery.clone_from(&previous.delivery),
+                    _ => return Ok(()),
+                }
+                j.document = Some(doc);
             } else {
                 match (cmd, j.status) {
-                (_, Status::Failed) if document.is_some() => { j.document = document; }
-                _ if document.is_some() => return Ok(()),
                 ("/resume", Status::Failed) => {
                     if (j.metadata.is_some() || j.translated_metadata.is_some()) && j.topic != topic {
                         self.bot.send_text(chat, "Resume in the original topic, or use /resend URL.", reply, topic)?;

@@ -181,15 +181,17 @@ struct Cached {
 
 // A receipt selects one immutable blob. A failed forced run leaves the previous receipt usable.
 fn stage(
-    dir: &Path,
+    receipt: &Path,
     ext: &str,
     force: bool,
     produce: impl FnOnce(&Path) -> Result<Option<String>>,
 ) -> Result<Cached> {
+    let dir = receipt
+        .parent()
+        .context("missing document cache directory")?;
     fs::create_dir_all(dir)?;
-    let receipt = dir.join("current.json");
     if !force && receipt.try_exists()? {
-        let sum: String = store::read(&receipt)?;
+        let sum: String = store::read(receipt)?;
         ensure!(
             sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid document stage checksum"
@@ -234,7 +236,7 @@ fn stage(
     if hymt_version.is_some() || version_path.try_exists()? {
         store::save(&version_path, &hymt_version)?;
     }
-    store::save(&receipt, &sum)?;
+    store::save(receipt, &sum)?;
     Ok(Cached {
         path,
         sum,
@@ -346,7 +348,7 @@ fn synthesize(
         &options.volume,
     ))?);
     let audio = stage(
-        &cache.join("audio").join(&key),
+        &cache.join("audio").join(&key).join("current.json"),
         "mp3",
         options.resynthesize,
         |out| {
@@ -407,6 +409,7 @@ pub fn run(
     file: &Path,
     output_dir: &Path,
     options: &Options,
+    delivery: Option<&str>,
     progress: impl Fn(&str),
     mut ready: impl FnMut(Artifact, &Path, Option<(&str, &str)>) -> Result<()>,
 ) -> Result<()> {
@@ -438,11 +441,14 @@ pub fn run(
     let plain = matches!(ext.as_str(), "md" | "markdown" | "txt");
     progress("Reading document");
     let normalized = stage(
-        &cache.join("normalized").join(match ext.as_str() {
-            _ if plain => "text",
-            "pdf" if options.ocr_hosted => "pdf-hosted",
-            other => other,
-        }),
+        &cache
+            .join("normalized")
+            .join(match ext.as_str() {
+                _ if plain => "text",
+                "pdf" if options.ocr_hosted => "pdf-hosted",
+                other => other,
+            })
+            .join("current.json"),
         "md",
         options.reconvert,
         |out| {
@@ -509,20 +515,22 @@ pub fn run(
     if options.all {
         deliver(Artifact::Transcript, &normalized, None, "md")?;
     }
-    if orig {
-        progress("Synthesizing original audio");
-        let (audio, _) = synthesize(
-            &cache,
-            &normalized,
-            voice(options, source_lang, true)?,
-            options,
-        )?;
-        deliver(Artifact::OriginalAudio, &audio, None, "mp3")?;
-    }
-    if translate {
-        progress("Translating document");
-        let translated = stage(
-            &cache.join("translation").join(target).join(&normalized.sum),
+    let mut original_audio = |speaker: &str| {
+        let (audio, _) = synthesize(&cache, &normalized, speaker, options)?;
+        deliver(Artifact::OriginalAudio, &audio, None, "mp3")
+    };
+    let translate_document = || {
+        // A new Telegram submission checks HYMT's model-aware cache. Retries pin its result.
+        let receipt = delivery.map_or_else(
+            || "current.json".to_owned(),
+            |id| format!("delivery-{}.json", store::hash(id.as_bytes())),
+        );
+        stage(
+            &cache
+                .join("translation")
+                .join(target)
+                .join(&normalized.sum)
+                .join(receipt),
             "md",
             options.retranslate,
             |out| {
@@ -567,22 +575,47 @@ pub fn run(
                 ensure!(!md.lines().any(|s| s == "Translation incomplete. Untranslated original paragraphs were retained unchanged. Body line numbers below exclude this notice."), "hymt returned an incomplete translation");
                 Ok(crate::edition::Hymt::default().version(executable))
             },
-        )?;
-        let identity = store::hash(&serde_json::to_vec(&(
-            &sum,
-            &normalized.sum,
-            &translated.sum,
-        ))?);
-        let hymt = crate::edition::hymt_label(translated.hymt_version.as_deref());
-        let label = format!("{target}.{hymt}-{}", &identity[..12]);
-        deliver(Artifact::Translation, &translated, Some(&label), "md")?;
-        if let Some(voice) = translated_voice {
-            progress("Synthesizing translated audio");
-            let (audio, key) = synthesize(&cache, &translated, voice, options)?;
-            let identity = store::hash(&serde_json::to_vec(&(key, &audio.sum))?);
-            let label = format!("{label}.audio-{}", &identity[..12]);
-            deliver(Artifact::Speech, &audio, Some(&label), "mp3")?;
+        )
+    };
+
+    let translated = if orig {
+        let speaker = voice(options, source_lang, true)?;
+        if !translate {
+            progress("Synthesizing original audio");
+            return original_audio(speaker);
         }
+        progress("Synthesizing original audio + translating document");
+        // Only translation runs off-thread. Keep delivery and its receipts in the original order.
+        std::thread::scope(|scope| {
+            let task = std::thread::Builder::new().spawn_scoped(scope, translate_document)?;
+            let audio = original_audio(speaker);
+            if !task.is_finished() {
+                progress("Translating document");
+            }
+            let result = task
+                .join()
+                .map_err(|_| anyhow::anyhow!("document translation worker panicked"))?;
+            audio?;
+            result
+        })?
+    } else {
+        progress("Translating document");
+        translate_document()?
+    };
+    let identity = store::hash(&serde_json::to_vec(&(
+        &sum,
+        &normalized.sum,
+        &translated.sum,
+    ))?);
+    let hymt = crate::edition::hymt_label(translated.hymt_version.as_deref());
+    let label = format!("{target}.{hymt}-{}", &identity[..12]);
+    deliver(Artifact::Translation, &translated, Some(&label), "md")?;
+    if let Some(voice) = translated_voice {
+        progress("Synthesizing translated audio");
+        let (audio, key) = synthesize(&cache, &translated, voice, options)?;
+        let identity = store::hash(&serde_json::to_vec(&(key, &audio.sum))?);
+        let label = format!("{label}.audio-{}", &identity[..12]);
+        deliver(Artifact::Speech, &audio, Some(&label), "mp3")?;
     }
     Ok(())
 }

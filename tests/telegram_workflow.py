@@ -2842,6 +2842,8 @@ class Documents(TelegramFixture):
 
     def test_group_document_full_delivery_resumes_after_original_transcript(self):
         self.doc_config(f"full_delivery_chats=[{GROUP}]\ndefault_target='zh'\n")
+        # The first two tools must meet at the FIFO. Serial execution times out.
+        os.mkfifo(self.root/"overlap")
         body = ("# 会议\n\n" + "讨论下次会议的时间。\n" * 200 + "## 参考文献\n\n附录仍然需要朗读。\n").encode()
         request = self.document(1, "📄 会议记录 https://example.org/notes", chat=GROUP, body=body)
         request["message"].update(forward_origin={"type": "hidden_user", "sender_user_name": "Author",
@@ -2852,23 +2854,75 @@ class Documents(TelegramFixture):
         self.assertEqual(self.job()["status"], "Failed")
         self.assertEqual([row[2] for row in self.media], [body])
         self.assertEqual(self.upload_names[0], "notes.original.md")
+        first = self.calls()
+        self.assertCountEqual([row[0] for row in first], ["md2audio", "hymt"])
+        self.assertIn("zh-CN-YunyangNeural", next(row for row in first if row[0] == "md2audio"))
+        (self.root/"overlap").unlink()
         request["update_id"] = 2
         request["message"]["message_id"] = 1002
         self.assertNotIn("cached ASR", self.poll(request).stderr)
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual([row[0] for row in self.media], ["document", "audio", "document", "audio"])
         self.assertEqual(self.media[2][2], b"Translation (en)\n" + body)
-        self.assertEqual([row[0] for row in self.calls()], ["md2audio", "hymt", "md2audio"])
-        self.assertIn("zh-CN-YunyangNeural", self.calls()[0])
-        self.assertIn("en-US-JennyNeural", self.calls()[2])
+        self.assertEqual(self.calls()[:-1], first)
+        self.assertEqual(self.calls()[-1][0], "md2audio")
+        self.assertIn("en-US-JennyNeural", self.calls()[-1])
         for method, fields in self.wire:
             if method in ("sendAudio", "sendDocument"):
                 self.assertEqual(int(fields["message_thread_id"]), 12)
+        before = len(self.calls())
+        before_wire = len(self.wire)
+        cursor = self.state/"offset"
+        previous = cursor.read_bytes()
         request["update_id"] = 3
         request["message"]["message_id"] = 1003
         self.poll(request)
-        self.assertEqual(len(self.media), 4)
+        self.assertEqual([row[0] for row in self.media[4:]], ["document", "audio", "document", "audio"])
+        refresh, = self.calls()[before:]
+        self.assertEqual(refresh[:2], ["hymt", "translate-doc"])
+        self.assertNotIn("--no-cache", refresh)
+        for method, fields in self.wire[before_wire:]:
+            if method in ("sendAudio", "sendDocument"):
+                reply = fields["reply_parameters"]
+                self.assertEqual((json.loads(reply) if isinstance(reply, bytes) else reply)["message_id"], 1003)
+                self.assertEqual(int(fields["message_thread_id"]), 12)
+        # A replay from before the offset was committed is not a new request.
+        cursor.write_bytes(previous)
+        self.poll(request)
+        self.assertEqual(len(self.media), 8)
+        self.assertEqual(len(self.calls()), before + 1)
         self.assertEqual(self.file_gets, ["documents/file_1.md"])
+
+    def test_group_document_resubmission_refreshes_changed_translation(self):
+        self.doc_config(f"full_delivery_chats=[{GROUP}]\n")
+        request = self.document(1, chat=GROUP)
+        self.poll(request)
+        self.assertEqual(self.job()["status"], "Done")
+        before = len(self.calls())
+        # A newer result from HYMT invalidates only the translated speech.
+        self.env["TRANSLATION_SUFFIX"] = "Revised translation."
+        request["update_id"] = 2
+        request["message"]["message_id"] = 1002
+        self.poll(request)
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([row[0] for row in self.media[4:]], ["document", "audio", "document", "audio"])
+        self.assertEqual(self.media[6][2], self.media[2][2] + b"Revised translation.")
+        self.assertIsInstance(self.media[7][2], bytes)
+        self.assertNotEqual(self.media[7][2], self.media[3][2])
+        refresh, speech = self.calls()[before:]
+        self.assertEqual(refresh[:2], ["hymt", "translate-doc"])
+        self.assertNotIn("--no-cache", refresh)
+        self.assertEqual(speech[:2], ["md2audio", "synth"])
+        self.assertIn("zh-CN-YunyangNeural", speech)
+        self.assertEqual(self.file_gets, ["documents/file_1.md"])
+
+        # The same bytes under another Telegram ID and filename share both audio blobs.
+        before = len(self.calls())
+        self.poll(self.document(3, chat=GROUP, filename="renamed.md",
+                                body=self.file_bodies["documents/file_1.md"]))
+        self.assertEqual([c[0] for c in self.calls()[before:]], ["hymt"])
+        original_and_revised = self.media[:2] + self.media[6:8]
+        self.assertEqual([m[2] for m in self.media[8:]], [m[2] for m in original_and_revised])
 
     def test_group_document_full_delivery_is_scoped_and_keeps_selectors(self):
         (self.bin / "anydoc").symlink_to(self.doc_tools)
@@ -3091,7 +3145,8 @@ with open(sys.argv[sys.argv.index('--output')+1], 'wb') as out:
         retry["message"]["message_id"] = 1003
         self.poll(retry)
         self.assertEqual(self.file_gets, [old, new])
-        self.assertEqual(len(self.media), 1)
+        self.assertEqual([row[0] for row in self.media], ["document", "document"])
+        self.assertEqual([call[0] for call in self.calls()], ["hymt", "hymt"])
 
     def test_doc_split_receipts_survive_restart_and_update_replay(self):
         self.cap = 14000

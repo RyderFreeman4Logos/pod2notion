@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -16,6 +17,11 @@ if name == "hymt" and args == ["--version"]:
         print("hymt", version.read_text().strip(), "(git 0123456789abcdef)")
         sys.exit(0)
     sys.exit(2)
+if (root / "overlap").is_fifo():
+    signal.alarm(10)
+    with (root / "overlap").open("w" if name == "hymt" else "r"):
+        pass
+    signal.alarm(0)
 with (root / "calls").open("a") as log:
     print(json.dumps([name, *args]), file=log)
 assert not {"POD2NOTION_TELEGRAM_TOKEN", "ELEVENLABS_API_KEY"}.intersection(os.environ)
@@ -30,7 +36,7 @@ if name == "hymt":
     parser.add_argument("--no-stream", action="store_true")
     parser.add_argument("--concurrency", type=int, choices=[1], required=True)
     opt = parser.parse_args(args)
-    opt.output.write_text(f"Translation ({opt.lang})\n" + opt.source.read_text())
+    opt.output.write_text(f"Translation ({opt.lang})\n" + opt.source.read_text() + os.environ.get("TRANSLATION_SUFFIX", ""))
 elif name == "md2audio":
     assert args.pop(0) == "synth"
     parser.add_argument("--no-strip", action="store_true", required=True)

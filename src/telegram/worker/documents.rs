@@ -201,6 +201,8 @@ pub(super) struct Document {
     name: String,
     pub(super) size: Option<u64>,
     options: Options,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) delivery: Option<String>,
 }
 
 impl Document {
@@ -209,6 +211,7 @@ impl Document {
         chat: i64,
         cfg: &crate::telegram::Config,
         bot: &str,
+        delivery: &str,
     ) -> Result<Option<Self>> {
         let caption = msg["caption"].as_str().unwrap_or("");
         let Some(mut options) =
@@ -254,6 +257,7 @@ impl Document {
             name,
             size,
             options,
+            delivery: Some(delivery.to_owned()),
         }))
     }
 
@@ -410,6 +414,7 @@ impl Worker<'_> {
             &input,
             &output,
             &options,
+            doc.delivery.as_deref(),
             |stage| self.progress.set(stage),
             |kind, file, translated| {
                 let (stem, label) = match translated {
