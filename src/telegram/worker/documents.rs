@@ -68,8 +68,12 @@ impl Default for Config {
 }
 
 impl Config {
-    pub(crate) fn validate(&self, local: bool) -> Result<()> {
-        let limit = if local { 2_000_000_000 } else { CLOUD_LIMIT };
+    pub(crate) fn validate(&self, local: bool, transfer: bool) -> Result<()> {
+        let limit = if local || transfer {
+            crate::telegram::transfer::LARGE_LIMIT
+        } else {
+            CLOUD_LIMIT
+        };
         ensure!(
             (1..=limit).contains(&self.max_document_bytes),
             "max_document_bytes outside document transport limit"
@@ -289,7 +293,7 @@ impl InputReceipt {
 }
 
 impl Worker<'_> {
-    fn document_input(&self, workspace: &Path, doc: &Document) -> Result<PathBuf> {
+    fn document_input(&self, workspace: &Path, doc: &Document, job: &Job) -> Result<PathBuf> {
         let cfg = &self.cfg.telegram;
         let cap = cfg.doc.max_document_bytes;
         ensure!(
@@ -333,7 +337,14 @@ impl Worker<'_> {
         fs::create_dir(&incoming)?;
         let stage = tempfile::tempdir_in(&incoming)?;
         let candidate = self.bot.download_file(
-            &doc.file_id,
+            crate::telegram::download::Attachment {
+                id: &doc.file_id,
+                unique_id: &doc.unique_id,
+                size: expected_bytes,
+                chat: job.chat,
+                message: job.message_id,
+                sender: job.user,
+            },
             stage.path(),
             &doc.name,
             limit,
@@ -381,7 +392,7 @@ impl Worker<'_> {
             workspace.canonicalize()? == workspace,
             "unexpected document job directory"
         );
-        let input = self.document_input(&workspace, doc)?;
+        let input = self.document_input(&workspace, doc, job)?;
         check_space(self.root, cfg)?;
         job.stage = "document processing".into();
         store::save(path, job)?;
@@ -484,7 +495,7 @@ mod tests {
         assert!(cfg.options("title", "Bot", -7, false).is_err());
         assert!(cfg.options("title", "Bot", -8, true).is_err());
         cfg.full_delivery_chats.push(7);
-        assert!(cfg.validate(false).is_err());
+        assert!(cfg.validate(false, false).is_err());
         Ok(())
     }
 }

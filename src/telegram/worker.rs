@@ -439,6 +439,36 @@ impl Bot {
             bytes.is_file() && bytes.len() > 0,
             "invalid delivery artifact"
         );
+        if !audio
+            && self.large_file_transfer.is_some()
+            && budget.min(self.budget) == super::transfer::CLOUD_UPLOAD
+            && bytes.len() > super::transfer::CLOUD_UPLOAD
+        {
+            ensure!(
+                bytes.len() <= super::transfer::LARGE_LIMIT,
+                "document exceeds large transfer limit"
+            );
+            let sent = self.uploading(chat, topic, || {
+                let request = json!({"action":"send_document", "chat_id":chat, "thread_id":topic,
+                    "reply_to_message_id":reply, "path":file, "filename":filename, "caption":caption,
+                    "expected_size":bytes.len()});
+                let mut response = Vec::new();
+                self.transfer(request, &mut response, 4096)?;
+                serde_json::from_slice(&response).context("invalid large file acknowledgement")
+            })?;
+            let message = sent["message_id"]
+                .as_i64()
+                .filter(|id| *id > 0)
+                .context("missing large file receipt")?;
+            ensure!(
+                sent["chat_id"].as_i64() == Some(chat)
+                    && sent.get("thread_id") == Some(&json!(topic))
+                    && sent["size"].as_u64() == Some(bytes.len()),
+                "wrong large file receipt"
+            );
+            // MTProto acknowledges a message, but does not issue a reusable Bot API file_id.
+            return Ok((String::new(), Some(message)));
+        }
         if bytes.len() > budget.min(self.budget) {
             return Err(TooLarge.into());
         }
@@ -840,7 +870,9 @@ impl Worker<'_> {
                     is_audio,
                     &caption,
                     budget,
-                    reuse.map(|s| s.file_id.as_str()),
+                    reuse
+                        .map(|s| s.file_id.as_str())
+                        .filter(|id| !id.is_empty()),
                 );
                 match id {
                     Ok((id, message_id)) => {

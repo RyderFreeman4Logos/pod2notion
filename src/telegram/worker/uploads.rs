@@ -134,7 +134,14 @@ impl Worker<'_> {
         let candidate = self
             .bot
             .download_file(
-                &upload.file_id,
+                crate::telegram::download::Attachment {
+                    id: &upload.file_id,
+                    unique_id: &upload.unique_id,
+                    size: upload.size,
+                    chat: job.chat,
+                    message: job.message_id,
+                    sender: job.user,
+                },
                 stage.path(),
                 &upload.name,
                 cap,

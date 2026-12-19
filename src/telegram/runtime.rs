@@ -67,12 +67,18 @@ impl Runtime {
         })?;
         let restart = next.telegram.mode != self.mode
             || next.telegram.endpoint != self.endpoint
+            || next.telegram.large_file_transfer != self.settings.telegram.large_file_transfer
             || next.data_dir != self.data_dir;
         if restart {
             next.telegram.mode = self.mode;
             next.telegram.endpoint.clone_from(&self.endpoint);
             next.data_dir.clone_from(&self.data_dir);
-            eprintln!("Telegram mode, endpoint or data_dir change requires a restart");
+            next.telegram
+                .large_file_transfer
+                .clone_from(&self.settings.telegram.large_file_transfer);
+            eprintln!(
+                "Telegram mode, endpoint, large_file_transfer or data_dir change requires a restart"
+            );
         }
         validate(&next)?;
         self.settings = next;
@@ -125,7 +131,18 @@ fn validate(settings: &crate::Config) -> Result<()> {
         "asr_usd_per_hour must be finite and positive"
     );
     let (_, budget) = cfg.transport()?;
-    cfg.doc.validate(cfg.mode() == super::Mode::Local)?;
+    if let Some(program) = &cfg.large_file_transfer {
+        ensure!(
+            cfg.mode() == Mode::Cloud
+                && program.is_absolute()
+                && program.metadata().is_ok_and(|m| m.is_file()
+                    && m.permissions().mode() & 0o111 != 0
+                    && m.permissions().mode() & 0o022 == 0),
+            "large_file_transfer requires a trusted absolute executable and cloud mode"
+        );
+    }
+    cfg.doc
+        .validate(cfg.mode() == Mode::Local, cfg.large_file_transfer.is_some())?;
     ensure!(
         (1..=cfg.audio_transport_limit()).contains(&cfg.audio_input_limit()),
         "max_audio_input_bytes outside Telegram transport limit"
