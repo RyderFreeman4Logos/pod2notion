@@ -32,7 +32,8 @@ if name == "hymt":
     opt = parser.parse_args(args)
     opt.output.write_text(f"Translation ({opt.lang})\n" + opt.source.read_text())
 elif name == "md2audio":
-    assert args.pop(0) == "synth" and "--no-strip" not in args
+    assert args.pop(0) == "synth"
+    parser.add_argument("--no-strip", action="store_true", required=True)
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument("--voice", required=True)
     parser.add_argument("--volume")

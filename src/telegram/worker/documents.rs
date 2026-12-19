@@ -41,6 +41,7 @@ impl Output {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     pub(super) enabled: bool,
+    full_delivery_chats: Vec<i64>,
     default_outputs: Vec<Output>,
     default_target: Target,
     max_document_bytes: u64,
@@ -54,6 +55,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: true,
+            full_delivery_chats: vec![],
             default_outputs: vec![Output::Translate, Output::TranslatedAudio],
             default_target: Target::Auto,
             max_document_bytes: CLOUD_LIMIT,
@@ -76,6 +78,10 @@ impl Config {
             !self.default_outputs.is_empty(),
             "configure at least one default document output"
         );
+        ensure!(
+            self.full_delivery_chats.iter().all(|&id| id < 0),
+            "full_delivery_chats requires negative Telegram group IDs"
+        );
         if let Some(root) = &self.local_file_root {
             ensure!(
                 local
@@ -97,16 +103,23 @@ impl Config {
         Ok(())
     }
 
-    fn options(&self, caption: &str, username: &str) -> Result<Option<Options>> {
+    fn options(
+        &self,
+        caption: &str,
+        username: &str,
+        chat: i64,
+        forwarded: bool,
+    ) -> Result<Option<Options>> {
         ensure!(caption.chars().count() <= 1024, "{CAPTION_HELP}");
-        let mut options = Options {
-            to: self.default_target,
-            ocr_hosted: self.ocr_hosted,
-            orig_voice_zh: self.orig_voice_zh.clone(),
-            orig_voice_en: self.orig_voice_en.clone(),
-            ..Default::default()
-        };
+        let full = self.full_delivery_chats.contains(&chat);
         let mut words = caption.split_whitespace();
+        let forwarded_note = full
+            && forwarded
+            && !words
+                .clone()
+                .next()
+                .is_some_and(|w| w.starts_with('/') || w.starts_with("--"));
+        let mut options = Options::default();
         let mut target = None;
         while let Some(word) = words.next() {
             let token = if let Some(command) = word.strip_prefix('/') {
@@ -127,6 +140,7 @@ impl Config {
                 "tr-audio" | "trans-audio" | "译文音频" => {
                     Output::TranslatedAudio.select(&mut options)
                 }
+                "all" | "全套" if full => options.all = true,
                 "all" | "全套" => {
                     Output::OrigAudio.select(&mut options);
                     Output::TranslatedAudio.select(&mut options);
@@ -144,18 +158,35 @@ impl Config {
                         _ => bail!("{CAPTION_HELP}"),
                     });
                 }
+                _ if forwarded_note => {
+                    // A forwarded title can start with a selector such as "All".
+                    options = Options::default();
+                    target = None;
+                    break;
+                }
                 _ => bail!("{CAPTION_HELP}"),
             }
         }
         if !options.orig_audio && !options.translate {
-            for output in &self.default_outputs {
-                output.select(&mut options);
+            if full {
+                options.all = true;
+            } else {
+                for output in &self.default_outputs {
+                    output.select(&mut options);
+                }
             }
         }
-        if let Some(target) = target {
-            options.to = target;
-        }
-        Ok(Some(options))
+        Ok(Some(Options {
+            to: target.unwrap_or(if options.all {
+                Target::Auto
+            } else {
+                self.default_target
+            }),
+            ocr_hosted: self.ocr_hosted,
+            orig_voice_zh: self.orig_voice_zh.clone(),
+            orig_voice_en: self.orig_voice_en.clone(),
+            ..options
+        }))
     }
 }
 
@@ -170,14 +201,19 @@ pub(super) struct Document {
 
 impl Document {
     pub(super) fn parse(
-        file: &Value,
-        caption: &str,
+        msg: &Value,
+        chat: i64,
         cfg: &crate::telegram::Config,
         bot: &str,
     ) -> Result<Option<Self>> {
-        let Some(mut options) = cfg.doc.options(caption, bot)? else {
+        let caption = msg["caption"].as_str().unwrap_or("");
+        let Some(mut options) =
+            cfg.doc
+                .options(caption, bot, chat, msg["forward_origin"].is_object())?
+        else {
             return Ok(None);
         };
+        let file = &msg["document"];
         let raw = file["file_name"]
             .as_str()
             .context("Document requires a filename with a supported extension.")?;
@@ -409,7 +445,10 @@ mod tests {
     #[test]
     fn captions_select_outputs_and_target() -> Result<()> {
         let cfg = Config::default();
-        let opts = |s| cfg.options(s, "ExampleBot")?.context("wrong bot");
+        let opts = |s| {
+            cfg.options(s, "ExampleBot", -1, false)?
+                .context("wrong bot")
+        };
         let default = opts("")?;
         assert!(default.translate && default.translated_audio && !default.orig_audio);
         let original = opts("/ORIG-AUDIO@examplebot --to EN")?;
@@ -422,9 +461,30 @@ mod tests {
                 && both.translated_audio
                 && matches!(both.to, Target::Zh)
         );
-        assert!(cfg.options("/tr@other", "ExampleBot")?.is_none());
+        assert!(cfg.options("/tr@other", "ExampleBot", -1, false)?.is_none());
         assert!(opts("translate --to").is_err());
         assert!(opts("unknown").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_configured_groups_accept_forwarded_titles() -> Result<()> {
+        let mut cfg = Config {
+            full_delivery_chats: vec![-7],
+            ..Default::default()
+        };
+        let opts = |s| cfg.options(s, "Bot", -7, true)?.context("wrong bot");
+        assert!(opts("All about maps")?.all);
+        assert!(opts("English / 中文 -- notes")?.all);
+        assert!(opts("全套")?.all);
+        let en = opts("--to en")?;
+        assert!(en.all && en.to == Target::En);
+        assert!(opts("/tr --to typo").is_err());
+        assert!(cfg.options("/all@other", "Bot", -7, true)?.is_none());
+        assert!(cfg.options("title", "Bot", -7, false).is_err());
+        assert!(cfg.options("title", "Bot", -8, true).is_err());
+        cfg.full_delivery_chats.push(7);
+        assert!(cfg.validate(false).is_err());
         Ok(())
     }
 }

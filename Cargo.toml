@@ -16,6 +16,7 @@ anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive", "env"] }
 icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

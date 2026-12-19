@@ -32,7 +32,7 @@ pub(crate) struct Options {
     /// Synthesize and export the translation.
     #[arg(long)]
     pub translated_audio: bool,
-    /// Export both audio files and the translation.
+    /// Export the original Markdown, original audio, translation and translated audio.
     #[arg(long)]
     pub all: bool,
     /// Translation target. Auto translates Chinese to English and other prose to Chinese.
@@ -107,36 +107,25 @@ pub fn supported(file: &Path) -> bool {
 }
 
 fn chinese(text: &str) -> bool {
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
-    let mut front = lines.clone();
-    if front.next().is_some_and(|l| l.trim_end() == "---")
-        && front.any(|l| matches!(l.trim_end(), "---" | "..."))
-    {
-        lines = front;
-    }
-    let mut fence = None;
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut skip = false;
     let (mut cjk, mut total) = (0u64, 0u64);
-    for line in lines {
-        let mut body = line.trim_start();
-        while let Some(quoted) = body.strip_prefix('>') {
-            body = quoted.trim_start();
-        }
-        if let Some(&marker @ (b'`' | b'~')) = body.as_bytes().first() {
-            let n = body.bytes().take_while(|&c| c == marker).count();
-            if let Some((open, len)) = fence {
-                if marker == open && n >= len && body[n..].trim().is_empty() {
-                    fence = None;
-                }
+    for event in Parser::new_ext(
+        text.trim_start_matches('\u{feff}'),
+        Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_TABLES,
+    ) {
+        let body = match event {
+            Event::Start(Tag::MetadataBlock(_) | Tag::CodeBlock(_)) => {
+                skip = true;
                 continue;
             }
-            if n >= 3 {
-                fence = Some((marker, n));
+            Event::End(TagEnd::MetadataBlock(_) | TagEnd::CodeBlock) => {
+                skip = false;
                 continue;
             }
-        }
-        if fence.is_some() {
-            continue;
-        }
+            Event::Text(t) if !skip => t,
+            _ => continue,
+        };
         for c in body.chars().filter(|c| !c.is_whitespace()) {
             total += 1;
             // hymt counts CJK scalars among non-whitespace prose at a 60% threshold.
@@ -272,6 +261,77 @@ fn export(blob: &Cached, dest: &Path, source: &fs::Metadata) -> Result<()> {
     Ok(())
 }
 
+// md2audio's default Markdown cleanup drops tables, code and everything after
+// "References". Render the visible text once, then disable that second pass.
+fn narration(markdown: &str) -> String {
+    use pulldown_cmark::{Event, Options, Parser, TagEnd};
+    let mut out = String::new();
+    for event in Parser::new_ext(
+        markdown,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+    ) {
+        match event {
+            Event::Text(s) | Event::Code(s) => out.push_str(&s),
+            Event::Html(s) => {
+                // Preserve text in HTML blocks without speaking attributes or image data.
+                let mut rest = s.as_ref();
+                while let Some((before, tag)) = rest.split_once('<')
+                    && let Some((_, after)) = tag.split_once('>')
+                {
+                    out.push_str(before);
+                    rest = after;
+                }
+                out.push_str(rest);
+            }
+            Event::End(TagEnd::TableCell) => out.push(' '),
+            Event::SoftBreak
+            | Event::HardBreak
+            | Event::Rule
+            | Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::CodeBlock
+                | TagEnd::Item
+                | TagEnd::TableHead
+                | TagEnd::TableRow,
+            ) => out.push('\n'),
+            _ => {}
+        }
+    }
+    out
+}
+
+// Keep inline article image bytes out of language detection and translation.
+// A missing or changed reference must not replace a valid cached translation.
+fn protect_images(md: &str) -> (String, Vec<(String, &str)>) {
+    let mut text = String::new();
+    let mut refs = vec![];
+    let mut rest = md;
+    while let Some(pos) = rest.find("data:image/") {
+        let (before, tail) = rest.split_at(pos);
+        text.push_str(before);
+        let end = tail
+            .find([')', '>', '"', '\'', ' ', '\t', '('])
+            .unwrap_or(tail.len());
+        let (uri, after) = tail.split_at(end);
+        if !uri.contains(";base64,") {
+            text.push_str(uri);
+            rest = after;
+            continue;
+        }
+        let key = format!(
+            "pod-image-{}-{}.png",
+            refs.len(),
+            &store::hash(uri.as_bytes())[..16]
+        );
+        text.push_str(&key);
+        refs.push((key, uri));
+        rest = after;
+    }
+    text.push_str(rest);
+    (text, refs)
+}
+
 fn synthesize(
     cache: &Path,
     input: &Cached,
@@ -279,6 +339,7 @@ fn synthesize(
     options: &Options,
 ) -> Result<(Cached, String)> {
     let key = store::hash(&serde_json::to_vec(&(
+        "complete-document-v1",
         &input.sum,
         voice,
         options.local_tts,
@@ -290,14 +351,19 @@ fn synthesize(
         options.resynthesize,
         |out| {
             let mut cmd = Command::new("md2audio");
-            cmd.args(["synth", "--voice", voice, "-o"]).arg(out);
+            let spoken = out.with_file_name("narration.md");
+            let text = narration(&fs::read_to_string(&input.path)?);
+            ensure!(!text.trim().is_empty(), "document has no readable text");
+            fs::write(&spoken, text)?;
+            cmd.args(["synth", "--no-strip", "--voice", voice, "-o"])
+                .arg(out);
             if options.local_tts {
                 cmd.arg("--local-tts");
             }
             if let Some(volume) = &options.volume {
                 cmd.arg("--volume").arg(volume);
             }
-            invoke(cmd.arg(&input.path)).map(|()| None)
+            invoke(cmd.arg(spoken)).map(|()| None)
         },
     )?;
     Ok((audio, key))
@@ -372,9 +438,11 @@ pub fn run(
     let plain = matches!(ext.as_str(), "md" | "markdown" | "txt");
     progress("Reading document");
     let normalized = stage(
-        &cache
-            .join("normalized")
-            .join(if plain { "text" } else { &ext }),
+        &cache.join("normalized").join(match ext.as_str() {
+            _ if plain => "text",
+            "pdf" if options.ocr_hosted => "pdf-hosted",
+            other => other,
+        }),
         "md",
         options.reconvert,
         |out| {
@@ -389,20 +457,31 @@ pub fn run(
                 fs::rename(snapshot, out)?;
             } else {
                 let mut cmd = Command::new("anydoc");
-                cmd.arg(snapshot).arg("-o").arg(out);
+                cmd.arg(&snapshot).arg("-o").arg(out);
                 if options.ocr_hosted {
                     cmd.args(["--ocr", "hosted"]);
                 }
-                invoke(&mut cmd)?;
+                if let Err(err) = invoke(&mut cmd) {
+                    if ext != "pdf" || !err.is::<OcrRequired>() || options.ocr_hosted {
+                        return Err(err);
+                    }
+                    // Mixed PDFs can have a text layer plus illustration-only pages.
+                    // Never opt into hosted OCR. A scan with no text remains an error.
+                    let mut fallback = Command::new("pdftotext");
+                    fallback.args(["-enc", "UTF-8"]).arg(&snapshot).arg(out);
+                    if invoke(&mut fallback).is_err() || fs::read_to_string(out)?.trim().is_empty()
+                    {
+                        return Err(err);
+                    }
+                    eprintln!("Using the PDF text layer only (no OCR).");
+                }
             }
             Ok(None)
         },
     )?;
-    let source_lang = if chinese(&fs::read_to_string(&normalized.path)?) {
-        "zh"
-    } else {
-        "en"
-    };
+    let original = fs::read_to_string(&normalized.path)?;
+    let (text, images) = protect_images(&original);
+    let source_lang = if chinese(&text) { "zh" } else { "en" };
     let target = match options.to {
         Target::Auto if source_lang == "zh" => "en",
         Target::Auto | Target::Zh => "zh",
@@ -427,6 +506,9 @@ pub fn run(
         export(blob, &dest, &source_meta)?;
         ready(kind, &dest, label.map(|label| (stem.as_str(), label)))
     };
+    if options.all {
+        deliver(Artifact::Transcript, &normalized, None, "md")?;
+    }
     if orig {
         progress("Synthesizing original audio");
         let (audio, _) = synthesize(
@@ -459,8 +541,29 @@ pub fn run(
                 if options.retranslate {
                     cmd.arg("--no-cache");
                 }
-                invoke(cmd.arg(&normalized.path))?;
+                if images.is_empty() {
+                    cmd.arg(&normalized.path);
+                } else {
+                    let input = out.with_file_name("protected.md");
+                    fs::write(&input, &text)?;
+                    cmd.arg(input);
+                }
+                invoke(&mut cmd)?;
                 let md = fs::read_to_string(out)?;
+                if !images.is_empty() {
+                    let mut rest = md.as_str();
+                    let mut restored = String::new();
+                    for (key, uri) in &images {
+                        let (before, after) = rest
+                            .split_once(key.as_str())
+                            .context("missing translated image reference")?;
+                        restored.push_str(before);
+                        restored.push_str(uri);
+                        rest = after;
+                    }
+                    restored.push_str(rest);
+                    fs::write(out, restored)?;
+                }
                 ensure!(!md.lines().any(|s| s == "Translation incomplete. Untranslated original paragraphs were retained unchanged. Body line numbers below exclude this notice."), "hymt returned an incomplete translation");
                 Ok(crate::edition::Hymt::default().version(executable))
             },
@@ -488,6 +591,17 @@ pub fn run(
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn visible_prose_and_table_cells_determine_language() {
+        assert!(chinese("| 项目 | 值 |\n|---|---|\n| 时间 | 今天 |"));
+        let text = "<div><img src=\"data:image/png;base64,AQID\"></div>\n\n后文";
+        let (hidden, refs) = protect_images(text);
+        assert_eq!(refs.len(), 1);
+        assert!(!hidden.contains("AQID"));
+        let spoken = narration(text);
+        assert!(spoken.contains("后文") && !spoken.contains("AQID"));
+    }
 
     #[test]
     fn only_anydoc_exit_three_identifies_ocr() {
