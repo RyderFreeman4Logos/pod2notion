@@ -101,6 +101,14 @@ class Workflow(unittest.TestCase):
     def tools(self):
         return [call[0] for call in self.calls]
 
+    def parallel_calls(self, *, converted=False, speech=True):
+        start = int(converted)
+        self.assertEqual(self.tools()[:start], ["anydoc"] if converted else [])
+        pair = self.calls[start:start + 2]
+        self.assertCountEqual([call[0] for call in pair], ["md2audio", "hymt"])
+        self.assertEqual(self.tools()[start + 2:], ["md2audio"] if speech else [])
+        return {call[0]: call for call in pair}
+
     def test_all_includes_source_and_complete_audio_even_after_references(self):
         original = ("# 标题\n\n" + "这是中文原稿。" * 40 +
                     "\n\n![图注](data:image/png;base64," + "AQID" * 4000 + ")\n"
@@ -108,8 +116,8 @@ class Workflow(unittest.TestCase):
                     "\n```\n代码内容\n```\n\n最后的文字。\n")
         self.source.write_text(original)
         self.invoke("--all")
-        self.assertEqual(self.tools(), ["md2audio", "hymt", "md2audio"])
-        self.assertEqual(self.calls[1][self.calls[1].index("-l") + 1], "en")
+        translation_call = self.parallel_calls()["hymt"]
+        self.assertEqual(translation_call[translation_call.index("-l") + 1], "en")
         source, speech, translation, translated_speech = self.exports
         self.assertEqual(source.name, "notes.original.md")
         self.assertEqual(source.read_text(), original)
@@ -152,20 +160,24 @@ class Workflow(unittest.TestCase):
                 original = f"第{i}页。中文正文，这是需要朗读的一句话。\n"
                 self.source.write_text(original)
                 self.invoke(*args)
-                self.assertEqual(self.tools(), tools)
+                if tools[:2] == ["md2audio", "hymt"]:
+                    self.parallel_calls(speech=len(tools) == 3)
+                else:
+                    self.assertEqual(self.tools(), tools)
+                voices = [c[c.index("--voice") + 1] for c in self.calls if c[0] == "md2audio"]
+                self.assertEqual(voices, [
+                    "zh-CN-YunyangNeural" if i == 0 else "en-US-JennyNeural"
+                    for i, tool in enumerate(tools) if tool == "md2audio"
+                ])
                 for call in self.calls:
                     if call[0] == "hymt":
                         self.assertIn("en", call)
-                    elif call is self.calls[0]:
-                        self.assertIn("zh-CN-YunyangNeural", call)
-                    else:
-                        self.assertIn("en-US-JennyNeural", call)
                 self.assertEqual(self.source.read_text(), original)
 
         self.invoke("--all", "--to", "zh", "--orig-voice", "Original", "--trans-voice", "Translated")
-        self.assertEqual(self.tools(), ["md2audio", "hymt", "md2audio"])
-        self.assertIn("Original", self.calls[0])
-        self.assertIn("zh", self.calls[1])
+        first = self.parallel_calls()
+        self.assertIn("Original", first["md2audio"])
+        self.assertIn("zh", first["hymt"])
         self.assertIn("Translated", self.calls[2])
         self.invoke("--all", "--voice", "ambiguous", ok=False)
         self.assertEqual(self.tools(), [])
@@ -188,8 +200,8 @@ class Workflow(unittest.TestCase):
 
     def test_local_voice_overrides_select_only_melo_speaker(self):
         self.invoke("--all", "--orig-voice", "00", "--trans-voice", "0", "--local-tts")
-        self.assertEqual(self.tools(), ["md2audio", "hymt", "md2audio"])
-        for call in (self.calls[0], self.calls[2]):
+        first = self.parallel_calls()
+        for call in (first["md2audio"], self.calls[2]):
             self.assertEqual(call[call.index("--voice") + 1], "0")
         self.invoke("--orig-audio", "--local-tts", "--voice", "0")
         self.assertEqual(self.calls, [])
@@ -212,8 +224,7 @@ class Workflow(unittest.TestCase):
         self.env["LAYER"] = "中文正文。\n\f![配图](data:image/png;base64,AQID)"
         self.invoke("--all")
         self.assertEqual(self.exports[0].read_text(), self.env["LAYER"])
-        self.assertEqual(self.tools(), ["anydoc", "md2audio", "hymt", "md2audio"])
-        self.assertIn("en", self.calls[2])
+        self.assertIn("en", self.parallel_calls(converted=True)["hymt"])
         self.invoke("--all", "--ocr-hosted")
         self.assertEqual(self.tools()[0], "anydoc")
         self.assertIn("hosted", self.calls[0])
@@ -247,7 +258,7 @@ class Workflow(unittest.TestCase):
         self.source.write_bytes(b"input document")
         self.env["HYMT_FIXTURE_VERSION"] = "0.1.0"
         self.invoke("--all")
-        self.assertEqual(self.tools(), ["anydoc", "md2audio", "hymt", "md2audio"])
+        self.parallel_calls(converted=True)
         cache, = (self.root / "data/docs").iterdir()
         meta = json.loads((cache / "source.json").read_text())
         self.assertEqual(meta["blake3"], cache.name)
@@ -288,7 +299,7 @@ class Workflow(unittest.TestCase):
         self.assertNotEqual(second_mp3, first_mp3)
         self.assertEqual(first_mp3.read_bytes(), previous[first_mp3.name])
         self.invoke("--all", "--reconvert")
-        self.assertEqual(self.tools(), ["anydoc", "md2audio", "hymt", "md2audio"])
+        self.parallel_calls(converted=True)
         self.invoke("--all", "--reconvert")
         self.assertEqual(self.tools(), ["anydoc"])
         self.env["TAKE"] = "third"
@@ -306,6 +317,19 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(len(list(other.iterdir())), 4)
         self.assertEqual(self.source.read_bytes(), b"input document")
+
+    def test_parallel_retry_reuses_successful_branch(self):
+        for failed, remaining in (("md2audio", ["md2audio", "md2audio"]),
+                                  ("hymt", ["hymt", "md2audio"])):
+            with self.subTest(failed=failed):
+                self.source.write_text(f"Example for {failed}.")
+                self.env["FAIL_STAGE"] = failed
+                self.invoke("--all", ok=False)
+                self.parallel_calls(speech=False)
+                del self.env["FAIL_STAGE"]
+                self.invoke("--all")
+                self.assertEqual(self.tools(), remaining)
+                self.assertEqual(len(self.exports), 4)
 
     def test_failed_later_stage_resumes_and_target_switch_reuses_conversion(self):
         self.source = self.root / "slides.pptx"

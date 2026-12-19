@@ -915,6 +915,7 @@ fn run() -> Result<()> {
             &file,
             &output_dir,
             &options,
+            None,
             |_| {},
             |_, path, _| {
                 writeln!(io::stdout().lock(), "{}", path.display())?;
