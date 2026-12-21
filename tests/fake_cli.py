@@ -41,7 +41,9 @@ if tool == "hymt":
         Path(args[args.index("-o")+1]).write_text(notice+"\n\n"+source)
         sys.exit(0)
     lang = args[args.index("-l") + 1]
-    Path(args[args.index("-o") + 1]).write_text(f"{lang} {source}")
+    fixture = root / "hymt-translations.json"
+    translations = json.loads(fixture.read_text()) if fixture.exists() else {}
+    Path(args[args.index("-o") + 1]).write_text(translations.get(source, f"{lang} {source}"))
     sys.exit(0)
 if tool == "md2audio":
     edge_policy = "md2audio.lexical.edge.v1"

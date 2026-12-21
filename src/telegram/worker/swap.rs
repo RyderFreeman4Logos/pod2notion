@@ -243,14 +243,14 @@ impl Worker<'_> {
         let (result, label) =
             edition::swap_saved_locked(ep, &pin.episode, pin.language, &[], Some(pin), &dest)?;
         let meta = store::read(&ep.join("metadata.json"))?;
-        let title = self.deliver_metadata(job, path, &meta, Some((ep, pin.language)))?;
+        self.deliver_metadata(job, path, &meta, Some((ep, pin.language)))?;
         self.deliver(
             job,
             path,
             ep,
             (
                 &format!("{} r{}/t{}", pin.episode, pin.revision, pin.generation),
-                Some(&title),
+                Some(&meta),
             ),
             (Artifact::Speech, &result, Some(&label)),
         )

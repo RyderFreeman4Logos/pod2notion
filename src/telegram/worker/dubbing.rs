@@ -179,7 +179,7 @@ impl Worker<'_> {
         let share = TelegramShare::read(&ep, &pin.episode, &pin.approval, job.chat, job.topic)?;
         let (audio, translation) = share.audio(&ep)?;
         let meta: crate::media::Metadata = store::read(&ep.join("metadata.json"))?;
-        let title = self.deliver_metadata(job, path, &meta, Some((&ep, share.language)))?;
+        self.deliver_metadata(job, path, &meta, Some((&ep, share.language)))?;
         let label = format!(
             "{} r{}-{}-{}",
             pin.episode,
@@ -191,7 +191,7 @@ impl Worker<'_> {
             job,
             path,
             &ep,
-            (&label, Some(&title)),
+            (&label, Some(&meta)),
             (Artifact::DubbedSpeech, &audio, Some(&translation)),
         )?;
         job.notice = Some("AI-translated dubbed audio delivered.".into());

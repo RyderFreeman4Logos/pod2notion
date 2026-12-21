@@ -17,6 +17,13 @@ if name == "hymt" and args == ["--version"]:
         print("hymt", version.read_text().strip(), "(git 0123456789abcdef)")
         sys.exit(0)
     sys.exit(2)
+if name == "hymt" and "-o" in args:
+    assert not {"POD2NOTION_TELEGRAM_TOKEN", "ELEVENLABS_API_KEY"}.intersection(os.environ)
+    assert args[args.index("-l") + 1] == "zh"
+    with (root / "title-calls").open("a") as log:
+        print(sys.stdin.read(), file=log)
+    Path(args[args.index("-o") + 1]).write_text("中文/会议纪要")
+    sys.exit(0)
 if (root / "overlap").is_fifo():
     signal.alarm(10)
     with (root / "overlap").open("w" if name == "hymt" else "r"):
