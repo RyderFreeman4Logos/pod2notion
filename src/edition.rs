@@ -364,15 +364,9 @@ fn saved_transcript_version(
     )
 }
 
-pub(crate) fn translate_turn(
-    hymt: &mut Hymt,
-    dir: &Path,
-    lang: Language,
-    source: &str,
-    fresh: bool,
-) -> Result<Translation> {
+pub(crate) fn cached_turn(dir: &Path, source: &str) -> Result<Option<Translation>> {
     let cache = translation_checkpoint(dir, source);
-    if cache.exists() {
+    if cache.try_exists()? {
         let mut tr: Translation = read(&cache)?;
         ensure!(
             tr.blake3 == hash(tr.text.as_bytes()),
@@ -386,6 +380,19 @@ pub(crate) fn translate_turn(
             cache.display()
         );
         tr.text = normalized;
+        return Ok(Some(tr));
+    }
+    Ok(None)
+}
+
+pub(crate) fn translate_turn(
+    hymt: &mut Hymt,
+    dir: &Path,
+    lang: Language,
+    source: &str,
+    fresh: bool,
+) -> Result<Translation> {
+    if let Some(tr) = cached_turn(dir, source)? {
         return Ok(tr);
     }
     let tmp = tempfile::tempdir_in(dir)?;
@@ -418,7 +425,7 @@ pub(crate) fn translate_turn(
         text,
         hymt_version: hymt.version(executable),
     };
-    save(&cache, &tr)?;
+    save(&translation_checkpoint(dir, source), &tr)?;
     Ok(tr)
 }
 

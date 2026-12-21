@@ -2,6 +2,7 @@
 use super::{Job, Worker, check_space, storage_used, store};
 use crate::{
     doc::{self, Options, Target},
+    edition::{self, Hymt, Language},
     filename::component,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -427,6 +428,28 @@ impl Worker<'_> {
                     ),
                 };
                 job.filename = stem.to_owned();
+                if label.is_some_and(|l| l.starts_with("zh."))
+                    && job.translated_title.is_none()
+                    && stem.chars().any(|ch| ch.is_ascii_alphabetic())
+                {
+                    // Documents have no translated episode metadata. Name both outputs once.
+                    let title = edition::translate_turn(
+                        &mut Hymt::default(),
+                        &workspace,
+                        Language::Zh,
+                        stem,
+                        false,
+                    );
+                    job.translated_title = Some(match title {
+                        Ok(t) => t.text.chars().take(1024).collect(),
+                        Err(_) => {
+                            eprintln!(
+                                "Document title translation unavailable; keeping the original name"
+                            );
+                            stem.to_owned()
+                        }
+                    });
+                }
                 self.deliver(
                     job,
                     path,

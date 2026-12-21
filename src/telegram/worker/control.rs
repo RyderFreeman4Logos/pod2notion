@@ -824,12 +824,23 @@ impl StageEvents for Delivery<'_, '_> {
         let lang = self
             .job
             .translation_language(self.worker.cfg.telegram.language);
-        let title = match kind {
+        match kind {
             Artifact::OriginalAudio => self
                 .worker
                 .deliver_metadata(self.job, self.path, self.meta, None)?,
-            Artifact::Transcript => self.meta.title.clone(),
-            Artifact::Speech if self.job.verify_edge => self.job.title.clone(),
+            Artifact::Transcript => (),
+            Artifact::Speech if self.job.verify_edge => {
+                // Legacy receipts predate translated_title. Never run HYMT during verified replay.
+                if self.job.translated_title.is_none() && lang == crate::edition::Language::Zh {
+                    let dir = self
+                        .episode_dir
+                        .join("metadata-translations")
+                        .join(lang.code());
+                    if let Ok(Some(title)) = crate::edition::cached_turn(&dir, &self.meta.title) {
+                        self.job.translated_title = Some(title.text.chars().take(1024).collect());
+                    }
+                }
+            }
             Artifact::Translation | Artifact::Speech | Artifact::DubbedSpeech => {
                 self.worker.deliver_metadata(
                     self.job,
@@ -843,7 +854,7 @@ impl StageEvents for Delivery<'_, '_> {
             self.job,
             self.path,
             &self.worker.root.join("episodes").join(ep),
-            (&format!("{ep} {rev}"), Some(&title)),
+            (&format!("{ep} {rev}"), Some(self.meta)),
             (kind, file, translation),
         )?;
         if kind == Artifact::Speech && !self.job.verify_edge {

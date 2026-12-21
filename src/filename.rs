@@ -47,11 +47,27 @@ pub fn component(value: &str) -> String {
 
 pub fn stem(title: &str, id: &str) -> String {
     let title = component(&title.chars().take(70).collect::<String>());
+    let id = bounded_id(id);
+    format!("{}_{}", prefix(&title, MAX_STEM - id.len() - 1), id)
+}
+
+fn bounded_id(id: &str) -> String {
     let mut id = component(id);
     if id.len() > 100 {
         id = format!("{}-{}", prefix(&id, 86), &hash(id.as_bytes())[..12]);
     }
-    format!("{}_{}", prefix(&title, MAX_STEM - id.len() - 1), id)
+    id
+}
+
+/// Reserve the platform ID alongside the edition and part number when shortening a title.
+#[cfg(any(test, feature = "telegram-bot", feature = "telegram-tdlib"))]
+pub fn translated_episode(title: &str, id: &str, suffix: &str) -> String {
+    let title = component(&title.chars().take(70).collect::<String>());
+    let tail = format!("_{}{suffix}", bounded_id(id));
+    if tail.len() > 240 - 13 {
+        return translated(&stem(&title, id), suffix);
+    }
+    translated(&title, &tail)
 }
 
 /// Move the translator from the stored edition label to the end of the export name.
@@ -97,6 +113,16 @@ mod tests {
         let first = translated(&format!("{long}a"), &suffix);
         assert!(first.len() <= 240 && first.ends_with(&suffix));
         assert_ne!(first, translated(&format!("{long}b"), &suffix));
+    }
+
+    #[test]
+    fn localized_episode_keeps_its_source_id_and_complete_suffix() {
+        let suffix =
+            ".zh.r1-t1-0123456789ab.audio-123456789abc.swapped.part001-of-003.hymt-v0.1.0.mp3";
+        let id = "2134000000000000000";
+        let name = translated_episode(&"中文标题".repeat(60), id, suffix);
+        assert!(name.starts_with("中文标题") && name.len() <= 240);
+        assert!(name.ends_with(&format!("_{id}{suffix}")));
     }
 
     #[test]

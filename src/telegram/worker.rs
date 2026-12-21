@@ -132,6 +132,9 @@ struct Job {
     requester: String,
     #[serde(default)]
     title: String,
+    // Strict Edge retries can run after metadata checkpoints have been removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    translated_title: Option<String>,
     #[serde(default)]
     filename: String,
     #[serde(default)]
@@ -328,6 +331,9 @@ impl Job {
         self.enable_auto_swap();
         self.metadata = None;
         self.translated_metadata = None;
+        if self.document.is_some() {
+            self.translated_title = None;
+        }
         for part in &mut self.sent {
             part.delivered = false;
         }
@@ -685,6 +691,7 @@ impl Worker<'_> {
         job.verification_sibling = true;
         job.filename.clone_from(&ordinary.filename);
         job.title.clone_from(&ordinary.title);
+        job.translated_title.clone_from(&ordinary.translated_title);
         Ok(())
     }
     fn edge_edition(&self, edition: Edition) -> Result<Edition> {
@@ -701,7 +708,7 @@ impl Worker<'_> {
         job: &mut Job,
         path: &Path,
         artifact_root: &Path,
-        (label, caption_title): (&str, Option<&str>),
+        (label, meta): (&str, Option<&crate::media::Metadata>),
         (kind, file, translation): (Artifact, &Path, Option<&str>),
     ) -> Result<()> {
         let cfg = &self.cfg.telegram;
@@ -728,6 +735,13 @@ impl Worker<'_> {
             Some(pin) => self.dubbing_language(job, pin)?,
             None => job.translation_language(cfg.language),
         };
+        let translated_title = translation.and(job.translated_title.as_deref());
+        let title = translated_title
+            .or_else(|| meta.map(|m| m.title.as_str()))
+            .unwrap_or(&job.title)
+            .to_owned();
+        let chinese_name =
+            translated_title.is_some() && translation.is_some_and(|l| l.starts_with("zh."));
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
             let smaller = job
@@ -736,6 +750,15 @@ impl Worker<'_> {
                 .filter(|_| swapped)
                 .map_or_else(|| job.smaller.contains(&kind), |swap| swap.smaller);
             let budget = if smaller { reduced } else { self.bot.budget };
+            let translated_name = |suffix: &str| match meta {
+                Some(m) if chinese_name => {
+                    crate::filename::translated_episode(&title, &m.id, suffix)
+                }
+                None if chinese_name => {
+                    crate::filename::translated(&crate::filename::component(&title), suffix)
+                }
+                _ => crate::filename::translated(&job.filename, suffix),
+            };
             let parts = if is_audio {
                 audio::prepare(
                     &self.root.join("telegram/audio"),
@@ -755,7 +778,7 @@ impl Worker<'_> {
                 let stem = match translation {
                     Some(label) => {
                         let suffix = crate::filename::translation_suffix(label, "", "");
-                        crate::filename::translated(&job.filename, &suffix)
+                        translated_name(&suffix)
                     }
                     None => crate::filename::component(&format!(
                         "{}.{revision}-original",
@@ -797,7 +820,7 @@ impl Worker<'_> {
                     localized = format!(" {local} {part_number}{variant}");
                     localized.as_str()
                 };
-                let title = caption_title.unwrap_or(&job.title);
+                let title = title.as_str();
                 let caption = if title.is_empty() {
                     receipt_label.clone()
                 } else {
@@ -844,7 +867,7 @@ impl Worker<'_> {
                 let extension = format!(".{ext}");
                 let (filename, track_title) = if let Some(label) = translation {
                     let suffix = crate::filename::translation_suffix(label, &number, &extension);
-                    let filename = crate::filename::translated(&job.filename, &suffix);
+                    let filename = translated_name(&suffix);
                     let title = if title.is_empty() {
                         &job.filename
                     } else {

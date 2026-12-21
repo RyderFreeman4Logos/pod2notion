@@ -146,7 +146,7 @@ impl Worker<'_> {
         path: &Path,
         meta: &Metadata,
         translated_episode: Option<(&Path, edition::Language)>,
-    ) -> Result<String> {
+    ) -> Result<()> {
         let translated = translated_episode.is_some();
         let mut heading = "Episode";
         let mut title = meta.title.as_str();
@@ -245,6 +245,9 @@ impl Worker<'_> {
                 .message_id = Some(id);
             store::save(path, job)?;
         }
-        Ok(title.to_owned())
+        if translated {
+            job.translated_title = Some(title.chars().take(1024).collect());
+        }
+        Ok(())
     }
 }
