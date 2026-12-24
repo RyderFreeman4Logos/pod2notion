@@ -687,6 +687,58 @@ pub(super) struct Delivery<'a, 'b> {
     pub(super) remaining: f64,
 }
 impl Delivery<'_, '_> {
+    fn deliver_translation(
+        &mut self,
+        episode: &str,
+        revision: &str,
+        translated: &Path,
+        lang: crate::edition::Language,
+        translation: Option<&str>,
+        confirmed: bool,
+    ) -> Result<()> {
+        // Cache any missing language before the Markdown receipt makes Edge retries cache-only.
+        if self.job.confirmed_translation().is_none() {
+            self.job.subtitles_pending = self.worker.cfg.telegram.subtitles;
+        }
+        let rev = revision.split('/').next().unwrap_or(revision);
+        let pair = if self.job.subtitles_pending {
+            self.job.stage = "subtitle preparation".into();
+            self.worker.progress.set(&self.job.stage);
+            crate::subtitles::prepare(&self.episode_dir.join(rev), translated, lang, confirmed)?
+        } else {
+            None
+        };
+        if !confirmed {
+            self.worker.deliver(
+                self.job,
+                self.path,
+                self.episode_dir,
+                (&format!("{episode} {revision}"), Some(self.meta)),
+                (Artifact::Translation, translated, translation),
+            )?;
+        }
+        if !self.job.subtitles_pending {
+            return Ok(());
+        }
+        if let Some([en, zh]) = pair {
+            for (kind, file) in [
+                (Artifact::EnglishSubtitle, en),
+                (Artifact::ChineseSubtitle, zh),
+            ] {
+                self.worker.deliver(
+                    self.job,
+                    self.path,
+                    self.episode_dir,
+                    (&format!("{episode} {rev}"), Some(self.meta)),
+                    (kind, &file, None),
+                )?;
+            }
+        }
+        self.job.subtitles_pending = false;
+        self.job.stage = "TTS".into();
+        store::save(self.path, self.job)
+    }
+
     fn check_cost(
         &mut self,
         episode: &str,
@@ -806,7 +858,7 @@ impl StageEvents for Delivery<'_, '_> {
         translation: Option<&str>,
     ) -> Result<()> {
         if self.job.verify_edge
-            && let Some((receipt, _)) = self.job.confirmed_translation()
+            && let Some((receipt, lang)) = self.job.confirmed_translation()
         {
             match kind {
                 Artifact::OriginalAudio | Artifact::Transcript => return Ok(()),
@@ -816,7 +868,7 @@ impl StageEvents for Delivery<'_, '_> {
                         super::part_variant(&label, file)? == receipt.variant,
                         "saved translation differs from its confirmed Telegram receipt"
                     );
-                    return Ok(());
+                    return self.deliver_translation(ep, rev, file, lang, translation, true);
                 }
                 _ => {}
             }
@@ -828,7 +880,7 @@ impl StageEvents for Delivery<'_, '_> {
             Artifact::OriginalAudio => self
                 .worker
                 .deliver_metadata(self.job, self.path, self.meta, None)?,
-            Artifact::Transcript => (),
+            Artifact::Transcript | Artifact::EnglishSubtitle | Artifact::ChineseSubtitle => (),
             Artifact::Speech if self.job.verify_edge => {
                 // Legacy receipts predate translated_title. Never run HYMT during verified replay.
                 if self.job.translated_title.is_none() && lang == crate::edition::Language::Zh {
@@ -850,6 +902,9 @@ impl StageEvents for Delivery<'_, '_> {
                 )?
             }
         };
+        if kind == Artifact::Translation {
+            return self.deliver_translation(ep, rev, file, lang, translation, false);
+        }
         self.worker.deliver(
             self.job,
             self.path,

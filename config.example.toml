@@ -49,6 +49,7 @@ model = "scribe_v3"
 # asr_usd_per_hour = 0.20   # estimate for the operator's plan
 # max_pending_per_user = 2
 # language = "zh"               # or "en"
+# subtitles = true              # send .en.srt and .zh.srt for timed episodes
 # voices = ["zh-TW-HsiaoChenNeural"]
 # random_reuse = false         # require a distinct voice per speaker. Default allows ranked sharing.
 # single_voice = false

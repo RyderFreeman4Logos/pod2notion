@@ -50,6 +50,10 @@ struct Sent {
 }
 impl Sent {
     fn translation_language(&self, stem: &str) -> Option<crate::edition::Language> {
+        // Both languages are attached regardless of which one was translated.
+        if self.filename.ends_with(".srt") {
+            return None;
+        }
         let label = match &self.translation {
             Some(label) => label.as_str(),
             None => self.filename.strip_prefix(stem)?.strip_prefix('.')?,
@@ -99,6 +103,8 @@ struct Job {
     status: Status,
     stage: String,
     sent: Vec<Sent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    subtitles_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<metadata::DeliveryState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -735,13 +741,21 @@ impl Worker<'_> {
             Some(pin) => self.dubbing_language(job, pin)?,
             None => job.translation_language(cfg.language),
         };
-        let translated_title = translation.and(job.translated_title.as_deref());
+        let subtitle = match kind {
+            Artifact::EnglishSubtitle => Some(crate::edition::Language::En),
+            Artifact::ChineseSubtitle => Some(crate::edition::Language::Zh),
+            _ => None,
+        };
+        let translated_title = job
+            .translated_title
+            .as_deref()
+            .filter(|_| translation.is_some() || subtitle == Some(lang));
         let title = translated_title
             .or_else(|| meta.map(|m| m.title.as_str()))
             .unwrap_or(&job.title)
             .to_owned();
-        let chinese_name =
-            translated_title.is_some() && translation.is_some_and(|l| l.starts_with("zh."));
+        let localized_name = translated_title.is_some()
+            && (subtitle.is_some() || translation.is_some_and(|l| l.starts_with("zh.")));
         let reduced = cfg.retry_upload_bytes.unwrap_or(self.bot.budget * 4 / 5);
         loop {
             let smaller = job
@@ -751,10 +765,10 @@ impl Worker<'_> {
                 .map_or_else(|| job.smaller.contains(&kind), |swap| swap.smaller);
             let budget = if smaller { reduced } else { self.bot.budget };
             let translated_name = |suffix: &str| match meta {
-                Some(m) if chinese_name => {
+                Some(m) if localized_name => {
                     crate::filename::translated_episode(&title, &m.id, suffix)
                 }
-                None if chinese_name => {
+                None if localized_name => {
                     crate::filename::translated(&crate::filename::component(&title), suffix)
                 }
                 _ => crate::filename::translated(&job.filename, suffix),
@@ -802,6 +816,8 @@ impl Worker<'_> {
                 let suffix = format!(" {kind:?} {part_number}{edition}");
                 let receipt_label = format!("{label}{suffix}");
                 let local = match (job.document.is_none(), lang, kind) {
+                    (_, _, Artifact::EnglishSubtitle) => "English subtitles",
+                    (_, _, Artifact::ChineseSubtitle) => "中文字幕",
                     (true, crate::edition::Language::Zh, Artifact::Translation) => "中文译文",
                     (true, crate::edition::Language::Zh, Artifact::Speech) => "中文配音",
                     (true, crate::edition::Language::Zh, Artifact::DubbedSpeech) => {
@@ -865,7 +881,9 @@ impl Worker<'_> {
                     String::new()
                 };
                 let extension = format!(".{ext}");
-                let (filename, track_title) = if let Some(label) = translation {
+                let (filename, track_title) = if let Some(language) = subtitle {
+                    (translated_name(&format!(".{}.srt", language.code())), None)
+                } else if let Some(label) = translation {
                     let suffix = crate::filename::translation_suffix(label, &number, &extension);
                     let filename = translated_name(&suffix);
                     let title = if title.is_empty() {
@@ -950,7 +968,9 @@ impl Worker<'_> {
             _ if job.document.is_some() => "document processing",
             Artifact::OriginalAudio => "ASR",
             Artifact::Transcript => "translation",
-            Artifact::Translation => "TTS",
+            Artifact::Translation if job.subtitles_pending => "subtitles",
+            Artifact::EnglishSubtitle => "subtitles",
+            Artifact::Translation | Artifact::ChineseSubtitle => "TTS",
             Artifact::Speech if self.publish(job) => "publication",
             Artifact::Speech | Artifact::DubbedSpeech => "completion",
         }
@@ -1351,7 +1371,10 @@ impl Worker<'_> {
                         } else if e.is::<TooLarge>()
                             && matches!(
                                 job.stage.as_str(),
-                                "Transcript upload" | "Translation upload"
+                                "Transcript upload"
+                                    | "Translation upload"
+                                    | "EnglishSubtitle upload"
+                                    | "ChineseSubtitle upload"
                             )
                         {
                             "Increase the document upload budget or use the local Bot API, then send /resume URL.".into()

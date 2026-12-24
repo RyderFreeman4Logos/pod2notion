@@ -11,6 +11,8 @@ mod render;
 mod second_pass;
 mod store;
 #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+mod subtitles;
+#[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
 mod telegram;
 mod url_norm;
 use anyhow::{Context, Result, bail, ensure};
@@ -398,6 +400,10 @@ enum Artifact {
     Speech,
     #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
     DubbedSpeech,
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    EnglishSubtitle,
+    #[cfg(any(feature = "telegram-bot", feature = "telegram-tdlib"))]
+    ChineseSubtitle,
 }
 
 /// All callbacks run under the episode lock. Returning an error stops the pipeline.

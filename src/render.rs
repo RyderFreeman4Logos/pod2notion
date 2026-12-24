@@ -1984,6 +1984,10 @@ pub fn export_format(fmt: Format, doc: &Document, segs: &[Segment]) -> String {
     if fmt == Format::Md {
         return doc.markdown.clone();
     }
+    subtitle_text(fmt, segs)
+}
+
+pub(crate) fn subtitle_text(fmt: Format, segs: &[Segment]) -> String {
     let mut out = if fmt == Format::Vtt {
         "WEBVTT\n\n".into()
     } else {

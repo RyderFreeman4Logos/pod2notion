@@ -423,6 +423,12 @@ Listen to either version to choose which voice assignment fits the host and gues
 
 After admission and any required cost confirmation, the bot sends the full cached title and description before the episode attachments. Long metadata arrives in numbered text messages in the request's topic. If Telegram would rewrite a character, the bot labels the affected field and uses reversible `\u{...}` escapes and `\\` for a literal backslash. Confirmed metadata is skipped on `/resume URL`. If the response was lost and the text arrived, reply to that metadata message with `/resume URL` to record the delivery. The bot sends the translated title and description before the translated transcript, using the configured translation language. These messages use the same delivery receipts.
 
+Timed episodes also send two UTF-8 SubRip documents, `.en.srt` and `.zh.srt`, to the original chat and topic after the translated Markdown. They follow the **original media clock**. ASR segments supply the timings. Within a translated paragraph, cue boundaries are estimated from the original segment lengths and nearby punctuation. Do not use these times to synchronize the synthesized audio. If the source and translated transcript do not cover both languages, HY-MT supplies the missing language from the cached transcript. No extra ASR pass is needed.
+
+For an episode with unreliable ASR timings, an operator can place a matched pair in `rN/subtitles/{en.srt,zh.srt}` alongside `verified.json`. Set `audio_hash` to the revision plan's original audio hash, and `en_sha256` and `zh_sha256` to the file digests. The bot uses the pair together and rejects mismatches.
+
+Each subtitle has its own delivery receipt. Use `/resume` after an interrupted upload or `/resend` for another copy. Swapping voices never sends an extra pair. Document-only jobs have no media clock. Set `subtitles = false` under `[telegram]` to disable subtitle delivery.
+
 When audio needs multiple Telegram attachments, the bot preserves the byte-identical full original or translated input before it uploads the first part. The operator log prints the path under `$XDG_CACHE_HOME/pod2notion/telegram/unsplit/<BLAKE3>/`, with `~/.cache` as the default XDG cache. `[telegram] unsplit_cache_bytes` defaults to 5 GB. Set it to `0` to disable new copies. The cache counts towards `max_data_bytes`, including on a separate volume. When making room for a new copy, the bot evicts the oldest cache entries by modification time. If the full file still cannot fit or fails verification, the upload pauses before sending any new part. `retain_audio = false` still cleans the episode download after delivery. Its cache copy persists until eviction or manual removal from `unsplit/` while the worker is idle.
 
 Only an explicit `pod2notion telegram` command connects to the Bot API. Create a private bot using BotFather's `/newbot` and inject its token as `POD2NOTION_TELEGRAM_TOKEN` through your service's secret environment. Run `pod2notion telegram check` to verify the bot ID and effective upload budget. Both modes use the system curl executable and stream files with multipart uploads.
@@ -453,7 +459,7 @@ allowed_chats = [123456789]
 language = "zh"
 ```
 
-Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
+Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown, English and Chinese SRT files when enabled, and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
 
 Use `/help` for the audio defaults and recovery commands. The bot uses free Microsoft Edge preset voices by default. Use `/dub` for a separate, approved voice-cloned edition.
 

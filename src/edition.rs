@@ -211,7 +211,7 @@ fn ensure_translation_source(dir: &Path, expected: &TranslationSource) -> Result
     Ok(false)
 }
 
-fn translated_matches_canonical(
+pub(crate) fn translated_matches_canonical(
     canonical: &render::ParsedDocument,
     translated: &render::ParsedDocument,
 ) -> bool {
