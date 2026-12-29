@@ -429,6 +429,10 @@ pub(crate) trait StageEvents {
     fn edge_verified(&mut self, _: &str) -> Result<()> {
         Ok(())
     }
+    /// Admit the measured input before any delivery or paid submission, including cached jobs.
+    fn measured(&mut self, _duration: f64, _billable: f64) -> Result<()> {
+        Ok(())
+    }
     /// Estimate approval using episode duration and the audio still requiring new submissions.
     fn preflight(
         &mut self,
@@ -728,6 +732,9 @@ fn process_stages(
             if let Some(events) = &mut stages.0 {
                 events.preflight(id, &rev_name, audio.duration, seconds)?;
             }
+        }
+        if let Some(events) = &mut stages.0 {
+            events.measured(audio.duration, seconds)?;
         }
         stages.ready(
             id,

@@ -103,6 +103,9 @@ fn validate(settings: &crate::Config) -> Result<()> {
         }
     }
     let cfg = &settings.telegram;
+    if let Some(target) = &cfg.mcp {
+        target.validate(cfg)?;
+    }
     settings.casting.validate()?;
     cfg.casting_preference().validate()?;
     cfg.external_voices
