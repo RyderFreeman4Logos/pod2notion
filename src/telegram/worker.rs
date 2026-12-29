@@ -332,6 +332,13 @@ impl Job {
             .unwrap_or(fallback)
     }
 
+    fn deferred_alternate(&self) -> Option<&crate::edition::Baseline> {
+        self.auto_swap
+            .as_ref()
+            .filter(|swap| swap.deferred)
+            .map(|swap| &swap.baseline)
+    }
+
     fn start_delivery(&mut self) {
         self.smaller.clear();
         self.enable_auto_swap();
@@ -439,7 +446,7 @@ impl Bot {
         caption: &str,
         budget: u64,
         reuse: Option<&str>,
-    ) -> Result<(String, Option<i64>)> {
+    ) -> Result<(String, i64)> {
         let (chat, reply, topic) = target;
         let (method, field) = if audio {
             ("sendAudio", "audio")
@@ -479,7 +486,7 @@ impl Bot {
                 "wrong large file receipt"
             );
             // MTProto acknowledges a message, but does not issue a reusable Bot API file_id.
-            return Ok((String::new(), Some(message)));
+            return Ok((String::new(), message));
         }
         if bytes.len() > budget.min(self.budget) {
             return Err(TooLarge.into());
@@ -537,11 +544,11 @@ impl Bot {
             .as_str()
             .filter(|s| !s.is_empty() && s.len() <= 1024)
             .context("missing Telegram file ID")?;
-        let message_id = if message_topic(&msg) == topic {
-            msg["message_id"].as_i64().filter(|id| *id > 0)
-        } else {
-            None
-        };
+        ensure!(message_topic(&msg) == topic, "wrong delivery topic");
+        let message_id = msg["message_id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .context("missing Telegram delivery message ID")?;
         Ok((id.to_owned(), message_id))
     }
 }
@@ -918,8 +925,6 @@ impl Worker<'_> {
                 match id {
                     Ok((id, message_id)) => {
                         if let Some(casting) = casting {
-                            let message_id =
-                                message_id.context("missing Telegram casting message ID")?;
                             job.cast_messages.push(swap::CastMessage::new(
                                 message_id,
                                 job.topic,
@@ -937,6 +942,16 @@ impl Worker<'_> {
                             *s = receipt;
                         } else {
                             job.sent.push(receipt);
+                        }
+                        // Commit the final primary receipt and the restart point
+                        // in one rename, before any progress or publication update.
+                        if index + 1 == parts.len()
+                            && kind == Artifact::Speech
+                            && !swapped
+                            && !job.verify_edge
+                            && let Some(swap) = &mut job.auto_swap
+                        {
+                            swap.deferred = true;
                         }
                         store::save(path, job)?;
                     }
@@ -979,6 +994,9 @@ impl Worker<'_> {
         store::save(path, job)
     }
     fn process(&self, path: &Path, job: &mut Job) -> Result<()> {
+        if let Some(pin) = job.deferred_alternate().cloned() {
+            return self.finish_alternate(path, job, &pin);
+        }
         if let Some(pin) = job.dub.clone() {
             return self.process_dubbing(path, job, &pin);
         }
@@ -1168,24 +1186,34 @@ impl Worker<'_> {
             let (revision, _) = rev
                 .split_once('/')
                 .context("invalid verification revision")?;
-            let options = Export {
-                output_dir: dest,
-                ..Export::default()
-            };
-            let dir = ep.join(revision);
-            let transcript = crate::export(ep, &dir, id, &options)?;
-            let run = Run {
-                parent: self.cfg.telegram.notion_parent.clone(),
-                ..Run::default()
-            };
-            let parent = crate::destination(ep, &run, self.cfg)?;
-            let url =
-                crate::publish_transcript(ep, &dir, id, &transcript, parent.as_deref(), false)?;
-            if let Some(url) = url {
-                notice.push_str(&format!("\n{url}"));
-            }
+            self.publish_saved(ep, id, revision, &mut notice)?;
         }
         job.notice = Some(notice);
+        Ok(())
+    }
+
+    fn publish_saved(
+        &self,
+        ep: &Path,
+        id: &str,
+        revision: &str,
+        notice: &mut String,
+    ) -> Result<()> {
+        let options = Export {
+            output_dir: ep.join("delivery"),
+            ..Export::default()
+        };
+        let dir = ep.join(revision);
+        let transcript = crate::export(ep, &dir, id, &options)?;
+        let run = Run {
+            parent: self.cfg.telegram.notion_parent.clone(),
+            ..Run::default()
+        };
+        let parent = crate::destination(ep, &run, self.cfg)?;
+        let url = crate::publish_transcript(ep, &dir, id, &transcript, parent.as_deref(), false)?;
+        if let Some(url) = url {
+            notice.push_str(&format!("\n{url}"));
+        }
         Ok(())
     }
     fn announce(&self, path: &Path, job: &mut Job) -> Result<()> {
@@ -1251,9 +1279,17 @@ impl Worker<'_> {
         job.cleanup_episode = None;
         store::save(path, job)
     }
-    fn drain(&self) -> Result<()> {
+    fn drain(&self, once: bool) -> Result<bool> {
         super::limits::reconcile(&self.dir.with_file_name("ledger.json"), self.root)?;
-        for (path, mut job) in self.jobs()? {
+        // A finite snapshot gives waiting primary deliveries priority without
+        // starving alternates. New arrivals can overtake a swap for one poll.
+        let mut poll_now = false;
+        let mut jobs = self.jobs()?;
+        jobs.sort_by_key(|(_, job)| {
+            job.status == Status::Pending && job.deferred_alternate().is_some()
+        });
+        let mut jobs = std::collections::VecDeque::from(jobs);
+        while let Some((path, mut job)) = jobs.pop_front() {
             if job.status == Status::Done && job.notice.is_none() {
                 self.cleanup(&path, &mut job)?;
                 continue;
@@ -1287,7 +1323,9 @@ impl Worker<'_> {
                 if job.progress_id.is_none() {
                     self.announce(&path, &mut job)?;
                 }
-                self.progress.set(if job.document.is_some() {
+                self.progress.set(if job.deferred_alternate().is_some() {
+                    "Preparing alternate audio"
+                } else if job.document.is_some() {
                     "Downloading document"
                 } else {
                     "Downloading episode"
@@ -1303,6 +1341,14 @@ impl Worker<'_> {
                         job.status = Status::Done;
                         job.stage = "done".into();
                         store::save(&path, &job)?;
+                    }
+                    Err(e) if e.is::<swap::Deferred>() => {
+                        if once {
+                            jobs.push_back((path, job));
+                        } else {
+                            poll_now = true;
+                        }
+                        continue;
                     }
                     Err(_) if job.waiting() => store::save(&path, &job)?,
                     Err(e) => {
@@ -1402,7 +1448,7 @@ impl Worker<'_> {
                 self.cleanup(&path, &mut job)?;
             }
         }
-        Ok(())
+        Ok(poll_now)
     }
 }
 
@@ -1439,14 +1485,34 @@ pub(super) fn run(root: &Path, settings: &crate::Config, once: bool, file: &Path
             progress: Progress::default(),
             ownership: &ownership,
         };
-        w.drain()?;
+        let poll_now = w.drain(once)?;
         if done {
             break;
         }
+        // Do not acknowledge and reject an arrival just because a deferred
+        // alternate still occupies the last global or per-user slot.
+        let limit = if poll_now {
+            let jobs = w.jobs()?;
+            if jobs.iter().any(|(_, job)| {
+                job.status == Status::Pending
+                    && job.deferred_alternate().is_some()
+                    && !control::can_queue(
+                        &cfg.telegram,
+                        &jobs,
+                        job.user,
+                        cfg.telegram.owner_user_id == Some(job.user),
+                    )
+            }) {
+                continue;
+            }
+            1
+        } else {
+            cfg.telegram.max_queued.min(100)
+        };
         let mut cursor = Cursor::default();
         let updates=bot.request_with("getUpdates",false,||{
             cursor=Cursor::for_poll(&path)?;
-            Ok(json_args(json!({"offset":cursor.offset,"limit":cfg.telegram.max_queued.min(100),"timeout":if once {0} else {30},"allowed_updates":["message"]})))
+            Ok(json_args(json!({"offset":cursor.offset,"limit":limit,"timeout":if once || poll_now {0} else {30},"allowed_updates":["message"]})))
         })?;
         // A config edit during a long poll takes effect before accepting its returned messages.
         runtime.borrow_mut().reload();

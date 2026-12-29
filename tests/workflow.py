@@ -813,6 +813,50 @@ else:
                 self.assertEqual(saved.read_text(), "arbitrary damage\n")
                 self.assertFalse((t / "source.json").exists())
 
+    def test_dubbing_pipeline_resume(self):
+        for tool in ("md2audio", "hymt"):
+            (self.bin/tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        for marker in ("pipeline", "interrupt-translation", "interrupt-tts", "short"):
+            (self.root/marker).touch()
+        args = (URL, "--translate", "zh", "--audio", "--no-notion")
+        self.call(*args, success=False)
+        self.assertTrue((self.root/"warm-ready").exists())
+        spoken = self.root/"spoken"
+        self.assertGreaterEqual(len(spoken.read_text().splitlines()), 4)
+        tr = self.episode/"r1/translations/zh/t1"
+        self.assertFalse((tr/"transcript.md").exists())
+        self.call(*args, success=False)
+        self.assertTrue((tr/"transcript.md").exists())
+        self.assertFalse(list(tr.glob("audio-*/mp3.json")))
+        before = (self.root/"hymt-inputs").read_text().splitlines()
+        self.assertEqual(len(before), 13)
+        self.assertEqual(len(set(before)), 12)
+        self.call(*args)
+        self.assertEqual((self.root/"hymt-inputs").read_text().splitlines(), before)
+        self.assertEqual(self.count_asr(), 1)
+        self.assertEqual(len(spoken.read_text().splitlines()), 12)
+        self.assertEqual(len(list(tr.glob("audio-*/mp3.json"))), 1)
+        synths = [r for r in map(json.loads, (self.root/"calls").read_text().splitlines())
+                  if r[0] == "md2audio"]
+        self.assertIn("--edge-prewarm", synths[0])
+        self.assertNotIn("--edge-prewarm", synths[-1])
+
+    def test_dubbing_pipeline_older_helper_and_opt_out(self):
+        for tool in ("md2audio", "hymt"):
+            (self.bin/tool).symlink_to(Path(__file__).with_name("fake_cli.py").resolve())
+        for marker in ("pipeline", "old-helper", "short"):
+            (self.root/marker).touch()
+        args = (URL, "--translate", "zh", "--audio", "--no-notion")
+        self.call(*args)
+        calls = lambda: [row for row in map(json.loads, (self.root/"calls").read_text().splitlines())
+                         if row[0] == "md2audio"]
+        self.assertEqual(["--edge-prewarm" in row for row in calls()], [True,False])
+        self.env["POD2NOTION_EDGE_PIPELINE"] = "0"
+        self.env["MD2AUDIO_EDGE_CONCURRENCY"] = "1"
+        self.call(*args, "--retranslate")
+        self.assertEqual(["--edge-prewarm" in row for row in calls()], [True,False,False])
+        self.assertEqual(self.count_asr(), 1)
+
     def test_translation_and_audio_resume_by_url(self):
         (self.root/"short").touch()
         for tool in ["hymt","md2audio"]:

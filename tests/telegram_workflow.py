@@ -245,13 +245,15 @@ class TelegramFixture(unittest.TestCase):
                             result = {"chat":{"id": chat}, key:{"file_id": f"fid{len(case.media)}"}}
                             if status == 200:
                                 result["message_id"] = case.next_id(chat)
+                                if "message_thread_id" in fields:
+                                    result["message_thread_id"] = int(fields["message_thread_id"])
+                                    result["is_topic_message"] = True
                                 if key == "audio":
                                     result["from"] = {"id": 42, "is_bot": True, "username": BOT}
-                                    if "message_thread_id" in fields:
-                                        result["message_thread_id"] = int(fields["message_thread_id"])
-                                        result["is_topic_message"] = True
                                     result["caption"] = label
                                     case.audio_messages[chat, result["message_id"]] = result
+                                if stage == "English subtitles":
+                                    result.update(getattr(case, "subtitle_ack", {}))
                     reply = {"ok":True, "result":result}
                     if status != 200:
                         reply = {"ok":False, "error_code":status, "description":description,
@@ -416,6 +418,24 @@ class Delivery(TelegramFixture):
         self.assertEqual([r[0] for r in self.media], stages * 2)
         self.assertEqual([r[2] for r in self.media[-3:-1]], ["fid4", "fid5"])
         self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_unconfirmed_subtitle_is_retried_without_repeating_confirmed_parts(self):
+        self.disable_subtitles = False
+        self.groups()
+        self.cap = 100_000
+        self.subtitle_ack = {"message_thread_id": 74}
+        self.poll(group(1, topic=73))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.subtitle_ack = {"message_id": 0}
+        self.poll(group(2, "/resume " + URL, topic=73))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.subtitle_ack = {}
+        self.poll(group(3, "/resume " + URL, topic=73))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([item[0] for item in self.media],
+                         ["OriginalAudio", "Transcript", "Translation", "English subtitles",
+                          "English subtitles", "English subtitles", "中文字幕", "Speech"])
         self.assertEqual(len(self.paid()), 1)
 
     def test_english_target_translates_missing_chinese_subtitles(self):
@@ -1317,6 +1337,56 @@ class Delivery(TelegramFixture):
         self.assertEqual(len(self.jobs()), 1)
         self.assertTrue(any("already been delivered" in m for m in self.messages))
         self.assertEqual(len(self.paid()), 1)
+
+    def test_waiting_primaries_precede_swaps_and_restart_does_not_replay(self):
+        (self.root/"short-one-speaker").unlink()
+        self.poll(update(1), update(2, OTHER))
+        speech = [label for kind, label, *_ in self.media if kind == "Speech"]
+        self.assertEqual(["已交换音色" in label for label in speech], [False, False, True, True])
+        self.assertEqual(len(self.paid()), 2)
+        path = next(p for p in (self.state/"jobs").glob("*.json")
+                    if json.loads(p.read_text())["update"] == 1)
+        job = json.loads(path.read_text())
+        self.assertTrue(job["auto_swap"]["deferred"])
+        # Simulate a restart after recording all alternate parts, before completion.
+        job.update(status="Pending", stage="swapped TTS")
+        job["auto_swap"]["delivered"] = False
+        path.write_text(json.dumps(job))
+        before = list(self.media)
+        calls = [r[0] for r in self.calls() if r[0] in ("yt-dlp","elevenlabs","hymt","md2audio")]
+        self.poll()
+        self.assertEqual(self.media, before)
+        self.assertEqual(calls, [r[0] for r in self.calls() if r[0] in ("yt-dlp","elevenlabs","hymt","md2audio")])
+        self.assertEqual(json.loads(path.read_text())["status"], "Done")
+
+    def test_new_arrival_overtakes_queued_alternate_once(self):
+        self.extra = f"owner_user_id={ME}\nmax_pending_per_user=1\n"
+        (self.root/"short-one-speaker").unlink()
+        batches = iter([[update(1)], [update(2, OTHER)], []])
+        def response(offset):
+            batch = next(batches, None)
+            return (503, []) if batch is None else (200, batch)
+        self.poll_response = response
+        self.poll(continuous=True, expected=1)
+        self.assertEqual([f["timeout"] for m,f in self.wire if m=="getUpdates"][:3], [30,0,0])
+        self.assertEqual(["已交换音色" in label for kind,label,*_ in self.media if kind == "Speech"],
+                         [False,False,True,True])
+        self.assertEqual(len(self.paid()), 2)
+        self.assertTrue(all(job["status"] == "Done" for job in self.jobs()))
+
+    def test_saturated_swap_queue_drains_before_polling_again(self):
+        (self.root/"short-one-speaker").unlink()
+        self.extra = "max_queued=1\n"
+        batches = iter([[update(1)], [update(2, OTHER)]])
+        def response(offset):
+            batch = next(batches, None)
+            return (503, []) if batch is None else (200, batch)
+        self.poll_response = response
+        self.poll(continuous=True, expected=1)
+        self.assertFalse(any("Queue full" in line for line in self.messages))
+        self.assertEqual(["已交换音色" in label for kind,label,*_ in self.media if kind == "Speech"],
+                         [False,True,False,True])
+        self.assertEqual(len(self.paid()), 2)
 
     def test_two_speakers_get_both_versions_before_notion_publication(self):
         (self.root/"short-one-speaker").unlink()

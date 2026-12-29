@@ -406,6 +406,14 @@ Run `pod2notion "$url" --translate zh --audio --swap-voices` to export an MP3 wi
 
 ## Telegram transport
 
+### Resuming translation and Edge audio
+
+For ordinary multi-speaker podcast editions of at least eight passages, HYMT keeps translating while md2audio caches batches of four completed passages. The final render reads the saved, validated Markdown and uses matching speaker, voice, speed and text checkpoints. The bot never sends a speculative batch. An older helper that rejects `--edge-prewarm`, speaker overflow, forced resynthesis, single-voice, local, external and verified modes use the conventional rendering path.
+
+With a helper supporting paced synthesis, pod2notion requests two workers for ordinary multivoice Edge renders. This is a conservative local setting, with no guaranteed service quota. Set `MD2AUDIO_EDGE_CONCURRENCY=1` for serial synthesis and `POD2NOTION_EDGE_PIPELINE=0` to disable prewarming. Keep your XDG data, state and cache directories across restarts. A failed job can resume with `/resume URL` or by resending the original upload with a `/resume` caption. For the CLI, rerun with the same source and voice settings, omitting regeneration flags. A turn interrupted before its checkpoint is saved may be recomputed.
+
+Waiting episodes get their primary audio before optional automatic voice swaps. When the queue has room, the daemon checks for one new arrival before finishing the previous batch of alternates. The original job retains its pinned casting and delivery receipts. A restart after primary delivery can continue the alternate and Notion publication without repeating ASR or transcript translation while the checkpoints remain intact.
+
 When a Telegram episode has exactly two verified anonymous speakers with distinct preset voices, the bot sends the translated audio in both assignments. It sends the initial assignment first and labels the second as “Swapped voices” or “已交换音色”. Both share the same job status and translated transcript. The alternate reuses the verified translation and saved casting. If it fails, use `/resume URL` or repost the original upload with `/resume` to continue the same delivery.
 
 For an older eligible delivery, reply to the translated audio, any of its parts, or the bot's completion message with `/swapvoices`. In groups you can address `/swapvoices@YourBot`. The bot sends the alternate audio using the voices pinned to that delivery. Reply again to resume a failed manual swap. A job created before automatic swapping keeps its original delivery behavior on `/resume`. A fresh delivery with `/resend` uses automatic swapping. Audio sent before casting receipts were introduced can be swapped from the CLI, or after a new Telegram delivery.

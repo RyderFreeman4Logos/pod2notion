@@ -912,9 +912,14 @@ impl StageEvents for Delivery<'_, '_> {
             (&format!("{ep} {rev}"), Some(self.meta)),
             (kind, file, translation),
         )?;
-        if kind == Artifact::Speech && !self.job.verify_edge {
-            self.worker
-                .deliver_auto_swap(self.path, self.job, self.episode_dir)?;
+        if kind == Artifact::Speech
+            && !self.job.verify_edge
+            && let Some(swap) = &mut self.job.auto_swap
+        {
+            swap.deferred = true;
+            self.job.stage = "alternate queued".into();
+            store::save(self.path, self.job)?;
+            return Err(anyhow::Error::msg(super::swap::Deferred));
         }
         Ok(())
     }
