@@ -2141,6 +2141,126 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
     def downloads(self):
         return [r for r in self.calls() if r[0] == "yt-dlp" and "--dump-single-json" not in r]
 
+    def mcp(self, action, items=None):
+        self.write_config()
+        env = self.env.copy()
+        del env["POD2NOTION_TELEGRAM_TOKEN"]
+        before = len(self.requests)
+        p = subprocess.run([APP, "--config", self.config, "--data-dir", self.data,
+                            "telegram", "mcp", action], cwd=self.root, env=env,
+                           input=json.dumps(items) if items is not None else "",
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.requests), before)
+        return json.loads(p.stdout)
+
+    def test_mcp_batch_uses_worker_and_separate_duration_credits(self):
+        self.groups(f"[telegram.mcp]\nbot_id=42\nchat_id={GROUP}\ndaily_seconds=5\n")
+        self.assertIn("error", self.mcp("submit", [THIRD, "https://example.org/episode"]))
+        canonical = "https://www.youtube.com/watch?v=5iSl7R6DtaE"
+        batch = self.mcp("submit", [URL, OTHER, canonical + "&t=40"])["jobs"]
+        ids = [j["job_id"] for j in batch]
+        self.assertEqual(ids[0], ids[2])
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual([j["status"] for j in batch], ["queued"] * 3)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.jobs(), [])
+
+        # Metadata underestimates the four-second source. Only the first episode fits.
+        (self.root/"metadata-duration").write_text("1")
+        self.poll()
+        self.poll()
+        records = self.mcp("status", ids)["jobs"]
+        self.assertEqual([j["job_id"] for j in records], ids)
+        self.assertEqual([j["status"] for j in records], ["done", "waiting_for_credit", "done"])
+        self.assertEqual(self.downloads()[0][-1], canonical)
+        self.assertEqual(len(self.paid()), 1)
+        stages = ["OriginalAudio", "Transcript", "Translation", "Speech"]
+        self.assertEqual([m[0] for m in self.media], stages)
+        self.assertEqual([f["offset"] for m, f in self.wire if m == "getUpdates"], [0, 0])
+        self.assertFalse((self.state/"offset").exists())
+        for method, fields in self.wire:
+            if method in ("sendAudio", "sendDocument", "sendMessage"):
+                self.assertEqual(int(fields["chat_id"]), GROUP)
+                self.assertNotIn("reply_parameters", fields)
+                self.assertNotIn("reply_to_message_id", fields)
+        credits = self.mcp("credits")
+        self.assertEqual((credits["limit_seconds"], credits["used_seconds"],
+                          credits["remaining_seconds"]), (5, 4, 1))
+
+        self.poll(group(1, THIRD, topic=73))
+        self.assertEqual(json.loads((self.state/"offset").read_text())["offset"], 2)
+        self.assertEqual(len(self.paid()), 2)
+        self.assertEqual(self.mcp("credits"), credits)
+        ledger = self.ledger()
+        self.assertTrue(ledger)
+        reset = self.mcp("reset")
+        self.assertEqual((reset["used_seconds"], reset["remaining_seconds"]), (0, 5))
+        self.assertEqual(self.ledger(), ledger)
+        self.poll()
+        self.assertEqual(self.mcp("status", [ids[1]])["jobs"][0]["status"], "done")
+        self.assertEqual(self.mcp("credits"), credits)
+
+        # A Telegram delivery in another topic must not be rerouted to the MCP destination.
+        replay = self.mcp("submit", [canonical, OTHER, THIRD])["jobs"]
+        self.assertEqual([j["job_id"] for j in replay[:2]], ids[:2])
+        self.poll()
+        self.assertEqual(self.mcp("status", [replay[2]["job_id"]])["jobs"][0]["status"], "already_recorded")
+        self.assertEqual(next(j["topic"] for j in self.jobs() if j["update"] == 1), 73)
+        self.assertEqual(len(self.paid()), 3)
+        self.assertEqual([m[0] for m in self.media], stages * 3)
+
+    def test_mcp_recover_after_credit_write_and_before_job_save(self):
+        self.groups(f'[telegram.mcp]\nbot_id=42\nchat_id={GROUP}\ndaily_seconds=4\n'
+                    f'restricted_downloader="{self.bin/"yt-dlp"}"\n')
+        url = "https://example.org/p"
+        key = self.mcp("submit", [url])["jobs"][0]["job_id"]
+        # Simulate a durable reservation but a ticket still at zero on disk.
+        today = self.mcp("credits")["day"]
+        (self.state/"mcp-credits.json").write_text(json.dumps({"day": today, "charges": {key: 4}}))
+        self.reject = [("Translation", 403)]
+        self.poll()
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(len(self.paid()), 1)
+        self.poll(group(1, "/resume " + url, user=OWNER))
+        self.assertEqual(self.job()["status"], "Done")
+        self.poll(group(2, "/resend " + url, user=OWNER))
+        self.assertEqual(self.job()["update"], 2)
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(self.mcp("credits")["used_seconds"], 4)
+        self.poll(group(3, "/pod https://example.org/other", user=OWNER))
+        self.assertEqual(len(self.jobs()), 1)
+
+    def test_mcp_exact_exhaustion_rollover_and_oversized_episode(self):
+        self.groups(f"[telegram.mcp]\nbot_id=42\nchat_id={GROUP}\ndaily_seconds=4\n")
+        ids = [j["job_id"] for j in self.mcp("submit", [URL, OTHER])["jobs"]]
+        self.poll()
+        self.poll()
+        self.assertEqual(self.mcp("credits")["remaining_seconds"], 0)
+        self.assertEqual([j["status"] for j in self.mcp("status", ids)["jobs"]],
+                         ["done", "waiting_for_credit"])
+        self.assertEqual(len(self.downloads()), 1)
+        self.assertEqual(len(self.paid()), 1)
+
+        path = self.state/"mcp-credits.json"
+        saved = json.loads(path.read_text())
+        saved["day"] = "2024-01-01"
+        path.write_text(json.dumps(saved))
+        self.poll()
+        self.assertEqual(self.mcp("status", ids)["jobs"][1]["status"], "done")
+        self.assertEqual(self.mcp("credits")["used_seconds"], 4)
+        self.assertEqual(len(self.paid()), 2)
+
+        self.groups(f"[telegram.mcp]\nbot_id=42\nchat_id={GROUP}\ndaily_seconds=3\n")
+        self.mcp("reset")
+        before = len(self.media)
+        too_long = self.mcp("submit", [THIRD])["jobs"][0]["job_id"]
+        self.poll()
+        self.assertEqual(self.mcp("status", [too_long])["jobs"][0]["status"], "failed")
+        self.assertEqual(self.mcp("credits")["used_seconds"], 0)
+        self.assertEqual(len(self.media), before)
+        self.assertEqual(len(self.paid()), 2)
+
     def test_group_admission_threading_and_publication_privacy(self):
         self.extra = f'owner_user_id={OWNER}\nnotion_parent="page:{"1"*32}"\n'
         self.chats.update((OWNER, GROUP))
@@ -2940,6 +3060,65 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
         self.assertEqual(len(self.media), 8)
         self.assertEqual(len(self.paid()), 1)
         self.assertFalse(any("Already recorded" in s for s in self.messages))
+
+    def test_direct_episode_batch_deduplicates_and_keeps_source_order(self):
+        self.groups(f'restricted_downloader="{self.bin/"yt-dlp"}"\n')
+        acast = "https://shows.acast.com/fixture/episodes/one"
+        canonical = "https://www.youtube.com/watch?v=5iSl7R6DtaE"
+        event = dm(10, f"  {OTHER}\n \n{URL}\t{canonical}&t=40   {acast}\n")
+        self.poll(event)
+        jobs = sorted(self.jobs(), key=lambda j: j["batch_index"])
+        expected = ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", canonical, acast]
+        self.assertEqual([j["url"] for j in jobs], expected)
+        self.assertEqual([r[-1] for r in self.calls() if "--dump-single-json" in r], expected)
+        self.assertEqual([(j["status"], j["message_id"], j["user"], j["chat"]) for j in jobs],
+                         [("Done", 1010, OWNER, OWNER)] * 3)
+        self.assertEqual(len(self.paid()), 3)
+        before = self.media.copy()
+        (self.state/"offset").unlink()
+        self.poll(event)
+        self.assertEqual(self.media, before)
+        self.assertEqual(len(self.paid()), 3)
+
+    def test_group_episode_batch_resumes_interrupted_admission_in_topic(self):
+        self.groups()
+        event = group(1, f"/pod@{BOT} {URL}\n\n{OTHER}", topic=73)
+        self.interrupt = "Queued."
+        self.poll(event, expected=-signal.SIGKILL)
+        self.assertEqual(len(self.jobs()), 1)
+        self.poll(event)
+        self.assertEqual([r[-1].split("v=")[1] for r in self.downloads()],
+                         ["5iSl7R6DtaE", "dQw4w9WgXcQ"])
+        self.assertEqual(len(self.paid()), 2)
+        self.assertEqual(len(self.media), 8)
+        for job in self.jobs():
+            self.assertEqual((job["user"], job["chat"], job["topic"], job["message_id"]),
+                             (23, GROUP, 73, 1001))
+        for method, fields in self.wire:
+            if method == "sendMessage":
+                self.assertEqual(fields["message_thread_id"], 73)
+                self.assertEqual(fields["reply_parameters"]["message_id"], 1001)
+
+    def test_episode_batch_rejections_leave_no_partial_queue(self):
+        self.groups("max_pending_per_user=1\n")
+        pair = f"{URL} {OTHER}"
+        self.poll(update(1, pair, user=99), group(2, "ordinary group conversation " + URL),
+                  group(3, f"/pod@OtherBot {pair}"))
+        self.assertFalse(self.messages)
+        self.poll(group(4, pair, topic=73))
+        self.assertIn("Queue full", self.messages[-1])
+        reply = next(fields for method, fields in reversed(self.wire) if method == "sendMessage")
+        self.assertEqual(reply["message_thread_id"], 73)
+        self.assertEqual(reply["reply_parameters"]["message_id"], 1004)
+        self.poll(group(5, f"{URL}\nhttps://127.0.0.1/item", topic=73))
+        self.assertIn("No episodes queued", self.messages[-1])
+        self.poll(dm(6, " ".join(f"https://youtu.be/{i:011}" for i in range(17))))
+        self.assertIn("16 distinct", self.messages[-1])
+        self.groups("max_queued=1\n")
+        self.poll(dm(7, pair))
+        self.assertIn("Queue full", self.messages[-1])
+        self.assertEqual(self.jobs(), [])
+        self.assertEqual(self.calls(), [])
 
 
 class Documents(TelegramFixture):

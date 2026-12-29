@@ -2,6 +2,7 @@
 mod control;
 pub(super) mod documents;
 mod dubbing;
+pub(crate) mod mcp;
 mod metadata;
 mod progress;
 mod swap;
@@ -100,6 +101,10 @@ struct Job {
     update: i64,
     #[serde(default)]
     epoch: u64,
+    #[serde(default)]
+    batch_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mcp: Option<mcp::Ticket>,
     status: Status,
     stage: String,
     sent: Vec<Sent>,
@@ -565,12 +570,13 @@ struct Worker<'a> {
     dir: PathBuf,
 }
 
+fn job_key(chat: i64, url: &str) -> String {
+    store::hash(format!("{chat}\0{url}").as_bytes())
+}
+
 impl Worker<'_> {
     fn job_path(&self, chat: i64, url: &str) -> PathBuf {
-        self.dir.join(format!(
-            "{}.json",
-            store::hash(format!("{chat}\0{url}").as_bytes())
-        ))
+        self.dir.join(format!("{}.json", job_key(chat, url)))
     }
     fn jobs(&self) -> Result<Vec<(PathBuf, Job)>> {
         let mut jobs = Vec::new();
@@ -581,7 +587,7 @@ impl Worker<'_> {
                 jobs.push((entry.path(), store::read::<Job>(&entry.path())?));
             }
         }
-        jobs.sort_by_key(|(_, j)| (j.epoch, j.update));
+        jobs.sort_by_key(|(_, j)| (j.epoch, j.update, j.batch_index));
         Ok(jobs)
     }
     fn publish(&self, job: &Job) -> bool {
@@ -1016,7 +1022,11 @@ impl Worker<'_> {
         if let Some(pin) = job.swap.clone() {
             return self.process_swap(path, job, &pin);
         }
-        let downloader = cfg.restricted_downloader.as_deref();
+        let downloader = if job.mcp.is_some() {
+            cfg.mcp.as_ref().context("MCP disabled")?.downloader(cfg)
+        } else {
+            cfg.restricted_downloader.as_deref()
+        };
         check_space(self.root, cfg)?;
         // A restart before the verification checkpoint can reuse the confirmed translation.
         let translated = job.verify_edge && job.confirmed_translation().is_some();
@@ -1081,7 +1091,7 @@ impl Worker<'_> {
             asr_preview: job.asr_preview,
             cached_asr_only: job.cached_asr_only || translated,
             cached_recast: translated || (job.cached_asr_only && job.voice_mode.is_some()),
-            downloader: cfg.restricted_downloader.clone(),
+            downloader: downloader.map(Path::to_path_buf),
             download_limit: Some(cfg.max_data_bytes.saturating_sub(storage_used(self.root)?)),
             edition,
             export: Export {
@@ -1285,6 +1295,9 @@ impl Worker<'_> {
         // starving alternates. New arrivals can overtake a swap for one poll.
         let mut poll_now = false;
         let mut jobs = self.jobs()?;
+        if let Err(e) = self.admit_mcp(&mut jobs) {
+            eprintln!("MCP inbox unavailable: {e:#}");
+        }
         jobs.sort_by_key(|(_, job)| {
             job.status == Status::Pending && job.deferred_alternate().is_some()
         });
@@ -1308,6 +1321,22 @@ impl Worker<'_> {
                 job.approved_by = None;
                 store::save(&path, &job)?;
                 continue;
+            }
+            if job.mcp.is_some() && job.status == Status::Pending {
+                match self.mcp_ready(&job) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        if job.stage != mcp::WAITING {
+                            job.await_credit(&path)?;
+                        }
+                        self.notices(&path, &mut job)?;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("MCP job paused: {e:#}");
+                        continue;
+                    }
+                }
             }
             if job.waiting() && job.expires <= unix_seconds(SystemTime::now())? {
                 job.status = Status::Failed;
@@ -1350,6 +1379,9 @@ impl Worker<'_> {
                         }
                         continue;
                     }
+                    Err(e) if e.is::<mcp::WaitForCredit>() => {
+                        job.await_credit(&path)?;
+                    }
                     Err(_) if job.waiting() => store::save(&path, &job)?,
                     Err(e) => {
                         eprintln!("Telegram job failed at {}: {e:#}", job.stage);
@@ -1385,6 +1417,8 @@ impl Worker<'_> {
                             } else {
                                 format!("{prefix} Choose how to continue:\n/resume --random-reuse {url}\n/resume --single-voice {url}").into()
                             }
+                        } else if job.stage == mcp::TOO_LONG {
+                            "Choose a shorter episode. No MCP credits were spent.".into()
                         } else if job.stage == "TTS"
                             && self.cfg.telegram.local_tts
                             && matches!(job.voice_mode, Some(VoiceMode::RandomReuse))

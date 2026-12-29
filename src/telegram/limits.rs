@@ -13,7 +13,7 @@ fn read(path: &Path) -> Result<Ledger> {
     }
 }
 
-fn today() -> Result<String> {
+pub(super) fn today() -> Result<String> {
     let result = store::checked(Command::new("/usr/bin/date").arg("+%F"))?;
     let day = String::from_utf8(result.stdout)?.trim().to_owned();
     ensure!(day.len() == 10, "invalid local date");

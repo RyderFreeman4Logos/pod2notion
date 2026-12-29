@@ -19,6 +19,11 @@ use url::{Host, Url};
 pub enum Action {
     /// Verify the selected endpoint and print the bot ID and upload budget
     Check,
+    /// Manage the optional MCP episode inbox and local-day credit limit
+    Mcp {
+        #[command(subcommand)]
+        action: worker::mcp::Action,
+    },
     /// Poll authorized chats and process saved requests in order
     Run {
         /// Drain pending jobs, poll once without waiting, and drain new jobs
@@ -39,6 +44,7 @@ enum Mode {
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    mcp: Option<worker::mcp::Target>,
     restricted_downloader: Option<std::path::PathBuf>,
     large_file_transfer: Option<std::path::PathBuf>,
     owner_user_id: Option<i64>,
@@ -79,6 +85,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mcp: None,
             restricted_downloader: None,
             large_file_transfer: None,
             owner_user_id: None,
@@ -467,6 +474,7 @@ pub fn run(action: Action, settings: &crate::Config, root: &Path, file: &Path) -
     let cfg = &settings.telegram;
     match action {
         Action::Run { once } => return worker::run(root, settings, once, file),
+        Action::Mcp { action } => return worker::mcp::run(root, cfg, action),
         Action::Check => {
             let bot = Bot::connect(cfg)?;
             println!("bot {} | upload budget {} bytes", bot.id()?, bot.budget);

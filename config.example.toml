@@ -64,6 +64,13 @@ model = "scribe_v3"
 # retry_upload_bytes = 40000000  # must be lower than max_upload_bytes
 # restricted_downloader = "/absolute/path/to/operator-managed-egress-wrapper"
 
+# Optional authenticated MCP gateway. See mcp/README.md before enabling.
+# [telegram.mcp]
+# bot_id = 12345678
+# chat_id = -1001234567890
+# daily_seconds = 18000
+# restricted_downloader = "/absolute/path/to/public-network-only-wrapper"
+
 # [telegram.audio]
 # auto_compress = true
 # target_size_ratio = 0.98

@@ -149,6 +149,7 @@ impl Worker<'_> {
                 chat,
                 concat!(
                     "Send audio, a voice message, or /pod URL. ",
+                    "Separate up to 16 episode URLs with spaces or newlines. Queue limits apply. ",
                     "Use /resume URL to continue a failed job or /resend URL for another copy.\n\n",
                     "Free Microsoft Edge preset voices are the default. As of December 2026, we lack reliable ",
                     "evidence that another service consistently reads long-form Mandarin more faithfully. ",
@@ -318,7 +319,8 @@ impl Worker<'_> {
             )?;
             return Ok(());
         }
-        let (key, url, document, upload) = if let Some((file, name)) = audio_attachment {
+        let mut inputs = Vec::new();
+        if let Some((file, name)) = audio_attachment {
             let upload = match Upload::parse(file, name, cfg.audio_input_limit()) {
                 Ok(upload) => upload,
                 Err(err) => {
@@ -326,12 +328,12 @@ impl Worker<'_> {
                     return Ok(());
                 }
             };
-            (
+            inputs.push((
                 upload.key(user, topic, asr_preview)?,
                 String::new(),
                 None,
                 Some(upload),
-            )
+            ));
         } else if attachment.is_some() {
             if !cfg.doc.enabled {
                 return Ok(());
@@ -345,318 +347,408 @@ impl Worker<'_> {
                     return Ok(());
                 }
             };
-            (doc.key(user, topic)?, String::new(), Some(doc), None)
+            inputs.push((doc.key(user, topic)?, String::new(), Some(doc), None));
         } else {
-            let Ok(url) = source(raw, cfg.restricted_downloader.is_some()) else {
-                if !group || !cmd.is_empty() {
-                    self.bot.message(
-                        chat,
-                        "Send a public episode URL supported by this bot.",
-                        reply,
-                    )?;
-                }
-                return Ok(());
-            };
-            let key = if asr_preview {
-                format!("preview:{}", url.canonical)
+            let links: Vec<_> = if matches!(cmd, "" | "/pod") && !raw.is_empty() {
+                raw.split_whitespace().collect()
             } else {
-                url.canonical
+                vec![raw]
             };
-            (key, url.fetch, None, None)
-        };
-        let ordinary_path = self.job_path(chat, &key);
-        let strict_path = self.job_path(chat, &format!("edge-verified:{key}"));
-        let path = if verify_edge
-            || (matches!(cmd, "/resume" | "/resend")
-                && !ordinary_path.try_exists()?
-                && strict_path.try_exists()?)
-        {
-            strict_path
-        } else {
-            ordinary_path.clone()
-        };
-        let jobs = self.jobs()?;
-        // A redelivered update keeps its identity even if the default package has changed.
-        if (document.is_some() || upload.is_some())
-            && jobs.iter().any(|(_, job)| job.last_event == fingerprint)
-        {
-            return Ok(());
-        }
-        let existing = path.try_exists()?;
-        let ordinary = (verify_edge && cmd == "/pod" && !existing)
-            .then(|| jobs.iter().find(|(path, _)| path == &ordinary_path))
-            .flatten()
-            .map(|(_, job)| job);
-        if let Some(job) = ordinary
-            && ((job.chat, job.topic) != (chat, topic) || (!owner && job.user != user))
-        {
-            self.bot.send_text(
-                chat,
-                "Request Edge verification in the original authorized chat and topic.",
-                reply,
-                topic,
-            )?;
-            return Ok(());
-        }
-        let mut job = if existing {
-            let mut j: Job = store::read(&path)?;
-            if (epoch == j.epoch && id <= j.update)
-                || j.last_event == fingerprint
-                || message_id
-                    .zip(j.message_id)
-                    .is_some_and(|(new, old)| new <= old)
+            let batch = links.len() > 1;
+            if batch
+                && group
+                && cmd.is_empty()
+                && !links.iter().all(|s| url_norm::looks_like_http_url(s))
             {
                 return Ok(());
             }
-            if j.user != user && !owner {
-                return Ok(());
-            }
-            if (verify_edge && !j.verify_edge)
-                || (j.verify_edge && (j.topic != topic || voice_mode.is_some()))
-            {
-                self.bot.send_text(
-                    chat,
-                    "Edge verification and its casting are pinned to the original job and topic.",
-                    reply,
-                    topic,
-                )?;
-                return Ok(());
-            }
-            if j.verify_edge && j.status == Status::Failed && cmd != "/resume" {
-                self.bot.send_text(
-                    chat,
-                    "Use /resume --verify-edge to continue the strict Edge job.",
-                    reply,
-                    topic,
-                )?;
-                return Ok(());
-            }
-            if no_preset && !j.no_preset {
-                self.bot.send_text(
-                    chat,
-                    "Preset selection is pinned for this job. You can request an approved dub from its job status.",
-                    reply,
-                    topic,
-                )?;
-                return Ok(());
-            }
-            if let Some(requested) = vad
-                && j.vad.or(j.vad_default) != Some(requested)
-            {
-                self.bot.send_text(
-                    chat,
-                    "VAD is pinned for this job. Retry with its original setting.",
-                    reply,
-                    topic,
-                )?;
-                return Ok(());
-            }
-            let can_replay = document.is_none()
-                && !j.verify_edge
-                && matches!(
-                    (cmd, j.status),
-                    ("" | "/pod", Status::Done | Status::Failed)
-                );
-            let can_recast =
-                !j.no_preset && j.status == Status::Failed && j.stage == "TTS" && j.swap.is_none();
-            let cached = (upload.is_none() && can_replay || voice_mode.is_some() && can_recast)
-                && match self.cached_response(&j) {
-                    Ok(complete) => complete,
-                    Err(err) => {
-                        eprintln!("Cannot check cached ASR response: {err:#}");
-                        false
+            for link in links {
+                let parsed = source(link, cfg.restricted_downloader.is_some()).or_else(|err| {
+                    // The MCP downloader may allow more sites, but only for its own saved jobs.
+                    if owner
+                        && matches!(cmd, "/resume" | "/resend")
+                        && cfg
+                            .mcp
+                            .as_ref()
+                            .is_some_and(|t| t.restricted_downloader.is_some())
+                    {
+                        let url = source(link, true)?;
+                        let path = self.job_path(chat, &url.canonical);
+                        if path.try_exists()? && store::read::<Job>(&path)?.mcp.is_some() {
+                            return Ok(url);
+                        }
                     }
+                    Err(err)
+                });
+                let Ok(url) = parsed else {
+                    if batch {
+                        self.bot.send_text(chat, "No episodes queued. Send only supported public episode URLs separated by spaces or newlines.", reply, topic)?;
+                    } else if !group || !cmd.is_empty() {
+                        self.bot.message(
+                            chat,
+                            "Send a public episode URL supported by this bot.",
+                            reply,
+                        )?;
+                    }
+                    return Ok(());
                 };
-            if let Some(mode) = voice_mode {
-                if !can_recast || !cached {
-                    self.bot.send_text(chat, "Voice options are available for a failed TTS job with a complete ASR cache.", reply, topic)?;
-                    return Ok(());
+                let key = if asr_preview {
+                    format!("preview:{}", url.canonical)
+                } else {
+                    url.canonical
+                };
+                if inputs.iter().any(|(seen, ..)| seen == &key) {
+                    continue;
                 }
-                j.voice_mode = Some(mode);
-                j.edition = None;
-                j.cached_asr_only = true;
-            }
-            if j.verification_request.is_some() && cmd == "/resend" && j.status == Status::Done {
-                j.verification_resend = true;
-            } else if j.verification_request.is_some() && j.status == Status::Done {
-                return self.bot.message(chat, "Edge verification is complete. Use /resend --verify-edge for another copy of the verified audio.", reply);
-            } else if let Some(upload) = upload {
-                if !matches!(j.status, Status::Done | Status::Failed)
-                    || j.chat != chat
-                    || j.user != user
-                    || j.topic != topic
-                    || j.upload.as_ref().context("audio job input missing")?.key(
-                        user,
+                if inputs.len() == 16 {
+                    self.bot.send_text(
+                        chat,
+                        "No episodes queued. Send up to 16 distinct episode URLs at a time.",
+                        reply,
                         topic,
-                        asr_preview,
-                    )? != key
-                {
+                    )?;
                     return Ok(());
                 }
-                if j.status == Status::Done || cmd == "/resend" {
-                    if cmd == "/resend" && self.before_uploaded_asr(&j)? {
-                        metadata::retry_original(&mut j);
-                        j.enable_auto_swap();
-                    } else {
-                        j.start_delivery();
-                        j.cached_asr_only = !asr_preview;
-                    }
-                    j.progress_id = None;
-                } else if metadata::pending(&j) {
-                    if !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id) {
+                inputs.push((key, url.fetch, None, None));
+            }
+        }
+        // Check the entire message before saving any jobs. A replay skips durable entries.
+        let mut jobs = self.jobs()?;
+        let first_new = jobs.len();
+        let mut history = first_new;
+        let batch = inputs.len() > 1;
+        for (batch_index, (key, url, document, upload)) in inputs.into_iter().enumerate() {
+            let ordinary_path = self.job_path(chat, &key);
+            let strict_path = self.job_path(chat, &format!("edge-verified:{key}"));
+            let path = if verify_edge
+                || (matches!(cmd, "/resume" | "/resend")
+                    && !ordinary_path.try_exists()?
+                    && strict_path.try_exists()?)
+            {
+                strict_path
+            } else {
+                ordinary_path.clone()
+            };
+            // A redelivered update keeps its identity even if the default package has changed.
+            if (document.is_some() || upload.is_some())
+                && jobs.iter().any(|(_, job)| job.last_event == fingerprint)
+            {
+                return Ok(());
+            }
+            let existing = path.try_exists()?;
+            let ordinary = (verify_edge && cmd == "/pod" && !existing)
+                .then(|| jobs.iter().find(|(path, _)| path == &ordinary_path))
+                .flatten()
+                .map(|(_, job)| job);
+            if let Some(job) = ordinary
+                && ((job.chat, job.topic) != (chat, topic) || (!owner && job.user != user))
+            {
+                self.bot.send_text(
+                    chat,
+                    "Request Edge verification in the original authorized chat and topic.",
+                    reply,
+                    topic,
+                )?;
+                return Ok(());
+            }
+            let mut job = if existing {
+                let mut j: Job = store::read(&path)?;
+                if (epoch == j.epoch && id <= j.update)
+                    || j.last_event == fingerprint
+                    || message_id
+                        .zip(j.message_id)
+                        .is_some_and(|(new, old)| new <= old)
+                {
+                    continue;
+                }
+                if j.user != user && !owner {
+                    if batch {
                         self.bot.send_text(
                             chat,
-                            super::uploads::METADATA_RECOVERY,
+                            "Cannot queue this batch. Submit the URLs separately.",
                             reply,
                             topic,
                         )?;
-                        return Ok(());
                     }
-                    j.cached_asr_only |= j.translated_metadata.is_some();
-                }
-                j.upload
-                    .as_mut()
-                    .context("audio job input missing")?
-                    .renew(upload);
-            } else if let Some(mut doc) = document {
-                let previous = j.document.as_ref().context("document job input missing")?;
-                if j.chat != chat
-                    || j.user != user
-                    || j.topic != topic
-                    || previous.key(user, topic)? != key
-                {
                     return Ok(());
                 }
-                match j.status {
-                    Status::Done => {
-                        j.start_delivery();
-                        j.progress_id = None;
-                    }
-                    Status::Failed => doc.delivery.clone_from(&previous.delivery),
-                    _ => return Ok(()),
+                if j.mcp.is_some() && j.topic != topic {
+                    self.bot.send_text(
+                        chat,
+                        "MCP delivery is pinned to its original group and topic.",
+                        reply,
+                        topic,
+                    )?;
+                    return Ok(());
                 }
-                j.document = Some(doc);
-            } else {
-                match (cmd, j.status) {
-                ("/resume", Status::Failed) => {
-                    if (j.metadata.is_some() || j.translated_metadata.is_some()) && j.topic != topic {
-                        self.bot.send_text(chat, "Resume in the original topic, or use /resend URL.", reply, topic)?;
+                if (verify_edge && !j.verify_edge)
+                    || (j.verify_edge && (j.topic != topic || voice_mode.is_some()))
+                {
+                    self.bot.send_text(
+                        chat,
+                        "Edge verification and its casting are pinned to the original job and topic.",
+                        reply,
+                        topic,
+                    )?;
+                    return Ok(());
+                }
+                if j.verify_edge && j.status == Status::Failed && cmd != "/resume" {
+                    self.bot.send_text(
+                        chat,
+                        "Use /resume --verify-edge to continue the strict Edge job.",
+                        reply,
+                        topic,
+                    )?;
+                    return Ok(());
+                }
+                if no_preset && !j.no_preset {
+                    self.bot.send_text(
+                        chat,
+                        "Preset selection is pinned for this job. You can request an approved dub from its job status.",
+                        reply,
+                        topic,
+                    )?;
+                    return Ok(());
+                }
+                if let Some(requested) = vad
+                    && j.vad.or(j.vad_default) != Some(requested)
+                {
+                    self.bot.send_text(
+                        chat,
+                        "VAD is pinned for this job. Retry with its original setting.",
+                        reply,
+                        topic,
+                    )?;
+                    return Ok(());
+                }
+                let can_replay = document.is_none()
+                    && !j.verify_edge
+                    && matches!(
+                        (cmd, j.status),
+                        ("" | "/pod", Status::Done | Status::Failed)
+                    );
+                let can_recast = !j.no_preset
+                    && j.status == Status::Failed
+                    && j.stage == "TTS"
+                    && j.swap.is_none();
+                let cached = (upload.is_none() && can_replay || voice_mode.is_some() && can_recast)
+                    && match self.cached_response(&j) {
+                        Ok(complete) => complete,
+                        Err(err) => {
+                            eprintln!("Cannot check cached ASR response: {err:#}");
+                            false
+                        }
+                    };
+                if let Some(mode) = voice_mode {
+                    if !can_recast || !cached {
+                        self.bot.send_text(chat, "Voice options are available for a failed TTS job with a complete ASR cache.", reply, topic)?;
                         return Ok(());
                     }
-                    if metadata::pending(&j)
-                        && !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id)
-                    {
-                        self.bot.send_text(chat, "Reply to the metadata message with /resume URL, or use /resend URL.", reply, topic)?;
-                        return Ok(());
-                    }
-                }
-                ("/resend", Status::Done | Status::Failed) => j.start_delivery(),
-                _ if can_replay && cached => {
-                    j.start_delivery();
+                    j.voice_mode = Some(mode);
+                    j.edition = None;
                     j.cached_asr_only = true;
-                    j.progress_id = None;
                 }
-                _ => return self.bot.message(chat,
-                    "Already recorded. Use /resume URL after failure or /resend URL for another copy.",
-                    reply,
-                ),
-            }
-            }
-            j.update = id;
-            j.epoch = epoch;
-            j.message_id = message_id;
-            if j.topic != topic {
-                j.progress_id = None;
-                j.topic = topic;
-            }
-            j.last_event = fingerprint;
-            j.status = Status::Pending;
-            j.notice = None;
-            j.owner_notice = None;
-            j
-        } else {
-            if !matches!(cmd, "" | "/pod") {
-                let hint = if upload.is_some() {
-                    "Send the original audio in this topic first."
+                if j.verification_request.is_some() && cmd == "/resend" && j.status == Status::Done
+                {
+                    j.verification_resend = true;
+                } else if j.verification_request.is_some() && j.status == Status::Done {
+                    return self.bot.message(chat, "Edge verification is complete. Use /resend --verify-edge for another copy of the verified audio.", reply);
+                } else if let Some(upload) = upload {
+                    if !matches!(j.status, Status::Done | Status::Failed)
+                        || j.chat != chat
+                        || j.user != user
+                        || j.topic != topic
+                        || j.upload.as_ref().context("audio job input missing")?.key(
+                            user,
+                            topic,
+                            asr_preview,
+                        )? != key
+                    {
+                        return Ok(());
+                    }
+                    if j.status == Status::Done || cmd == "/resend" {
+                        if cmd == "/resend" && self.before_uploaded_asr(&j)? {
+                            metadata::retry_original(&mut j);
+                            j.enable_auto_swap();
+                        } else {
+                            j.start_delivery();
+                            j.cached_asr_only = !asr_preview;
+                        }
+                        j.progress_id = None;
+                    } else if metadata::pending(&j) {
+                        if !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id) {
+                            self.bot.send_text(
+                                chat,
+                                super::uploads::METADATA_RECOVERY,
+                                reply,
+                                topic,
+                            )?;
+                            return Ok(());
+                        }
+                        j.cached_asr_only |= j.translated_metadata.is_some();
+                    }
+                    j.upload
+                        .as_mut()
+                        .context("audio job input missing")?
+                        .renew(upload);
+                } else if let Some(mut doc) = document {
+                    let previous = j.document.as_ref().context("document job input missing")?;
+                    if j.chat != chat
+                        || j.user != user
+                        || j.topic != topic
+                        || previous.key(user, topic)? != key
+                    {
+                        return Ok(());
+                    }
+                    match j.status {
+                        Status::Done => {
+                            j.start_delivery();
+                            j.progress_id = None;
+                        }
+                        Status::Failed => doc.delivery.clone_from(&previous.delivery),
+                        _ => return Ok(()),
+                    }
+                    j.document = Some(doc);
                 } else {
-                    "Send the episode URL first."
+                    match (cmd, j.status) {
+                        ("/resume", Status::Failed) => {
+                            if (j.metadata.is_some() || j.translated_metadata.is_some()) && j.topic != topic {
+                                self.bot.send_text(chat, "Resume in the original topic, or use /resend URL.", reply, topic)?;
+                                return Ok(());
+                            }
+                            if metadata::pending(&j)
+                                && !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id)
+                            {
+                                self.bot.send_text(chat, "Reply to the metadata message with /resume URL, or use /resend URL.", reply, topic)?;
+                                return Ok(());
+                            }
+                        }
+                        ("/resend", Status::Done | Status::Failed) => j.start_delivery(),
+                        _ if can_replay && cached => {
+                            j.start_delivery();
+                            j.cached_asr_only = true;
+                            j.progress_id = None;
+                        }
+                        _ if batch => {
+                            self.bot.send_text(chat, "No new episodes queued. An episode is already recorded. Send the other URLs separately.", reply, topic)?;
+                            return Ok(());
+                        }
+                        _ => return self.bot.message(chat,
+                            "Already recorded. Use /resume URL after failure or /resend URL for another copy.",
+                            reply,
+                        ),
+                    }
+                }
+                j.update = id;
+                j.epoch = epoch;
+                j.message_id = message_id;
+                if j.topic != topic {
+                    j.progress_id = None;
+                    j.topic = topic;
+                }
+                j.last_event.clone_from(&fingerprint);
+                j.status = Status::Pending;
+                j.notice = None;
+                j.owner_notice = None;
+                j
+            } else {
+                if !matches!(cmd, "" | "/pod") {
+                    let hint = if upload.is_some() {
+                        "Send the original audio in this topic first."
+                    } else {
+                        "Send the episode URL first."
+                    };
+                    self.bot.send_text(chat, hint, reply, topic)?;
+                    return Ok(());
+                }
+                if history >= cfg.max_jobs {
+                    self.bot.send_text(
+                        chat,
+                        "Job history is full. Ask the operator to archive completed job records.",
+                        reply,
+                        topic,
+                    )?;
+                    return Ok(());
+                }
+                history += 1;
+                let mut job = Job {
+                    chat,
+                    user,
+                    url,
+                    document,
+                    upload,
+                    vad,
+                    vad_default: Some(self.cfg.vad.unwrap_or(false)),
+                    asr_preview,
+                    no_preset,
+                    verify_edge,
+                    update: id,
+                    epoch,
+                    status: Status::Pending,
+                    stage: "download".into(),
+                    message_id,
+                    topic,
+                    last_event: fingerprint.clone(),
+                    requester: msg["from"]["username"]
+                        .as_str()
+                        .or(msg["from"]["first_name"].as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect(),
+                    ..Job::default()
+                };
+                job.enable_auto_swap();
+                job
+            };
+            job.batch_index = batch_index;
+            if !can_queue(cfg, &jobs, job.user, owner) {
+                let hint = if batch {
+                    "Queue full. No new episodes queued. Send fewer URLs or try again later."
+                } else if job.upload.is_some() {
+                    "Queue full. Repost the audio later."
+                } else if job.document.is_some() {
+                    "Queue full. Repost the document later."
+                } else {
+                    "Queue full. Submit the URL again later."
                 };
                 self.bot.send_text(chat, hint, reply, topic)?;
                 return Ok(());
             }
-            if jobs.len() >= cfg.max_jobs {
-                return self.bot.message(
-                    chat,
-                    "Job history is full. Ask the operator to archive completed job records.",
-                    reply,
-                );
+            if jobs.len() == first_new {
+                let available = cfg.max_data_bytes.saturating_sub(storage_used(self.root)?);
+                if available == 0
+                    || !existing
+                        && job
+                            .document
+                            .as_ref()
+                            .and_then(|doc| doc.size)
+                            .or_else(|| job.upload.as_ref().and_then(|upload| upload.size))
+                            .is_some_and(|n| n > available)
+                {
+                    self.bot.send_text(
+                        chat,
+                        "Storage limit reached. Ask the operator to free space.",
+                        reply,
+                        topic,
+                    )?;
+                    return Ok(());
+                }
             }
-            let mut job = Job {
-                chat,
-                user,
-                url,
-                document,
-                upload,
-                vad,
-                vad_default: Some(self.cfg.vad.unwrap_or(false)),
-                asr_preview,
-                no_preset,
-                verify_edge,
-                update: id,
-                epoch,
-                status: Status::Pending,
-                stage: "download".into(),
-                message_id,
-                topic,
-                last_event: fingerprint,
-                requester: msg["from"]["username"]
-                    .as_str()
-                    .or(msg["from"]["first_name"].as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(80)
-                    .collect(),
-                ..Job::default()
-            };
-            job.enable_auto_swap();
-            job
-        };
-        if !can_queue(cfg, &jobs, job.user, owner) {
-            let hint = if job.upload.is_some() {
-                "Queue full. Repost the audio later."
-            } else if job.document.is_some() {
-                "Queue full. Repost the document later."
-            } else {
-                "Queue full. Submit the URL again later."
-            };
-            self.bot.send_text(chat, hint, reply, topic)?;
-            return Ok(());
+            if let Some(ordinary) = ordinary
+                && let Err(error) = self.make_cached_edge_sibling(&mut job, ordinary)
+            {
+                eprintln!("Cannot use the confirmed translation for Edge verification: {error:#}");
+                self.bot.send_text(chat, "A strict sibling requires a completed ordinary job and its confirmed cached translation. Check the operator log.", reply, topic)?;
+                return Ok(());
+            }
+            jobs.push((path, job));
         }
-        let available = cfg.max_data_bytes.saturating_sub(storage_used(self.root)?);
-        if available == 0
-            || !existing
-                && job
-                    .document
-                    .as_ref()
-                    .and_then(|doc| doc.size)
-                    .or_else(|| job.upload.as_ref().and_then(|upload| upload.size))
-                    .is_some_and(|n| n > available)
-        {
-            return self.bot.message(
-                chat,
-                "Storage limit reached. Ask the operator to free space.",
-                reply,
-            );
+        for (path, mut job) in jobs.into_iter().skip(first_new) {
+            store::save(&path, &job)?;
+            self.announce(&path, &mut job)?;
         }
-        if let Some(ordinary) = ordinary
-            && let Err(error) = self.make_cached_edge_sibling(&mut job, ordinary)
-        {
-            eprintln!("Cannot use the confirmed translation for Edge verification: {error:#}");
-            self.bot.send_text(chat, "A strict sibling requires a completed ordinary job and its confirmed cached translation. Check the operator log.", reply, topic)?;
-            return Ok(());
-        }
-        store::save(&path, &job)?;
-        self.announce(&path, &mut job)
+        Ok(())
     }
 }
 
@@ -923,6 +1015,10 @@ impl StageEvents for Delivery<'_, '_> {
         }
         Ok(())
     }
+    fn measured(&mut self, duration: f64, billable: f64) -> Result<()> {
+        self.worker
+            .reserve_mcp(self.job, duration.max(billable), &self.worker.cfg.telegram)
+    }
     fn preflight(&mut self, ep: &str, rev: &str, duration: f64, remaining_secs: f64) -> Result<()> {
         self.duration = duration;
         self.remaining = remaining_secs;
@@ -938,6 +1034,9 @@ impl StageEvents for Delivery<'_, '_> {
             "paid ASR authorization revoked"
         );
         self.check_cost(ep, rev, self.duration, self.remaining.max(seconds), cfg)?;
+        // Recheck the active limit and a possible day change before a paid request.
+        self.worker
+            .reserve_mcp(self.job, self.remaining.max(seconds), cfg)?;
         limits::reserve(
             &self.worker.dir.with_file_name("ledger.json"),
             ep,
