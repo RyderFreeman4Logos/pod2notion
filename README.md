@@ -406,6 +406,14 @@ Run `pod2notion "$url" --translate zh --audio --swap-voices` to export an MP3 wi
 
 ## Telegram transport
 
+### Resuming translation and Edge audio
+
+For ordinary multi-speaker podcast editions of at least eight passages, HYMT keeps translating while md2audio caches batches of four completed passages. The final render reads the saved, validated Markdown and uses matching speaker, voice, speed and text checkpoints. The bot never sends a speculative batch. An older helper that rejects `--edge-prewarm`, speaker overflow, forced resynthesis, single-voice, local, external and verified modes use the conventional rendering path.
+
+With a helper supporting paced synthesis, pod2notion requests two workers for ordinary multivoice Edge renders. This is a conservative local setting, with no guaranteed service quota. Set `MD2AUDIO_EDGE_CONCURRENCY=1` for serial synthesis and `POD2NOTION_EDGE_PIPELINE=0` to disable prewarming. Keep your XDG data, state and cache directories across restarts. A failed job can resume with `/resume URL` or by resending the original upload with a `/resume` caption. For the CLI, rerun with the same source and voice settings, omitting regeneration flags. A turn interrupted before its checkpoint is saved may be recomputed.
+
+Waiting episodes get their primary audio before optional automatic voice swaps. When the queue has room, the daemon checks for one new arrival before finishing the previous batch of alternates. The original job retains its pinned casting and delivery receipts. A restart after primary delivery can continue the alternate and Notion publication without repeating ASR or transcript translation while the checkpoints remain intact.
+
 When a Telegram episode has exactly two verified anonymous speakers with distinct preset voices, the bot sends the translated audio in both assignments. It sends the initial assignment first and labels the second as “Swapped voices” or “已交换音色”. Both share the same job status and translated transcript. The alternate reuses the verified translation and saved casting. If it fails, use `/resume URL` or repost the original upload with `/resume` to continue the same delivery.
 
 For an older eligible delivery, reply to the translated audio, any of its parts, or the bot's completion message with `/swapvoices`. In groups you can address `/swapvoices@YourBot`. The bot sends the alternate audio using the voices pinned to that delivery. Reply again to resume a failed manual swap. A job created before automatic swapping keeps its original delivery behavior on `/resume`. A fresh delivery with `/resend` uses automatic swapping. Audio sent before casting receipts were introduced can be swapped from the CLI, or after a new Telegram delivery.
@@ -422,6 +430,12 @@ single_voice = false
 Listen to either version to choose which voice assignment fits the host and guest. Both versions use the same transcription and translation.
 
 After admission and any required cost confirmation, the bot sends the full cached title and description before the episode attachments. Long metadata arrives in numbered text messages in the request's topic. If Telegram would rewrite a character, the bot labels the affected field and uses reversible `\u{...}` escapes and `\\` for a literal backslash. Confirmed metadata is skipped on `/resume URL`. If the response was lost and the text arrived, reply to that metadata message with `/resume URL` to record the delivery. The bot sends the translated title and description before the translated transcript, using the configured translation language. These messages use the same delivery receipts.
+
+Timed episodes also send two UTF-8 SubRip documents, `.en.srt` and `.zh.srt`, to the original chat and topic after the translated Markdown. They follow the **original media clock**. ASR segments supply the timings. Within a translated paragraph, cue boundaries are estimated from the original segment lengths and nearby punctuation. Do not use these times to synchronize the synthesized audio. If the source and translated transcript do not cover both languages, HY-MT supplies the missing language from the cached transcript. No extra ASR pass is needed.
+
+For an episode with unreliable ASR timings, an operator can place a matched pair in `rN/subtitles/{en.srt,zh.srt}` alongside `verified.json`. Set `audio_hash` to the revision plan's original audio hash, and `en_sha256` and `zh_sha256` to the file digests. The bot uses the pair together and rejects mismatches.
+
+Each subtitle has its own delivery receipt. Use `/resume` after an interrupted upload or `/resend` for another copy. Swapping voices never sends an extra pair. Document-only jobs have no media clock. Set `subtitles = false` under `[telegram]` to disable subtitle delivery.
 
 When audio needs multiple Telegram attachments, the bot preserves the byte-identical full original or translated input before it uploads the first part. The operator log prints the path under `$XDG_CACHE_HOME/pod2notion/telegram/unsplit/<BLAKE3>/`, with `~/.cache` as the default XDG cache. `[telegram] unsplit_cache_bytes` defaults to 5 GB. Set it to `0` to disable new copies. The cache counts towards `max_data_bytes`, including on a separate volume. When making room for a new copy, the bot evicts the oldest cache entries by modification time. If the full file still cannot fit or fails verification, the upload pauses before sending any new part. `retain_audio = false` still cleans the episode download after delivery. Its cache copy persists until eviction or manual removal from `unsplit/` while the worker is idle.
 
@@ -453,7 +467,7 @@ allowed_chats = [123456789]
 language = "zh"
 ```
 
-Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
+Start `pod2notion --config /path/to/config.toml telegram run` with the existing pipeline tools on PATH. Send one episode URL. The bot sends the original audio, complete original Markdown, complete translated Markdown, English and Chinese SRT files when enabled, and translated speech, in that order. Each upload completes before the next processing stage starts. Long polling needs no inbound port. `telegram run --once` drains pending jobs, checks for new messages once, processes the accepted batch and exits.
 
 Use `/help` for the audio defaults and recovery commands. The bot uses free Microsoft Edge preset voices by default. Use `/dub` for a separate, approved voice-cloned edition.
 

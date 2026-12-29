@@ -35,6 +35,13 @@ if tool == "hymt":
     source = sys.stdin.read()
     with (root / "hymt-inputs").open("a") as f:
         print(json.dumps(source), file=f)
+    if "phrase 6." in source and (root/"interrupt-translation").exists():
+        import time
+        for _ in range(500):
+            if (root/"warm-ready").exists():
+                break
+            time.sleep(.01)
+        fail_once("interrupt-translation")
     if "second line" in source and (root/"lose-translation").exists():
         (root/"lose-translation").unlink()
         notice = "Translation incomplete. Untranslated original paragraphs were retained unchanged. Body line numbers below exclude this notice."
@@ -187,6 +194,27 @@ if tool == "md2audio":
     else:
         assert "--voice" in args and "--speaker-config" not in args, args
         assert args[args.index("--voice") + 1], args
+    if (root/"pipeline").exists():
+        import tomllib
+        assert "ELEVENLABS_API_KEY" not in os.environ
+        voices = tomllib.loads(cfg_path.read_text())["speakers"]
+        warm = "--edge-prewarm" in args
+        if warm and (root/"old-helper").exists():
+            sys.exit(2)
+        stored = root/"spoken"
+        for line in input_path.read_text().splitlines():
+            if not line:
+                continue
+            label, text = line.removeprefix("**").split(":** ", 1)
+            key = json.dumps([label, voices[label]["voice"], text])
+            if stored.exists() and key in stored.read_text().splitlines():
+                continue
+            if not warm and "phrase 10." in text:
+                fail_once("interrupt-tts")
+            with stored.open("a") as log:
+                print(key, file=log)
+        if warm:
+            (root/"warm-ready").touch()
     (root/"audio-cache").write_text(os.environ.get("XDG_CACHE_HOME",""))
     target = Path(args[args.index("-o") + 1])
     target.write_bytes((root/"tts.mp3").read_bytes() if (root/"tts.mp3").exists() else b"fake mp3")
@@ -328,6 +356,10 @@ if tool == "elevenlabs":
         for text, start, end in items:
             words.extend([dict(text=text, start=start, end=end, speaker_id="speaker_0"), dict(text=" ")])
         reply(dict(words=words, text="".join(w["text"] for w in words)))
+    if (root / "pipeline").exists():
+        words = [dict(text=f"phrase {i}.", start=i, end=i+.8, speaker_id=f"speaker_{i%2}")
+                 for i in range(12)]
+        reply(dict(text="".join(w["text"] for w in words), words=words))
     if (root / "short").exists():
         lines = ["first line", "second line", "third line"]
         count = 1 if (root / "short-one-speaker").exists() else 2

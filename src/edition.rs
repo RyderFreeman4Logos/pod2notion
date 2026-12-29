@@ -1,3 +1,4 @@
+mod pipeline;
 mod provider;
 pub(crate) mod verification;
 pub(crate) use provider::Selection as ProviderSelection;
@@ -211,7 +212,7 @@ fn ensure_translation_source(dir: &Path, expected: &TranslationSource) -> Result
     Ok(false)
 }
 
-fn translated_matches_canonical(
+pub(crate) fn translated_matches_canonical(
     canonical: &render::ParsedDocument,
     translated: &render::ParsedDocument,
 ) -> bool {
@@ -900,6 +901,9 @@ fn audio(
                     .arg("-o")
                     .arg(&candidate)
                     .arg(&script);
+                if provider.is_none() {
+                    pipeline::pace(&mut cmd);
+                }
                 if let Some(pin) = provider {
                     pin.check_plan(&script, &voices)?;
                     pin.configure(&mut cmd)?;
@@ -1012,6 +1016,7 @@ fn translate_canonical_document(
     dir: &Path,
     lang: Language,
     fresh: bool,
+    warmer: &mut Option<pipeline::Warmer>,
     stages: &mut crate::Stages<'_>,
 ) -> Result<(String, Option<String>)> {
     let mut entries = Vec::with_capacity(canonical_doc.entries.len());
@@ -1030,12 +1035,31 @@ fn translate_canonical_document(
             last_id: entry.last_id,
             text: translation.text,
         });
+        if entries.len() < canonical_doc.entries.len()
+            && let Some(active) = warmer.as_mut()
+            && active.advance(canonical_doc, &entries).is_err()
+        {
+            eprintln!("Edge prewarming unavailable. Continuing with ordinary synthesis.");
+            *warmer = None;
+        }
         versions.push(translation.hymt_version);
     }
     Ok((
         render::render_translated_markdown(canonical_doc, lang.code(), "hymt", &entries)?,
         common_hymt_version(versions.into_iter()),
     ))
+}
+
+fn dialogue_line(label: usize, spoken: &str) -> String {
+    format!("**Voice{label}:** {spoken}\n\n")
+}
+
+fn spoken_text(orig: &str, translated: &str) -> Option<String> {
+    if is_audio_event_only(orig) || is_audio_event_only(translated) {
+        return None;
+    }
+    let spoken = normalize_paragraph(translated);
+    (!spoken.is_empty()).then_some(spoken)
 }
 
 fn spoken_entries<'a>(
@@ -1055,28 +1079,14 @@ fn spoken_entries<'a>(
         .entries
         .iter()
         .zip(&translated_doc.entries)
-        .filter_map(|(orig, tr)| {
-            if is_audio_event_only(&orig.text) || is_audio_event_only(&tr.text) {
-                return None;
-            }
-            let spoken = normalize_paragraph(&tr.text);
-            if spoken.is_empty() {
-                return None;
-            }
-            Some((tr, spoken))
-        })
+        .filter_map(|(orig, tr)| spoken_text(&orig.text, &tr.text).map(|text| (tr, text)))
         .collect();
     ensure!(!spoken_entries.is_empty(), "no spoken text to synthesize");
 
     Ok(spoken_entries)
 }
 
-fn multi_dialogue(
-    rev: &Path,
-    spoken_entries: &[(&render::ParsedEntry, String)],
-    fingerprint: &str,
-    rank_above: usize,
-) -> Result<(String, Vec<usize>, bool)> {
+fn diarization(rev: &Path, fingerprint: &str) -> Result<Vec<render::Segment>> {
     let segs_path = rev.join("segments.json");
     let segs: Vec<render::Segment> = read(&segs_path).with_context(|| {
         format!(
@@ -1098,25 +1108,43 @@ fn multi_dialogue(
         );
     }
 
+    Ok(segs)
+}
+
+fn entry_speaker<'a>(
+    segs: &'a [render::Segment],
+    tr: &render::ParsedEntry,
+) -> Result<&'a Option<String>> {
+    let range = segs.get(tr.first_id - 1..tr.last_id).with_context(|| {
+        format!(
+            "segment range S{:05}–S{:05} out of bounds for diarization sidecar",
+            tr.first_id, tr.last_id
+        )
+    })?;
+    let first_seg = range.first().context("empty segment range")?;
+    let speaker = &first_seg.speaker;
+    ensure!(
+        range.iter().all(|s| &s.speaker == speaker),
+        "segment range S{:05}–S{:05} spans multiple speakers in diarization sidecar",
+        tr.first_id,
+        tr.last_id
+    );
+    Ok(speaker)
+}
+
+fn multi_dialogue(
+    rev: &Path,
+    spoken_entries: &[(&render::ParsedEntry, String)],
+    fingerprint: &str,
+    rank_above: usize,
+) -> Result<(String, Vec<usize>, bool)> {
+    let segs = diarization(rev, fingerprint)?;
     let mut speaker_map = BTreeMap::new();
     let mut dialogue = String::new();
     let mut scopes = BTreeSet::new();
     let mut valid_speakers = true;
     for (tr, spoken) in spoken_entries {
-        let range = segs.get(tr.first_id - 1..tr.last_id).with_context(|| {
-            format!(
-                "segment range S{:05}–S{:05} out of bounds for diarization sidecar",
-                tr.first_id, tr.last_id
-            )
-        })?;
-        let first_seg = range.first().context("empty segment range")?;
-        let speaker = &first_seg.speaker;
-        ensure!(
-            range.iter().all(|s| &s.speaker == speaker),
-            "segment range S{:05}–S{:05} spans multiple speakers in diarization sidecar",
-            tr.first_id,
-            tr.last_id
-        );
+        let speaker = entry_speaker(&segs, tr)?;
         valid_speakers &= speaker.as_deref().is_some_and(|id| {
             let (scope, anonymous) = id.split_once('-').unwrap_or(("", id));
             scopes.insert(scope.to_owned());
@@ -1127,7 +1155,7 @@ fn multi_dialogue(
         // Internal anonymous labels keep provider IDs out of public Markdown and spoken prose.
         let next = speaker_map.len() + 1;
         let label = *speaker_map.entry(speaker.clone()).or_insert(next);
-        dialogue.push_str(&format!("**Voice{label}:** {spoken}\n\n"));
+        dialogue.push_str(&dialogue_line(label, spoken));
     }
     let count = speaker_map.len();
     let mut speech = vec![0; count];
@@ -1554,9 +1582,20 @@ pub fn generate(
         "Edge verification retry requires the saved translation"
     );
     ensure_translation_source(&dir, &expected_source)?;
+    let mut warmer = None;
     let (markdown, version) = match cached {
         Some(saved) => saved,
-        None => translate_canonical_document(&canonical_doc, &dir, lang, generation > 1, stages)?,
+        None => {
+            warmer = pipeline::Warmer::prepare(opt, rev, &dir, &canonical_doc, lang);
+            translate_canonical_document(
+                &canonical_doc,
+                &dir,
+                lang,
+                generation > 1,
+                &mut warmer,
+                stages,
+            )?
+        }
     };
     atomic(&transcript_path, markdown.as_bytes())?;
 
@@ -1619,6 +1658,9 @@ pub fn generate(
             return Ok((verified.path, saved_translated_md));
         }
         let plan = build_audio_plan(opt, rev, &dir, &canonical_doc, &translated_doc, lang)?;
+        if let Some(active) = warmer {
+            active.finish();
+        }
         let (mp3, label) = audio(&dir, &plan, opt, (dest, source.filename, &translation, ""))?;
         let baseline = match &plan {
             AudioPlan::MultiVoice {

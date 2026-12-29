@@ -46,3 +46,10 @@ install-hooks:
     @git config --unset core.hooksPath 2>/dev/null || true
     lefthook install
     @echo "Lefthook git hooks installed."
+
+# Compile the CLI for isolated workflow replays or a staged installation.
+build:
+    {{_io_prefix}} cargo build --locked
+
+release:
+    {{_io_prefix}} cargo build --locked --release

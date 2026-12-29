@@ -53,6 +53,8 @@ def dm(n, text):
 
 
 class TelegramFixture(unittest.TestCase):
+    disable_subtitles = False
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -229,7 +231,7 @@ class TelegramFixture(unittest.TestCase):
                             if case.files:
                                 stage = key
                             else:
-                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech|中文译文|中文配音|中文 AI 合成配音|AI-translated synthetic dubbing) \(\d+/\d+\)(?: · (?:Swapped voices|已交换音色))?$", label)[1]
+                                stage = re.search(r" (OriginalAudio|Transcript|Translation|Speech|English subtitles|中文字幕|中文译文|中文配音|中文 AI 合成配音|AI-translated synthetic dubbing) \(\d+/\d+\)(?: · (?:Swapped voices|已交换音色))?$", label)[1]
                                 stage = {"中文译文": "Translation", "中文配音": "Speech", "中文 AI 合成配音": "DubbedSpeech", "AI-translated synthetic dubbing": "DubbedSpeech"}.get(stage, stage)
                                 case.assertEqual(key, "audio" if stage in ("OriginalAudio", "Speech", "DubbedSpeech") else "document")
                             case.times.append((stage, time.monotonic()))
@@ -243,13 +245,15 @@ class TelegramFixture(unittest.TestCase):
                             result = {"chat":{"id": chat}, key:{"file_id": f"fid{len(case.media)}"}}
                             if status == 200:
                                 result["message_id"] = case.next_id(chat)
+                                if "message_thread_id" in fields:
+                                    result["message_thread_id"] = int(fields["message_thread_id"])
+                                    result["is_topic_message"] = True
                                 if key == "audio":
                                     result["from"] = {"id": 42, "is_bot": True, "username": BOT}
-                                    if "message_thread_id" in fields:
-                                        result["message_thread_id"] = int(fields["message_thread_id"])
-                                        result["is_topic_message"] = True
                                     result["caption"] = label
                                     case.audio_messages[chat, result["message_id"]] = result
+                                if stage == "English subtitles":
+                                    result.update(getattr(case, "subtitle_ack", {}))
                     reply = {"ok":True, "result":result}
                     if status != 200:
                         reply = {"ok":False, "error_code":status, "description":description,
@@ -342,6 +346,7 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
     def write_config(self):
         self.config.write_text(self.top + f"[telegram]\nmode='{MODE}'\nallowed_users=[17]\n"
                                f"allowed_chats=[{self.chat_allow}]\nmax_upload_bytes={self.cap}\n"
+                               + ("subtitles=false\n" if self.disable_subtitles else "")
                                + (f"endpoint='{self.origin}'\n" if MODE == "local" else "")
                                + self.extra)
 
@@ -375,6 +380,88 @@ raise SystemExit(subprocess.run([{shutil.which('curl')!r}, *sys.argv[1:]],
 
 
 class Delivery(TelegramFixture):
+    # Legacy delivery tests assert the precise attachment sequence with subtitles disabled.
+    disable_subtitles = True
+
+    def test_subtitles_resume_in_topic_and_resend_from_receipts(self):
+        self.disable_subtitles = False
+        self.groups()
+        self.cap = 100_000
+        topic = 73
+        (self.root/"hymt-translations.json").write_text(json.dumps({"YouTube Episode": "回望/未来"}))
+        self.reject = [("中文字幕", 403)]
+        self.poll(group(1, topic=topic))
+        job = self.job()
+        self.assertEqual((job["status"], job["stage"]), ("Failed", "ChineseSubtitle upload"))
+        self.assertTrue(job["subtitles_pending"])
+        stages = ["OriginalAudio", "Transcript", "Translation", "English subtitles"]
+        self.assertEqual([r[0] for r in self.media], stages)
+        self.assertEqual(self.upload_names[-2:], ["YouTube Episode_5iSl7R6DtaE.en.srt",
+                                                "回望⧸未来_5iSl7R6DtaE.zh.srt"])
+        self.assertFalse(any(c[0] == "md2audio" for c in self.calls()))
+        self.poll(group(2, "/resume " + URL, topic=topic))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertNotIn("subtitles_pending", self.job())
+        stages.extend(["中文字幕", "Speech"])
+        self.assertEqual([r[0] for r in self.media], stages)
+        en, zh = self.media[3][2].decode(), self.media[4][2].decode()
+        self.assertIn("first line", en)
+        self.assertIn("zh ", zh)
+        for payload in (en, zh):
+            self.assertRegex(payload, r"1\r?\n00:00:00,000 --> 00:00:\d\d,\d{3}")
+        docs = [fields for method, fields in self.wire if method == "sendDocument"]
+        self.assertEqual([int(f["message_thread_id"]) for f in docs], [topic] * 5)
+        self.assertEqual([json.loads(f["reply_parameters"])["message_id"] for f in docs],
+                         [1001, 1001, 1001, 1001, 1002])
+        before = self.calls()
+        self.poll(group(3, "/resend " + URL, topic=topic))
+        self.assertEqual([r[0] for r in self.media], stages * 2)
+        self.assertEqual([r[2] for r in self.media[-3:-1]], ["fid4", "fid5"])
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_unconfirmed_subtitle_is_retried_without_repeating_confirmed_parts(self):
+        self.disable_subtitles = False
+        self.groups()
+        self.cap = 100_000
+        self.subtitle_ack = {"message_thread_id": 74}
+        self.poll(group(1, topic=73))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.subtitle_ack = {"message_id": 0}
+        self.poll(group(2, "/resume " + URL, topic=73))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.subtitle_ack = {}
+        self.poll(group(3, "/resume " + URL, topic=73))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([item[0] for item in self.media],
+                         ["OriginalAudio", "Transcript", "Translation", "English subtitles",
+                          "English subtitles", "English subtitles", "中文字幕", "Speech"])
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_english_target_translates_missing_chinese_subtitles(self):
+        self.disable_subtitles = False
+        self.extra = "language='en'\n"
+        self.cap = 100_000
+        self.poll(update(1))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([m[0] for m in self.media[3:5]], ["English subtitles", "中文字幕"])
+        self.assertIn(b"en ", self.media[3][2])
+        self.assertIn(b"zh ", self.media[4][2])
+        self.assertEqual([n[-7:] for n in self.upload_names if n.endswith(".srt")], [".en.srt", ".zh.srt"])
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_uploaded_audio_gets_one_subtitle_pair_for_both_casts(self):
+        self.disable_subtitles = False
+        (self.root/"short-one-speaker").unlink()
+        _, attach = self.original_audio_fixture()
+        self.poll(attach(1))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([m[0] for m in self.media],
+                         ["audio", "document", "document", "document", "document", "audio", "audio"])
+        self.assertEqual([n[-7:] for n in self.upload_names if n.endswith(".srt")],
+                         [".en.srt", ".zh.srt"])
+        self.assertEqual(len(self.paid()), 1)
+
     def test_strict_edge_deferral_cached_resume_and_tamper(self):
         config = self.root/"verification.toml"
         config.touch()
@@ -543,13 +630,40 @@ class Delivery(TelegramFixture):
         ])
         self.assertEqual(ordinary.read_bytes(), original_record)
 
+    def test_strict_edge_incomplete_subtitle_retry_is_cache_only(self):
+        self.disable_subtitles = False
+        self.cap = 100_000
+        config = self.root/"verification.toml"
+        config.touch()
+        self.extra = f"language='en'\nedge_verification_config='{config}'\n"
+        self.reject = [("中文字幕", 403)]
+        self.poll(update(1, "/pod --verify-edge " + URL))
+        self.assertEqual(self.job()["stage"], "ChineseSubtitle upload")
+        checkpoint, = self.data.glob("episodes/*/r*/translations/en/t*/subtitles/zh/*.json")
+        original = checkpoint.read_bytes()
+        checkpoint.unlink()
+        count = len(self.calls())
+        self.poll(update(2, "/resume --verify-edge " + URL))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.job()["stage"], "subtitle preparation")
+        self.assertFalse(checkpoint.exists())
+        checkpoint.write_bytes(original)
+        self.poll(update(3, "/resume --verify-edge " + URL))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([m[0] for m in self.media].count("English subtitles"), 1)
+        self.assertEqual([m[0] for m in self.media].count("中文字幕"), 1)
+        self.assertFalse(any(row[0] == "hymt" for row in self.calls()[count:]))
+        self.assertEqual(len(self.paid()), 1)
+
     def test_strict_edge_retry_before_checkpoint_is_cache_only(self):
+        self.disable_subtitles = False
         config = self.root/"verification.toml"
         self.extra = f"edge_verification_config='{config}'\n"
         self.poll(update(1, "/pod --verify-edge " + URL))
         initial = self.job()
         self.assertEqual(initial["stage"], "TTS")
         self.assertNotIn("verification_request", initial)
+        self.assertEqual(sum(n.endswith(".srt") for n in self.upload_names), 2)
         ep, = (self.data/"episodes").iterdir()
         shutil.rmtree(ep/"metadata-translations")
         (ep/json.loads((ep/"audio.json").read_text())["file"]).unlink()
@@ -561,6 +675,7 @@ class Delivery(TelegramFixture):
             ["md2audio", "capabilities"], ["md2audio", "synth"], ["md2audio", "verify-report"],
         ])
         self.assertEqual(self.job()["sent"][:len(initial["sent"])], initial["sent"])
+        self.assertEqual(sum(n.endswith(".srt") for n in self.upload_names), 2)
 
     def prepare_dubbing_fixture(self):
         self.cap = 2_000_000
@@ -1223,6 +1338,56 @@ class Delivery(TelegramFixture):
         self.assertTrue(any("already been delivered" in m for m in self.messages))
         self.assertEqual(len(self.paid()), 1)
 
+    def test_waiting_primaries_precede_swaps_and_restart_does_not_replay(self):
+        (self.root/"short-one-speaker").unlink()
+        self.poll(update(1), update(2, OTHER))
+        speech = [label for kind, label, *_ in self.media if kind == "Speech"]
+        self.assertEqual(["已交换音色" in label for label in speech], [False, False, True, True])
+        self.assertEqual(len(self.paid()), 2)
+        path = next(p for p in (self.state/"jobs").glob("*.json")
+                    if json.loads(p.read_text())["update"] == 1)
+        job = json.loads(path.read_text())
+        self.assertTrue(job["auto_swap"]["deferred"])
+        # Simulate a restart after recording all alternate parts, before completion.
+        job.update(status="Pending", stage="swapped TTS")
+        job["auto_swap"]["delivered"] = False
+        path.write_text(json.dumps(job))
+        before = list(self.media)
+        calls = [r[0] for r in self.calls() if r[0] in ("yt-dlp","elevenlabs","hymt","md2audio")]
+        self.poll()
+        self.assertEqual(self.media, before)
+        self.assertEqual(calls, [r[0] for r in self.calls() if r[0] in ("yt-dlp","elevenlabs","hymt","md2audio")])
+        self.assertEqual(json.loads(path.read_text())["status"], "Done")
+
+    def test_new_arrival_overtakes_queued_alternate_once(self):
+        self.extra = f"owner_user_id={ME}\nmax_pending_per_user=1\n"
+        (self.root/"short-one-speaker").unlink()
+        batches = iter([[update(1)], [update(2, OTHER)], []])
+        def response(offset):
+            batch = next(batches, None)
+            return (503, []) if batch is None else (200, batch)
+        self.poll_response = response
+        self.poll(continuous=True, expected=1)
+        self.assertEqual([f["timeout"] for m,f in self.wire if m=="getUpdates"][:3], [30,0,0])
+        self.assertEqual(["已交换音色" in label for kind,label,*_ in self.media if kind == "Speech"],
+                         [False,False,True,True])
+        self.assertEqual(len(self.paid()), 2)
+        self.assertTrue(all(job["status"] == "Done" for job in self.jobs()))
+
+    def test_saturated_swap_queue_drains_before_polling_again(self):
+        (self.root/"short-one-speaker").unlink()
+        self.extra = "max_queued=1\n"
+        batches = iter([[update(1)], [update(2, OTHER)]])
+        def response(offset):
+            batch = next(batches, None)
+            return (503, []) if batch is None else (200, batch)
+        self.poll_response = response
+        self.poll(continuous=True, expected=1)
+        self.assertFalse(any("Queue full" in line for line in self.messages))
+        self.assertEqual(["已交换音色" in label for kind,label,*_ in self.media if kind == "Speech"],
+                         [False,True,False,True])
+        self.assertEqual(len(self.paid()), 2)
+
     def test_two_speakers_get_both_versions_before_notion_publication(self):
         (self.root/"short-one-speaker").unlink()
         self.extra = f'notion_parent="page:{"1"*32}"\n'
@@ -1782,7 +1947,9 @@ class Delivery(TelegramFixture):
         job_path.write_text(json.dumps(legacy))
         media_before = len(self.media)
         before = self.calls()
+        self.disable_subtitles = False  # Resuming a legacy translation does not add new files.
         self.poll(update(1), update(2, "/resume " + URL))
+        self.disable_subtitles = True
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual([row[0] for row in self.media[media_before:]], ["Speech"])
         self.assertTrue(self.media[-1][1].startswith("回望/未来: 新机遇? · 中文配音"))
@@ -2948,6 +3115,7 @@ class Documents(TelegramFixture):
         self.assertEqual((self.root/"title-calls").read_text().splitlines(), ["notes", "renamed"])
         original_and_revised = self.media[:2] + self.media[6:8]
         self.assertEqual([m[2] for m in self.media[8:]], [m[2] for m in original_and_revised])
+        self.assertFalse(any(n.endswith(".srt") for n in self.upload_names))
 
     def test_group_document_full_delivery_is_scoped_and_keeps_selectors(self):
         (self.bin / "anydoc").symlink_to(self.doc_tools)

@@ -15,7 +15,19 @@ use std::path::Path;
 pub(super) struct AutoSwap {
     pub(super) baseline: Baseline,
     delivered: bool,
+    #[serde(default)]
+    pub(super) deferred: bool,
     pub(super) smaller: bool,
+}
+
+/// Yield the episode lock after the last primary part is durably acknowledged.
+#[derive(Debug)]
+pub(super) struct Deferred;
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("automatic alternate queued")
+    }
 }
 
 impl AutoSwap {
@@ -23,6 +35,7 @@ impl AutoSwap {
         Self {
             baseline,
             delivered: false,
+            deferred: false,
             smaller: false,
         }
     }
@@ -203,8 +216,38 @@ impl Worker<'_> {
         Ok(())
     }
 
-    // The ordinary delivery callback already holds the episode lock.
-    pub(super) fn deliver_auto_swap(&self, path: &Path, job: &mut Job, ep: &Path) -> Result<()> {
+    pub(super) fn finish_alternate(
+        &self,
+        path: &Path,
+        job: &mut Job,
+        pin: &Baseline,
+    ) -> Result<()> {
+        let ep = crate::episode(self.root, &pin.episode)?.canonicalize()?;
+        ensure!(
+            ep.starts_with(self.root.join("episodes")),
+            "episode outside data directory"
+        );
+        let _lock = store::lock(&ep)?;
+        self.deliver_auto_swap(path, job, &ep)?;
+        let mut notice = "Completed.".to_owned();
+        if self.publish(job) {
+            job.stage = "publication".into();
+            store::save(path, job)?;
+            self.publish_saved(
+                &ep,
+                &pin.episode,
+                &format!("r{}", pin.revision),
+                &mut notice,
+            )?;
+        }
+        if self.cfg.retain_audio == Some(false) {
+            job.cleanup_episode = Some(pin.episode.clone());
+        }
+        job.notice = Some(notice);
+        Ok(())
+    }
+
+    fn deliver_auto_swap(&self, path: &Path, job: &mut Job, ep: &Path) -> Result<()> {
         let Some(swap) = job.auto_swap.as_ref().filter(|s| !s.delivered) else {
             return Ok(());
         };
