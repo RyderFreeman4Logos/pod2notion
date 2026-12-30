@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import email
 import email.policy
+import fcntl
 import json
 import os
 import re
@@ -1310,12 +1311,13 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.messages[-1], "Send /resume URL to continue the alternate audio.")
 
         self.delivery_status = lambda *_: 200
-        self.poll(group(6, "/resume " + URL, topic=topic))
+        resumed = len(self.wire)
+        self.poll(group(6, "/resume@FixtureBot " + URL, topic=topic))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(original_parts(), replies)
         self.assertFalse(list((self.data/"episodes").glob("*/download/*.m4a")))
-        self.assertEqual([f["text"] for m, f in self.wire if m == "sendMessage" and f["text"] == "Queued."], ["Queued."])
-        self.assertEqual({f["message_id"] for m, f in self.wire if m == "editMessageText"}, {swap_card})
+        self.assertNotEqual(self.job()["progress_id"], swap_card)
+        self.assert_retry_card(resumed, 1006, topic)
         files = [name for name in self.upload_names if ".swapped." in name]
         self.assertGreater(len(files), 1)
         sent = [m["caption"] for m in self.audio_messages.values() if any(label in m["caption"] for label in ("Swapped voices", "已交换音色"))]
@@ -1556,7 +1558,7 @@ class Delivery(TelegramFixture):
         self.assertEqual(receipts[1]["message_id"], quote["message_id"])
         self.assertEqual(len({r["digest"] for r in receipts}), len(sent))
         calls = self.calls()
-        self.poll(group(6, topic=topic))
+        self.poll(group(6, "/pod " + URL, topic=topic))
         self.assertEqual(len(self.metadata_messages()), 2 * len(sent))
         self.poll(group(7, "/resend " + URL, topic=topic))
         self.assertEqual(len(self.metadata_messages()), 3 * len(sent))
@@ -1593,7 +1595,7 @@ class Delivery(TelegramFixture):
         before_calls = [r for r in self.calls() if r[0] in ("elevenlabs", "hymt", "md2audio")]
         n = len(self.media)
         translated = self.translated_metadata_messages()
-        replay = group(2, "https://www.youtube.com/watch?v=5iSl7R6DtaE&t=40", topic=topic)
+        replay = group(2, "/pod https://www.youtube.com/watch?v=5iSl7R6DtaE&t=40", topic=topic)
         self.poll(replay)
         self.assertEqual(self.job()["status"], "Done")
         self.assertTrue(self.job()["cached_asr_only"])
@@ -1640,7 +1642,7 @@ class Delivery(TelegramFixture):
         self.assertEqual(page["parent"], {"page_id": private_parent})
         before = [row for row in self.calls() if row[0] == "ntn"]
         self.groups('notion_parent="workspace"\ngroup_notion_publish=true\n')
-        self.poll(group(2))
+        self.poll(group(2, "/pod " + URL))
         self.assertEqual(self.job()["status"], "Failed")
         self.assertEqual(self.job()["stage"], "publication")
         self.assertEqual([row for row in self.calls() if row[0] == "ntn"], before)
@@ -1959,7 +1961,7 @@ class Delivery(TelegramFixture):
         self.assertIn("--local-tts", next(r for r in before if r[0] == "md2audio"))
         self.assertNotIn("ntn", [r[0] for r in before])
         n = len(self.media)
-        self.poll(update(3, "https://www.youtube.com/watch?v=5iSl7R6DtaE&t=40"))
+        self.poll(update(3, "/pod https://www.youtube.com/watch?v=5iSl7R6DtaE&t=40"))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(len(self.paid()), 1)
         resent = self.media[n:]
@@ -1971,6 +1973,149 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.job()["smaller"], [])
         self.assertEqual(len(list((self.state/"jobs").glob("*.json"))), 1)
 
+    def assert_retry_card(self, start, request_id, topic=None):
+        calls = self.wire[start:]
+        (queued,) = [f for m, f in calls if m == "sendMessage" and f["text"] == "Queued."]
+        self.assertEqual(queued["reply_parameters"]["message_id"], request_id)
+        self.assertEqual(queued.get("message_thread_id"), topic)
+        self.assertEqual({f["message_id"] for m, f in calls if m == "editMessageText"},
+                         {self.job()["progress_id"]})
+
+    def test_repeated_download_failure_replies_to_the_latest_message(self):
+        self.groups()
+        (self.bin/"yt-dlp").unlink()
+        self.poll(group(1))
+        old = self.job()["progress_id"]
+        for n, text in [(2, URL), (3, "/resume@FixtureBot " + URL)]:
+            before = len(self.wire)
+            request = group(n, text)
+            self.poll(request)
+            self.assert_retry_card(before, 1000 + n)
+            current = self.job()["progress_id"]
+            self.assertNotEqual(current, old)
+            self.assertTrue(self.text_messages[GROUP, current]["text"].startswith("Failed at download"))
+            old = current
+            self.poll(request)
+            self.assertEqual(self.job()["progress_id"], current)
+        self.assertEqual(len(self.text_messages), 3)
+        self.assertEqual(len(self.paid()), 0)
+
+    def test_repeated_links_resume_once_and_keep_confirmed_deliveries(self):
+        self.groups()
+        canonical = "https://www.youtube.com/watch?v=5iSl7R6DtaE&t=40"
+        (self.root/"lose-audio").touch()
+        self.poll(group(1, topic=73), group(2, canonical, topic=73))
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertEqual(self.job()["update"], 1)
+        self.assertEqual([r[0] for r in self.media], ["OriginalAudio", "Transcript", "Translation"])
+        self.assertTrue(any("in progress" in s for s in self.messages))
+        before = len(self.wire)
+        self.poll(group(3, canonical, topic=73))
+        self.assert_retry_card(before, 1003, 73)
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([r[0] for r in self.media], ["OriginalAudio", "Transcript", "Translation", "Speech"])
+        completed = self.job()
+        calls = self.calls()
+        self.poll(group(4, topic=73))
+        self.assertEqual(self.job(), completed)
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual(len(self.media), 4)
+        self.poll(group(5, f"{URL}\n\n{OTHER}", topic=73))
+        self.assertEqual(len(self.media), 8)
+        self.assertEqual(len(self.paid()), 2)
+        self.assertIn(completed, self.jobs())
+        self.assertFalse(any("Already recorded" in s for s in self.messages))
+        self.poll(group(6, "/resend " + URL, topic=73), group(7, topic=73))
+        self.assertEqual(len(self.media), 12)
+        self.assertEqual(len(self.paid()), 2)
+        self.assertFalse(any("Current stage: done" in s for s in self.messages))
+
+    def start_new_cli_revision(self):
+        ep, = (self.data/"episodes").iterdir()
+        # A separate CLI retranscription prepared r2 but has not submitted it.
+        (ep/"r2").mkdir()
+        shutil.copyfile(ep/"r1/plan.json", ep/"r2/plan.json")
+        (ep/"revision.json").write_text("2")
+        return ep
+
+    def test_repeat_recovers_lock_contention_before_pinning_cached_revision(self):
+        self.write_config()
+        self.call("ingest", URL, "--no-notion", "-o", str(self.root/"export"))
+        ep = self.start_new_cli_revision()
+        shutil.copytree(ep/"r1", ep/"r2", dirs_exist_ok=True)
+        with (ep/".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.poll(update(1))
+            self.assertEqual(self.job()["status"], "Failed")
+            self.assertEqual(self.job()["grant_revision"], "")
+            self.assertFalse(self.media)
+        self.poll(update(2))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual(self.job()["grant_revision"], ep.name + "/r2")
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_repeat_pins_cached_revision_before_first_audio_delivery(self):
+        self.write_config()
+        self.call("ingest", URL, "--no-notion", "-o", str(self.root/"export"))
+        probe = self.bin/"ffprobe"
+        backup = probe.rename(self.bin/"saved-probe")
+        self.poll(update(1))
+        backup.rename(probe)
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertFalse(self.media)
+        ep = self.start_new_cli_revision()
+        job = self.job()
+        self.assertEqual(job["grant_revision"], ep.name + "/r1")
+        # A job written by older pollers had no grant yet at this checkpoint.
+        job["grant_revision"] = ""
+        path, = (self.state/"jobs").glob("*.json")
+        path.write_text(json.dumps(job))
+        self.poll(update(2))
+        self.assertEqual(len(self.paid()), 1)
+        self.assertFalse(self.media)
+
+    def test_repeat_after_tts_failure_cannot_switch_asr_revision(self):
+        (self.root/"lose-audio").touch()
+        self.poll(update(1))
+        self.assertEqual(self.job()["stage"], "TTS")
+        delivered = list(self.media)
+        ep = self.start_new_cli_revision()
+        self.poll(update(2))
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(self.media, delivered)
+        self.assertEqual((ep/"revision.json").read_text().strip(), "2")
+        # Even a complete r2 has different delivery keys.
+        shutil.copytree(ep/"r1", ep/"r2", dirs_exist_ok=True)
+        self.poll(update(3))
+        self.assertEqual(self.media, delivered)
+        (ep/"revision.json").write_text("1")
+        self.poll(update(4))
+        self.assertEqual(self.job()["status"], "Done")
+        self.assertEqual([m[0] for m in self.media[len(delivered):]], ["Speech"])
+        self.assertEqual(len(self.paid()), 1)
+
+    def test_repeat_cannot_bill_a_new_revision_before_transcript_delivery(self):
+        (self.root/"lose-audio").touch()
+        self.poll(update(1))
+        job = self.job()
+        ep = self.start_new_cli_revision()
+        path, = (self.state/"jobs").glob("*.json")
+        # A cached legacy job may have only the audio receipt and no billing grant.
+        job["sent"] = job["sent"][:1]
+        job["stage"] = "Transcript upload"
+        job["grant_revision"] = ""
+        path.write_text(json.dumps(job))
+        self.poll(update(2))
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(self.job()["sent"], job["sent"])
+        job["sent"] = []
+        job["grant_revision"] = ep.name + "/r1"
+        job["stage"] = "OriginalAudio upload"
+        path.write_text(json.dumps(job))
+        self.poll(update(3))
+        self.assertEqual(len(self.paid()), 1)
+        self.assertEqual(self.job()["sent"], [])
+
     def test_stage_failures_unknown_asr_and_retention(self):
         self.extra = "max_queued=1\n"
         (self.root/"lose-asr").touch()
@@ -1978,7 +2123,13 @@ class Delivery(TelegramFixture):
         self.assertEqual(self.job()["stage"], "ASR")
         reservation = self.ledger()
         self.assertEqual(sum(map(len, reservation.values())), 1)
-        self.poll(update(2, "/resume " + URL))
+        # Older pollers had no grant when a prior CLI submission was unresolved.
+        path, = (self.state/"jobs").glob("*.json")
+        path.write_text(json.dumps(dict(self.job(), grant_revision="", stage="OriginalAudio upload")))
+        self.poll(update(2))
+        self.assertEqual(self.job()["update"], 2)
+        self.assertEqual(self.job()["status"], "Failed")
+        self.assertFalse(self.job().get("cached_asr_only", False))
         self.assertEqual(len(self.paid()), 1)
         self.assertEqual(self.ledger(), reservation)
         ep = next((self.data/"episodes").iterdir())
@@ -2052,8 +2203,9 @@ class Delivery(TelegramFixture):
         self.poll()
         self.assertFalse(source.exists())
         self.assertIsNone(self.job().get("notice"))
-        (status,) = self.status_messages()
-        self.assertEqual(status["message_id"], progress_id)
+        failed, status = self.status_messages()
+        self.assertEqual(failed["message_id"], progress_id)
+        self.assertNotEqual(status["message_id"], progress_id)
         self.assertEqual(set(attempts), {status["text"]})
         self.assertEqual(status["message_id"], self.job()["progress_id"])
         self.assertRegex(status["text"], r"^Completed\.\nhttps://notion\.so/\S+$")
@@ -2542,6 +2694,23 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(self.paid(), [])
         self.assertFalse(any(self.ledger().values()))
 
+    def test_repeated_link_preserves_approval_and_cancellation(self):
+        self.groups("daily_budget_usd=0\n")
+        self.poll(group(1, topic=73))
+        waiting = self.job()
+        self.assertEqual(waiting["status"], "AwaitingOwnerApproval")
+        self.poll(group(2, topic=73))
+        self.assertIn("Waiting for owner approval", self.messages[-1])
+        self.assertEqual(self.job(), waiting)
+        self.member = lambda chat: "member"
+        self.poll(dm(3, "/reject " + waiting["ticket"]))
+        cancelled = self.job()
+        self.assertEqual(cancelled["stage"], "cancelled")
+        self.member = lambda chat: "creator"
+        self.poll(group(4, topic=73))
+        self.assertEqual(self.job(), cancelled)
+        self.assertFalse(self.paid())
+
     def test_pending_quota_and_metadata_confirmation(self):
         self.groups()
         (self.root/"metadata-duration").write_text("10801")
@@ -2591,6 +2760,35 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.assertEqual(len(self.paid()), 1)
         self.assertTrue(any(self.ledger().values()))
 
+    def test_cancel_and_resume_in_one_poll_retire_the_old_prompt(self):
+        self.groups()
+        (self.root/"metadata-duration").write_text("10801")
+        self.poll(group(1))
+        old = self.job()
+        self.poll(group(2, "/cancel " + old["ticket"]), group(3, "/resume " + URL))
+        current = self.job()
+        self.assertEqual(self.text_messages[GROUP, old["progress_id"]]["text"], "Request cancelled.")
+        self.assertNotEqual(old["ticket"], current["ticket"])
+        self.assertIn("/confirm " + current["ticket"],
+                      self.text_messages[GROUP, current["progress_id"]]["text"])
+        self.assertEqual(self.paid(), [])
+
+    def test_rate_limited_cancellation_retries_without_overwriting_new_progress(self):
+        self.groups()
+        (self.root/"metadata-duration").write_text("10801")
+        self.poll(group(1))
+        old = self.job()
+        self.delivery_status = lambda _, f: 429 if f.get("text") == "Request cancelled." else 200
+        self.poll(group(2, "/cancel " + old["ticket"]), group(3, "/resume " + URL))
+        current = self.job()
+        self.assertNotEqual(old["progress_id"], current["progress_id"])
+        self.delivery_status = lambda *_: 200
+        self.poll()
+        self.assertEqual(self.text_messages[GROUP, old["progress_id"]]["text"], "Request cancelled.")
+        self.assertIn("/confirm " + current["ticket"],
+                      self.text_messages[GROUP, current["progress_id"]]["text"])
+        self.assertEqual(self.paid(), [])
+
     def test_confirm_reply_requires_current_prompt_and_original_requester(self):
         self.groups()
         (self.root/"metadata-duration").write_text("10801")
@@ -2600,13 +2798,12 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
         self.poll(group(2, "/cancel " + self.job()["ticket"]))
         resumed = len(self.wire)
         self.poll(group(3, "/resume " + URL))
-        (prompt,) = self.text_messages.values()
+        prompt = self.text_messages[GROUP, self.job()["progress_id"]]
         current = self.job()["ticket"]
         self.assertIn("/confirm " + current, prompt["text"])
         self.assertNotIn(current, old["text"])
-        self.assertEqual(old["message_id"], prompt["message_id"])
-        self.assertFalse(any(m in ("sendMessage", "editMessageText") and f["text"] == "Queued."
-                             for m, f in self.wire[resumed:]))
+        self.assertNotEqual(old["message_id"], prompt["message_id"])
+        self.assert_retry_card(resumed, 1003)
         self.poll(group(4, "/confirm"), group(5, "/confirm", reply=prompt, user=24),
                   group(6, "/confirm", reply=old),
                   group(7, "/confirm", topic=91, reply=prompt),
@@ -2640,6 +2837,12 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
                           if m == "editMessageText" and f["text"] == prompt["text"]], [prompt["message_id"]] * 2)
 
     def test_late_approval_edit_cannot_overwrite_completion(self):
+        self.check_late_approval_edit(resume=False)
+
+    def test_late_approval_edit_cannot_revive_a_cancelled_prompt_after_resume(self):
+        self.check_late_approval_edit(resume=True)
+
+    def check_late_approval_edit(self, resume):
         self.groups()
         topic = 73
         (self.root/"metadata-duration").write_text("10801")
@@ -2671,15 +2874,38 @@ os.execv({str(real)!r}, [{str(real)!r}, *sys.argv[1:]])
             (prompt,) = self.status_messages()
             self.assertIn("/confirm " + self.job()["ticket"], prompt["text"])
             self.assertEqual(prompt["message_id"], delayed[0]["message_id"])
-            self.poll(group(2, "/confirm", topic=topic, reply=prompt))
+            if resume:
+                self.poll(group(2, "/cancel", topic=topic, reply=prompt),
+                          group(3, "/resume " + URL, topic=topic))
+            else:
+                self.poll(group(2, "/confirm", topic=topic, reply=prompt))
         finally:
             release.set()
         self.assertTrue(settled.wait(5))
         self.assertEqual(late_results, [400])
         (completed,) = self.status_messages()
-        self.assertEqual(completed["text"], "Completed.")
+        if resume:
+            self.assertIn("/confirm " + self.job()["ticket"], completed["text"])
+        else:
+            self.assertEqual(completed["text"], "Completed.")
         self.assertNotEqual(completed["message_id"], prompt["message_id"])
         self.assertEqual(completed["message_id"], self.job()["progress_id"])
+        self.assertEqual(len(self.paid()), 0 if resume else 1)
+
+    def test_resend_finishes_previous_rate_limited_completion(self):
+        self.groups('notion_parent="workspace"\ngroup_notion_publish=true\n')
+        self.delivery_status = lambda m, f: 429 if m == "editMessageText" and f["text"].startswith("Completed.") else 200
+        self.poll(group(1))
+        previous = self.job()
+        self.assertIn("https://notion.so/", previous["notice"])
+        self.poll(group(2, "/resend " + URL))
+        current = self.job()
+        self.assertNotEqual(previous["progress_id"], current["progress_id"])
+        self.groups()
+        self.delivery_status = lambda *_: 200
+        self.poll()
+        for job in (previous, current):
+            self.assertEqual(self.text_messages[GROUP, job["progress_id"]]["text"], "Completed.")
         self.assertEqual(len(self.paid()), 1)
 
     def test_legacy_confirm_reply_requires_authentic_prompt_and_matching_ticket(self):
@@ -2802,7 +3028,7 @@ os.execv({delegate!r}, [{delegate!r}, *sys.argv[1:]])
         reserved = json.loads((self.root/"rejection-ledger").read_text())
         self.assertEqual(sum(map(len, reserved.values())), 1)
         self.assertFalse(any(self.ledger().values()))
-        self.poll(group(2, "/resume " + URL))
+        self.poll(group(2))
         self.assertEqual(self.job()["status"], "Done")
         self.assertEqual(self.ledger(), reserved)
         self.assertEqual(len(self.paid()), 1)

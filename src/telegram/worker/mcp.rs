@@ -343,6 +343,7 @@ impl Worker<'_> {
                 user: self.bot_id,
                 requester: "MCP".into(),
                 url: checked.url,
+                awaiting_first_pin: true,
                 vad_default: Some(self.cfg.vad.unwrap_or(false)),
                 stage: "download".into(),
                 mcp: Some(Ticket {

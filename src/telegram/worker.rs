@@ -116,6 +116,8 @@ struct Job {
     translated_metadata: Option<metadata::DeliveryState>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cached_asr_only: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_first_pin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     voice_mode: Option<VoiceMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,6 +139,8 @@ struct Job {
     last_event: String,
     #[serde(default)]
     progress_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_cards: Vec<progress::PendingCard>,
     #[serde(default)]
     topic: Option<i64>,
     #[serde(default)]
@@ -345,6 +349,7 @@ impl Job {
     }
 
     fn start_delivery(&mut self) {
+        self.awaiting_first_pin = self.upload.is_none() && self.document.is_none();
         self.smaller.clear();
         self.enable_auto_swap();
         self.metadata = None;
@@ -1303,6 +1308,9 @@ impl Worker<'_> {
         });
         let mut jobs = std::collections::VecDeque::from(jobs);
         while let Some((path, mut job)) = jobs.pop_front() {
+            if !job.pending_cards.is_empty() && self.access(job.user, job.chat, false)? {
+                self.bot.finish_previous_card(&path, &mut job)?;
+            }
             if job.status == Status::Done && job.notice.is_none() {
                 self.cleanup(&path, &mut job)?;
                 continue;
@@ -1311,7 +1319,12 @@ impl Worker<'_> {
                 continue;
             }
             if !self.access(job.user, job.chat, false)? {
-                if job.status != Status::Done {
+                // A valid owner rejection may already be waiting in the next poll.
+                if job.waiting() && job.expires > unix_seconds(SystemTime::now())? {
+                    continue;
+                }
+                // Losing access while a cancellation notice is pending must not undo it.
+                if !matches!(job.status, Status::Done | Status::Failed) {
                     job.status = Status::Failed;
                     job.stage = "authorization".into();
                 }

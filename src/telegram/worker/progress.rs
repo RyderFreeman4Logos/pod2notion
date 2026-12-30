@@ -1,5 +1,5 @@
 //! Edit the saved progress card while external tools run and keep upload actions alive.
-use super::{Bot, Job, json_args, message_topic};
+use super::{Bot, Job, Status, json_args, message_topic};
 use crate::{
     store,
     telegram::{EditRejected, Rejected, TooLarge},
@@ -15,6 +15,38 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct PendingCard {
+    topic: Option<i64>,
+    id: i64,
+    // None means a late edit could revive a stale prompt. Retire that card.
+    text: Option<String>,
+}
+
+impl Job {
+    pub(super) fn new_progress_card(&mut self, path: &Path, topic: Option<i64>) -> Result<()> {
+        // A cancellation and retry can arrive in the same poll, before drain.
+        if let (Some(id), Some(mut text)) = (self.progress_id.take(), self.notice.take()) {
+            // Only the current card may include a Notion link under live publication policy.
+            if self.status == Status::Done && text.starts_with("Completed.\n") {
+                text = "Completed.".into();
+                if let Some(summary) = &self.verification_summary {
+                    text.push_str(&format!("\nEdge verification complete. {summary}"));
+                }
+            }
+            let unsettled = pending_edit(&path.with_extension("progress-edit"), id)?
+                .is_some_and(|old| old.notice != Some(store::hash(text.as_bytes())));
+            self.pending_cards.push(PendingCard {
+                topic: self.topic,
+                id,
+                text: (!unsettled).then_some(text),
+            });
+        }
+        self.topic = topic;
+        Ok(())
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct PendingEdit {
@@ -135,6 +167,30 @@ fn status_id(sent: &Value, chat: i64, topic: Option<i64>) -> Result<i64> {
 }
 
 impl Bot {
+    pub(super) fn finish_previous_card(&self, path: &Path, job: &mut Job) -> Result<()> {
+        let Some(card) = job.pending_cards.last() else {
+            return Ok(());
+        };
+        // Only edit the original message. Never post a stale notice as a new reply.
+        let result = if let Some(text) = &card.text {
+            self.edit_status(job.chat, card.topic, card.id, text)
+        } else {
+            let args = json_args(json!({"chat_id":job.chat, "message_id":card.id}));
+            self.request_short("deleteMessage", &args).map(|_| ())
+        };
+        match result {
+            Ok(()) => (),
+            Err(err) if matches!(err.downcast_ref(), Some(EditRejected::Unavailable)) => (),
+            Err(err) if matches!(err.downcast_ref(), Some(Rejected(400 | 403))) => (),
+            Err(err) => {
+                eprintln!("Telegram previous status edit pending: {err:#}");
+                return Ok(());
+            }
+        }
+        job.pending_cards.pop();
+        store::save(path, job)
+    }
+
     fn edit_status(&self, chat: i64, topic: Option<i64>, id: i64, text: &str) -> Result<()> {
         let args = json_args(json!({"chat_id":chat, "message_id":id, "text":text}));
         match self.request_short("editMessageText", &args) {
