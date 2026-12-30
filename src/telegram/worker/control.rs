@@ -150,7 +150,7 @@ impl Worker<'_> {
                 concat!(
                     "Send audio, a voice message, or /pod URL. ",
                     "Separate up to 16 episode URLs with spaces or newlines. Queue limits apply. ",
-                    "Use /resume URL to continue a failed job or /resend URL for another copy.\n\n",
+                    "Send the link again to resume a failed job. Use /resend URL for another copy.\n\n",
                     "Free Microsoft Edge preset voices are the default. As of December 2026, we lack reliable ",
                     "evidence that another service consistently reads long-form Mandarin more faithfully. ",
                     "Edge can still make speech errors. Use /dub for a separate, approved voice-cloned edition."
@@ -521,17 +521,18 @@ impl Worker<'_> {
                     )?;
                     return Ok(());
                 }
-                let can_replay = document.is_none()
+                let cached_replay = document.is_none()
                     && !j.verify_edge
                     && matches!(
                         (cmd, j.status),
-                        ("" | "/pod", Status::Done | Status::Failed)
+                        ("/pod", Status::Done) | ("" | "/pod", Status::Failed)
                     );
                 let can_recast = !j.no_preset
                     && j.status == Status::Failed
                     && j.stage == "TTS"
                     && j.swap.is_none();
-                let cached = (upload.is_none() && can_replay || voice_mode.is_some() && can_recast)
+                let cached = (upload.is_none() && cached_replay
+                    || voice_mode.is_some() && can_recast)
                     && match self.cached_response(&j) {
                         Ok(complete) => complete,
                         Err(err) => {
@@ -574,7 +575,6 @@ impl Worker<'_> {
                             j.start_delivery();
                             j.cached_asr_only = !asr_preview;
                         }
-                        j.progress_id = None;
                     } else if metadata::pending(&j) {
                         if !metadata::recover(&mut j, &msg["reply_to_message"], self.bot_id) {
                             self.bot.send_text(
@@ -601,19 +601,25 @@ impl Worker<'_> {
                         return Ok(());
                     }
                     match j.status {
-                        Status::Done => {
-                            j.start_delivery();
-                            j.progress_id = None;
-                        }
+                        Status::Done => j.start_delivery(),
                         Status::Failed => doc.delivery.clone_from(&previous.delivery),
                         _ => return Ok(()),
                     }
                     j.document = Some(doc);
                 } else {
                     match (cmd, j.status) {
-                        ("/resume", Status::Failed) => {
-                            if (j.metadata.is_some() || j.translated_metadata.is_some()) && j.topic != topic {
-                                self.bot.send_text(chat, "Resume in the original topic, or use /resend URL.", reply, topic)?;
+                        ("" | "/pod" | "/resume", Status::Failed)
+                            if cmd == "/resume" || j.stage != "cancelled" =>
+                        {
+                            if (j.metadata.is_some() || j.translated_metadata.is_some())
+                                && j.topic != topic
+                            {
+                                self.bot.send_text(
+                                    chat,
+                                    "Resume in the original topic, or use /resend URL.",
+                                    reply,
+                                    topic,
+                                )?;
                                 return Ok(());
                             }
                             if metadata::pending(&j)
@@ -622,33 +628,45 @@ impl Worker<'_> {
                                 self.bot.send_text(chat, "Reply to the metadata message with /resume URL, or use /resend URL.", reply, topic)?;
                                 return Ok(());
                             }
+                            // A legacy job can deliver metadata or audio before ASR.
+                            // Only a complete cache or a transcript proves ASR finished.
+                            j.cached_asr_only |= cached
+                                || j.sent
+                                    .iter()
+                                    .any(|s| s.delivered && s.filename.ends_with(".md"));
                         }
-                        ("/resend", Status::Done | Status::Failed) => j.start_delivery(),
-                        _ if can_replay && cached => {
+                        ("/resend", Status::Done | Status::Failed) => {
                             j.start_delivery();
+                            j.grant_revision.clear();
+                        }
+                        ("/pod", Status::Done) if cached => {
+                            j.start_delivery();
+                            j.grant_revision.clear();
                             j.cached_asr_only = true;
-                            j.progress_id = None;
                         }
-                        _ if batch => {
-                            self.bot.send_text(chat, "No new episodes queued. An episode is already recorded. Send the other URLs separately.", reply, topic)?;
-                            return Ok(());
+                        _ => {
+                            if !batch {
+                                let status = match j.status {
+                                    Status::Pending => "Already queued or in progress.",
+                                    Status::AwaitingConfirm => "Waiting for your confirmation.",
+                                    Status::AwaitingOwnerApproval => "Waiting for owner approval.",
+                                    Status::Done => "Completed. Use /resend URL for another copy.",
+                                    Status::Failed => {
+                                        "Cancelled. Use /resume URL to request again."
+                                    }
+                                };
+                                self.bot.send_text(chat, status, reply, topic)?;
+                            }
+                            continue;
                         }
-                        _ => return self.bot.message(chat,
-                            "Already recorded. Use /resume URL after failure or /resend URL for another copy.",
-                            reply,
-                        ),
                     }
                 }
                 j.update = id;
                 j.epoch = epoch;
                 j.message_id = message_id;
-                if j.topic != topic {
-                    j.progress_id = None;
-                    j.topic = topic;
-                }
+                j.new_progress_card(&path, topic)?;
                 j.last_event.clone_from(&fingerprint);
                 j.status = Status::Pending;
-                j.notice = None;
                 j.owner_notice = None;
                 j
             } else {
@@ -675,6 +693,7 @@ impl Worker<'_> {
                     chat,
                     user,
                     url,
+                    awaiting_first_pin: document.is_none() && upload.is_none(),
                     document,
                     upload,
                     vad,
@@ -840,12 +859,10 @@ impl Delivery<'_, '_> {
         cfg: &Config,
     ) -> Result<()> {
         let job = &mut self.job;
-        let revision = format!("{episode}/{rev}");
-        if job.grant_revision != revision {
-            job.confirmed = false;
-            job.approved_by = None;
-            job.grant_revision = revision;
-        }
+        ensure!(
+            job.grant_revision == format!("{episode}/{rev}"),
+            "ASR revision changed before billing"
+        );
         let ledger = self.worker.dir.with_file_name("ledger.json");
         let spent = limits::spent(&ledger)?;
         let estimate = limits::estimate(remaining, cfg.asr_usd_per_hour)?;
@@ -899,6 +916,40 @@ impl Delivery<'_, '_> {
     }
 }
 impl StageEvents for Delivery<'_, '_> {
+    // Under the episode lock, keep a resumed delivery on its original ASR revision.
+    // A separate CLI retranscription can move revision.json even while this job waits.
+    fn pin_revision(&mut self, episode: &str, rev: &str) -> Result<()> {
+        let job = &mut self.job;
+        let revision = format!("{episode}/{rev}");
+        if job.grant_revision != revision {
+            if job.upload.is_none() {
+                ensure!(
+                    job.grant_revision.is_empty(),
+                    "ASR revision changed during delivery"
+                );
+                // Lock contention can fail before the first pin. Older jobs lack this
+                // evidence and must prove the revision from a receipt if multiple exist.
+                if (!job.awaiting_first_pin || job.sent.iter().any(|s| s.delivered))
+                    && (rev != "r1" || self.episode_dir.join("r2/plan.json").try_exists()?)
+                {
+                    let label = format!("{episode} {rev} Transcript (1/1)");
+                    let file = self.episode_dir.join(rev).join("transcript.original.md");
+                    let variant = super::part_variant(&label, &file)?;
+                    ensure!(
+                        job.sent.iter().any(|s| s.delivered && s.variant == variant),
+                        "cannot verify the original delivery revision"
+                    );
+                }
+            }
+            job.confirmed = false;
+            job.approved_by = None;
+            job.grant_revision = revision;
+            job.awaiting_first_pin = false;
+            store::save(self.path, job)?;
+        }
+        Ok(())
+    }
+
     fn casting(&mut self, baseline: Option<crate::edition::Baseline>) -> Result<()> {
         let pin = baseline.as_ref().filter(|_| self.job.auto_swap_enabled);
         if self.job.auto_swap.as_ref().map(|swap| &swap.baseline) != pin {

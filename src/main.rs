@@ -408,6 +408,7 @@ enum Artifact {
 
 /// All callbacks run under the episode lock. Returning an error stops the pipeline.
 pub(crate) trait StageEvents {
+    fn pin_revision(&mut self, episode: &str, revision: &str) -> Result<()>;
     fn progress(&mut self, stage: &str, index: usize, total: usize);
     fn ready(
         &mut self,
@@ -544,6 +545,12 @@ fn process_stages(
         old
     };
     let rev_name = format!("r{number}");
+    // Bind even cache hits before download or a recast can skip normal cost preflight.
+    if !r.asr_preview
+        && let Some(events) = &mut stages.0
+    {
+        events.pin_revision(id, &rev_name)?;
+    }
     let dir = ep.join(&rev_name);
     let plan_path = dir.join("plan.json");
     let had_plan = plan_path.try_exists()?;
